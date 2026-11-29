@@ -299,6 +299,8 @@ namespace cg::db
         std::uint32_t               flags = 0;
         FileId                      file_id = 0;
         std::string                 unique_key;
+        /** @brief 唯一键在字符串表里的编号（稳定身份，符号行重建后不变）。 */
+        StrId key_id = 0;
     };
 
     /**
@@ -341,6 +343,7 @@ namespace cg::db
             ir.flags = static_cast<std::uint32_t>(
                 static_cast<std::int64_t>(row.flags));
             ir.file_id = static_cast<FileId>(row.fileId);
+            ir.key_id = static_cast<StrId>(row.uniqueKeyId);
             out.push_back(std::move(ir));
         }
         std::unordered_map<SymId, std::string*> names;

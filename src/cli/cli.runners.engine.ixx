@@ -13,6 +13,7 @@ import cg.util;
 import cg.db.store;
 import cg.db.schema;
 import cg.db.query.stats;
+import cg.analysis.snapshot;
 import cg.clang.compile_db.model;
 import cg.clang.bmi;
 import cg.clang.pch.model;
@@ -230,6 +231,8 @@ export namespace cg::cli
                 (void)fs::remove(fs::path{path}, ec);
                 (void)fs::remove(fs::path{path + "-wal"}, ec);
                 (void)fs::remove(fs::path{path + "-shm"}, ec);
+                // 旧库的快照一并删掉：新库里没有它的哈希键，留着只是占地方。
+                (void)fs::remove(cg::analysis::snap::snapshot_path(path), ec);
                 return cg::db::GraphStore{path};
             };
             try

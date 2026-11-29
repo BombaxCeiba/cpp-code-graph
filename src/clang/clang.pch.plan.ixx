@@ -93,7 +93,7 @@ export namespace cg::clang
             }
         }
 
-        std::unordered_map<std::string, detail::ProducerRec> producers;
+        cg::util::StringMap<detail::ProducerRec> producers;
 
         for (const CompileCommand& c : discovery)
         {
@@ -179,8 +179,7 @@ export namespace cg::clang
         // 旁车消费者按文件归属索引（同文件多记录后者胜）：只留识别面
         // （关联键与伞头），file 是数据源组织信息，留在 SidecarConsumer
         // 不进判定。
-        std::unordered_map<std::string, cg::clang::detail::SidecarPchFacts>
-            sidecar_by_file;
+        cg::util::StringMap<cg::clang::detail::SidecarPchFacts> sidecar_by_file;
         for (const detail::SidecarConsumer& c : sidecar_consumers)
         {
             sidecar_by_file.insert_or_assign(
@@ -249,18 +248,18 @@ export namespace cg::clang
         manifest.engine = engine_version;
         manifest.engine_key = engine_key;
 
-        std::unordered_map<std::string, detail::PchEntry> prior;
+        cg::util::StringMap<detail::PchEntry> prior;
         for (detail::PchEntry& e : manifest.entries)
         {
             prior.insert_or_assign(e.slot_key, e);
         }
-        std::unordered_set<std::string> live_slots;
+        cg::util::StringSet live_slots;
 
         // 只构建被消费者引用的 producer。命令侧的引用面经唯一判定点
         // （resolve_pch_consumer：cdb 令牌识别与旁车记录合并）得出；
         // 旁车记录自身的引用声明全量保留——其 TU 可能不在 discovery
         // （根过滤外），producer 的引用不能因命令缺席而丢失。
-        std::unordered_map<std::string, bool> referenced;
+        cg::util::StringMap<bool> referenced;
         for (const CompileCommand& c : discovery)
         {
             const cg::clang::detail::SidecarPchFacts* facts = nullptr;
@@ -288,7 +287,7 @@ export namespace cg::clang
             std::string note;
             bool        ok = false;
         };
-        std::unordered_map<std::string, ShadowUse> shadows;
+        cg::util::StringMap<ShadowUse> shadows;
 
         for (const auto& [key, rec] : producers)
         {
@@ -864,7 +863,7 @@ export namespace cg::clang
             detail::PchManifest          next;
             next.engine = engine_version;
             next.engine_key = engine_key;
-            std::unordered_set<std::string> dropped;
+            cg::util::StringSet dropped;
             for (const auto& [slot, entry] : prior)
             {
                 if (live_slots.contains(slot))
@@ -889,7 +888,7 @@ export namespace cg::clang
                     next.entries.push_back(entry);
                 }
             }
-            std::unordered_set<std::string> present;
+            cg::util::StringSet present;
             for (const detail::PchEntry& e : next.entries)
             {
                 present.insert(e.slot_key);
@@ -930,8 +929,8 @@ export namespace cg::clang
                 // 引用集来自重新读取的完整清单（写入后的盘上版本），
                 // 目标必须超过宽限期才删除。清单读不回时不做任何回收：
                 // 没有完整引用集就无法证明某个 slot 是孤儿。
-                std::unordered_set<std::string> survivors;
-                bool                            have_disk_manifest = false;
+                cg::util::StringSet survivors;
+                bool                have_disk_manifest = false;
                 if (const auto text = detail::read_text(manifest_path))
                 {
                     if (const auto disk = detail::pch_manifest_from_json(*text);

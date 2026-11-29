@@ -161,7 +161,7 @@ export namespace cg::clang
         /** @brief 路径规范化后按大小写折叠键首次入表，连带字节哈希。 */
         inline void push_closure_file(
             std::vector<std::pair<std::string, std::string>>& files,
-            std::unordered_set<std::string>&                  seen,
+            cg::util::StringSet&                              seen,
             const std::string&                                raw)
         {
             if (raw.empty())
@@ -188,7 +188,7 @@ export namespace cg::clang
             -> std::vector<std::pair<std::string, std::string>>
         {
             std::vector<std::pair<std::string, std::string>> files;
-            std::unordered_set<std::string>                  seen;
+            cg::util::StringSet                              seen;
             for (const std::string& seed : seeds)
             {
                 push_closure_file(files, seen, seed);

@@ -783,8 +783,8 @@ export namespace cg::clang
         /** @brief INCLUDE 捕获缓存键（工具集版本|目标架构）与结果台账。 */
         struct MsvcEnvCache
         {
-            std::mutex                                          mutex;
-            std::unordered_map<std::string, MsvcIncludeCapture> entries;
+            std::mutex                              mutex;
+            cg::util::StringMap<MsvcIncludeCapture> entries;
         };
 
         auto msvc_env_cache() -> MsvcEnvCache&
@@ -1232,7 +1232,7 @@ export namespace cg::clang
         const std::string      key = exe.lexically_normal().generic_string();
         static std::mutex      mutex;
         const std::scoped_lock lock{mutex};
-        static std::unordered_map<std::string, std::string> cache;
+        static cg::util::StringMap<std::string> cache;
         if (const auto it = cache.find(key); it != cache.end())
         {
             return it->second;

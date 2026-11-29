@@ -10,6 +10,10 @@ module;
  *        includes 的幂等 upsert、按文件清除，以及事务 RAII 守卫。
  *
  * @internal
+ * 另管三处整数化的落库细节：线索表与槽终态表的文本列（变量名、关联
+ * 键、属主）在这里驻留成字符串表编号，类型集列的字节块与类型编号的
+ * 互查（编号来自字符串表），以及贡献登记按条目编号记账（条目身份
+ * （文件，命令摘要）只在条目映射表存一份）。
  * 全局模块片段承载连接配置所需的 SQLITE_OPEN_* 宏旗标：宏不跨模块
  * 边界，include 只放在使用它的这一个单元；sqlite3 声明也就留在此处
  * （全局模块片段单一属主规则）。另有 <cstdio>：语句诊断倾倒里直接用
@@ -20,11 +24,13 @@ export module cg.db.store;
 import std;
 import cg.util;
 import cg.util.cstd;
+import cg.util.json;
 import sqlpp23.core;
 import sqlpp23.sqlite3;
 import cg.db.native;
 import cg.db.schema;
 import cg.db.tables;
+import cg.db.typeset;
 
 namespace
 {
@@ -132,14 +138,14 @@ namespace cg::db
                                  // site_file_id=?
             EDGE_DELETE_VD_SITE, // delete from edges where type_id=7 and
                                  // (src,site_file,site_line)=?
-            SLOT_INSERT,         // insert analysis_slots，冲突 do nothing
-            SLOT_UPDATE,         // update analysis_slots 全列 where (owner_sym,
-                                 // var_name)
+            SLOT_INSERT,         // insert analysis_slots（类型集绑定字节
+                                 // 块），冲突 do nothing
+            SLOT_UPDATE,         // update analysis_slots 全列 where
+                                 // (owner_key_id, var_id)
             SLOT_SELECT_ALL,     // select * from analysis_slots，确定序
             SLOT_DELETE_ALL,     // delete from analysis_slots
-            SLOT_DELETE_KEY,     // delete from analysis_slots where (owner_sym,
-                                 // var_name) =
-                                 // ?
+            SLOT_DELETE_KEY,     // delete from analysis_slots where
+                                 // (owner_key_id, var_id) = ?
             PTW_INSERT,          // insert passthrough_wrappers，冲突 do nothing
             PTW_SELECT_ALL,      // select * from passthrough_wrappers，确定序
             EPA_INSERT,          // insert external_param_args，冲突 do nothing
@@ -152,17 +158,20 @@ namespace cg::db
             EDGES_OF_OUT,  // select * from edges where src = ? and type = ?
             EDGES_OF_IN,   // select * from edges where dst = ? and type = ?
             DEL_SYM_BY_ID, // delete from symbols where sym_id = ?
+            CONTRIB_ENTRY_INSERT, // insert contrib_entries，冲突 do nothing
+            CONTRIB_ENTRY_OF_KEY, // select entry_id from contrib_entries
+                                  // where (file_id, cmd_digest) = ?
             CONTRIB_INSERT,    // insert symbol_contributions，冲突 do nothing
             CONTRIB_OF_ENTRY,  // select sym_id from symbol_contributions where
-                               // (file_id, cmd_digest) = ? order by sym_id
-            CONTRIB_OF_FILE,   // select sym_id from symbol_contributions where
-                               // file_id = ? order by sym_id
+                               // entry_id = ? order by sym_id
+            CONTRIB_OF_FILE,   // select sym_id：连接条目映射表取该文件全部
+                               // 条目的票，order by sym_id
             CONTRIB_DEL_ONE,   // delete from symbol_contributions where
-                               // (sym_id, file_id, cmd_digest) = ?
+                               // (sym_id, entry_id) = ?
             CONTRIB_DEL_ENTRY, // delete from symbol_contributions where
-                               // (file_id, cmd_digest) = ?
-            CONTRIB_DEL_FILE,  // delete from symbol_contributions where file_id
-                               // = ?
+                               // entry_id = ?
+            CONTRIB_DEL_FILE,  // delete from symbol_contributions where
+                               // entry_id 属于该文件的条目
             CONTRIB_EXISTS, // select 1 from symbol_contributions where sym_id
                             // = ? limit 1
             COUNT,          // 语句计数哨兵
@@ -533,7 +542,7 @@ namespace cg::db
                     sqlpp::sqlite3::insert_into(th)
                         .set(
                             th.ownerId = parameter(th.ownerId),
-                            th.varName = parameter(th.varName),
+                            th.varId = parameter(th.varId),
                             th.fileId = parameter(th.fileId),
                             th.line = parameter(th.line),
                             th.col = parameter(th.col),
@@ -543,13 +552,13 @@ namespace cg::db
                             th.fallbackReason = parameter(th.fallbackReason),
                             th.paramIndex = parameter(th.paramIndex),
                             th.relatedVar = parameter(th.relatedVar),
-                            th.relatedKey = parameter(th.relatedKey))
+                            th.relatedKeyId = parameter(th.relatedKeyId))
                         .on_conflict(
                             th.ownerId,
                             th.fileId,
                             th.line,
                             th.col,
-                            th.varName,
+                            th.varId,
                             th.source)
                         .do_nothing()),
                 db.prepare(
@@ -653,39 +662,44 @@ namespace cg::db
                 db.prepare(
                     sqlpp::sqlite3::insert_into(asl)
                         .set(
-                            asl.ownerSym = parameter(asl.ownerSym),
-                            asl.varName = parameter(asl.varName),
+                            asl.ownerKeyId = parameter(asl.ownerKeyId),
+                            asl.varId = parameter(asl.varId),
                             asl.typeSet = parameter(asl.typeSet),
                             asl.confidence = parameter(asl.confidence),
                             asl.source = parameter(asl.source),
                             asl.reason = parameter(asl.reason),
                             asl.truncated = parameter(asl.truncated),
                             asl.ver = parameter(asl.ver),
-                            asl.aliasSrc = parameter(asl.aliasSrc),
-                            asl.retSrc = parameter(asl.retSrc))
-                        .on_conflict(asl.ownerSym, asl.varName)
+                            asl.aliasOwnerId = parameter(asl.aliasOwnerId),
+                            asl.aliasVarId = parameter(asl.aliasVarId),
+                            asl.retOwnerId = parameter(asl.retOwnerId),
+                            asl.retVarId = parameter(asl.retVarId))
+                        .on_conflict(asl.ownerKeyId, asl.varId)
                         .do_nothing()),
-                db.prepare(update(asl)
-                               .set(
-                                   asl.typeSet = parameter(asl.typeSet),
-                                   asl.confidence = parameter(asl.confidence),
-                                   asl.source = parameter(asl.source),
-                                   asl.reason = parameter(asl.reason),
-                                   asl.truncated = parameter(asl.truncated),
-                                   asl.ver = parameter(asl.ver),
-                                   asl.aliasSrc = parameter(asl.aliasSrc),
-                                   asl.retSrc = parameter(asl.retSrc))
-                               .where(
-                                   asl.ownerSym == parameter(asl.ownerSym)
-                                   and asl.varName == parameter(asl.varName))),
+                db.prepare(
+                    update(asl)
+                        .set(
+                            asl.typeSet = parameter(asl.typeSet),
+                            asl.confidence = parameter(asl.confidence),
+                            asl.source = parameter(asl.source),
+                            asl.reason = parameter(asl.reason),
+                            asl.truncated = parameter(asl.truncated),
+                            asl.ver = parameter(asl.ver),
+                            asl.aliasOwnerId = parameter(asl.aliasOwnerId),
+                            asl.aliasVarId = parameter(asl.aliasVarId),
+                            asl.retOwnerId = parameter(asl.retOwnerId),
+                            asl.retVarId = parameter(asl.retVarId))
+                        .where(
+                            asl.ownerKeyId == parameter(asl.ownerKeyId)
+                            and asl.varId == parameter(asl.varId))),
                 db.prepare(
                     sqlpp::select(sqlpp::all_of(asl))
                         .from(asl)
-                        .order_by(asl.ownerSym.asc(), asl.varName.asc())),
+                        .order_by(asl.ownerKeyId.asc(), asl.varId.asc())),
                 db.prepare(delete_from(asl)),
                 db.prepare(delete_from(asl).where(
-                    asl.ownerSym == parameter(asl.ownerSym)
-                    and asl.varName == parameter(asl.varName))),
+                    asl.ownerKeyId == parameter(asl.ownerKeyId)
+                    and asl.varId == parameter(asl.varId))),
                 db.prepare(
                     sqlpp::sqlite3::insert_into(ptw)
                         .set(
@@ -760,6 +774,7 @@ namespace cg::db
 
             const tab::Edges               e{};
             const tab::Symbols             s{};
+            const tab::ContribEntries      ce{};
             const tab::SymbolContributions sc{};
 
             // 读侧聚合：类型过滤不上 SQL——(dst,type) 分组各自独立
@@ -802,41 +817,55 @@ namespace cg::db
                             and e.typeId == parameter(e.typeId))),
                 db.prepare(delete_from(s).where(s.symId == parameter(s.symId))),
 
+                // 条目映射（schema v20）：（文件，命令摘要）第一次插票
+                // 时建行，冲突表现为零受影响行，落到按键 select。
+                db.prepare(
+                    sqlpp::sqlite3::insert_into(ce)
+                        .set(
+                            ce.fileId = parameter(ce.fileId),
+                            ce.cmdDigest = parameter(ce.cmdDigest))
+                        .on_conflict(ce.fileId, ce.cmdDigest)
+                        .do_nothing()),
+                db.prepare(
+                    sqlpp::select(ce.entryId)
+                        .from(ce)
+                        .where(
+                            ce.fileId == parameter(ce.fileId)
+                            and ce.cmdDigest == parameter(ce.cmdDigest))),
+
                 // 贡献登记（schema v18 行生老病死记账制）：投票幂等、
                 // 撤票按全键、条目/文件整撤配套旧票读取（差集撤票的
-                // 输入面）、归零仲裁的 EXISTS 探测走 PK 前缀。
+                // 输入面）、归零仲裁的 EXISTS 探测走 PK 前缀。一票是
+                // （符号，条目编号）一行，条目身份经映射表换算。
                 db.prepare(
                     sqlpp::sqlite3::insert_into(sc)
                         .set(
                             sc.symId = parameter(sc.symId),
-                            sc.fileId = parameter(sc.fileId),
-                            sc.cmdDigest = parameter(sc.cmdDigest))
-                        .on_conflict(sc.symId, sc.fileId, sc.cmdDigest)
+                            sc.entryId = parameter(sc.entryId))
+                        .on_conflict(sc.symId, sc.entryId)
                         .do_nothing()),
                 db.prepare(
                     sqlpp::select(sc.symId)
                         .from(sc)
-                        .where(
-                            sc.fileId == parameter(sc.fileId)
-                            and sc.cmdDigest == parameter(sc.cmdDigest))
+                        .where(sc.entryId == parameter(sc.entryId))
                         .order_by(sc.symId.asc())),
                 db.prepare(
                     sqlpp::select(sc.symId)
-                        .from(sc)
-                        .where(sc.fileId == parameter(sc.fileId))
+                        .from(sc.join(ce).on(sc.entryId == ce.entryId))
+                        .where(ce.fileId == parameter(ce.fileId))
                         .order_by(sc.symId.asc())),
                 db.prepare(
                     sqlpp::delete_from(sc).where(
                         sc.symId == parameter(sc.symId)
-                        and sc.fileId == parameter(sc.fileId)
-                        and sc.cmdDigest == parameter(sc.cmdDigest))),
+                        and sc.entryId == parameter(sc.entryId))),
                 db.prepare(
                     sqlpp::delete_from(sc).where(
-                        sc.fileId == parameter(sc.fileId)
-                        and sc.cmdDigest == parameter(sc.cmdDigest))),
+                        sc.entryId == parameter(sc.entryId))),
                 db.prepare(
-                    sqlpp::delete_from(sc).where(
-                        sc.fileId == parameter(sc.fileId))),
+                    sqlpp::delete_from(sc).where(sc.entryId.in(
+                        sqlpp::select(ce.entryId)
+                            .from(ce)
+                            .where(ce.fileId == parameter(ce.fileId))))),
                 db.prepare(
                     sqlpp::select(sc.symId)
                         .from(sc)
@@ -940,6 +969,25 @@ namespace cg::db
         [[nodiscard]]
         auto find_str(std::string_view s) -> std::optional<StrId>;
         auto str_of(StrId id) -> std::string;
+
+        /**
+         * @brief 编号对应的文本视图，指向驻留器里的稳定拷贝（整轮不失效）。
+         *
+         * @internal 内存里没见过的编号先从库里取一次并收养。视图的有效期
+         *           与存储对象相同：驻留器的字符串池只增不搬。
+         */
+        [[nodiscard]]
+        auto str_view_of(StrId id) -> std::string_view;
+
+        /**
+         * @brief 批量收养一批编号的文本：一条按编号列表的查询取回库里
+         *        已有的行，逐个收养；内存里已有的跳过。
+         *
+         * @internal 热启动装填快照时，变量名与类型键的编号成千上万，逐个
+         *           查库每次都是一条语句；这里合成一条查询。库里没有的编
+         *           号（不该出现）在补取时由 `str_of` 抛错。
+         */
+        void adopt_strings(std::span<const StrId> ids);
 
         /** @brief 对规范化路径文本幂等；新行以 pending 状态开始。 */
         auto upsert_file(std::string_view normalized_path) -> FileId;
@@ -1101,11 +1149,15 @@ namespace cg::db
         /**
          * @name 贡献登记（schema v18，行生老病死记账制）。
          *
-         * @internal 一票 = (sym_id, file_id, cmd_digest) 一行，条目身份与
-         *           fingerprints/failures 同款。调用时序纪律：全部投票与
-         *           撤票都发生在提交段同一事务内（崩溃一致性由事务回滚
-         *           保证）；归零仲裁（zero_contribution_symbols）必须最
-         *           后跑，其结果在 dispatch 装载前经 erase_symbols 删除。
+         * @internal 对外仍按（文件，命令摘要）称呼条目，条目身份与
+         *           fingerprints/failures 同款；库里一票 = (sym_id,
+         *           entry_id) 一行，entry_id 指向条目映射表
+         *           contrib_entries（摘要文本只在那张表存一份，同一对再
+         *           出现复用原有的行）。调用时序纪律：全部投票与撤票都
+         *           发生在提交段同一事务内（映射行与票同事务写入，崩溃
+         *           一致性由事务回滚保证）；归零仲裁
+         *           （zero_contribution_symbols）必须最后跑，其结果在
+         *           dispatch 装载前经 erase_symbols 删除。
          */
         ///@{
         /**
@@ -1113,6 +1165,9 @@ namespace cg::db
          *
          * @param digest 条目命令摘要（调用方持有 freshness 扫描算得的那
          *               份，与 fingerprints/failures 的键逐字节一致）。
+         *
+         * @internal `ids` 顺序任意：这里先排成符号编号升序、去重再逐行
+         *           插入，两棵树按序填充。
          */
         void contribute_symbols(
             FileId                 file,
@@ -1167,17 +1222,24 @@ namespace cg::db
 
         /**
          * @brief 写入一条类型线索（schema v10 派生数据；冲突静默去重）。
+         *
+         * @internal 变量名、关联键与每个类型键在这里驻留成字符串表编号，
+         *           类型集编码成字节块；调用方只交文本。
          */
         void upsert_type_hint(const TypeHintWrite& w);
-        /** @brief 整表读取类型线索（全局传播固定点输入），确定性顺序。 */
+        /**
+         * @brief 整表读取类型线索，确定性顺序（属主、变量名编号、文件、
+         *        行、列、来源）。
+         */
         [[nodiscard]]
         auto all_type_hints() -> std::vector<TypeHintRow>;
         /**
-         * @brief 传播装载的列裁剪读取（all_type_hints 的投影形）。
+         * @brief 传播装载的全表读取。
          *
-         * @internal 固定点装载不消费行 id（槽以 owner+var 寻址、行身份由
-         *           装载序隐含），裁掉 hintId 列减一行一列的反序列化。
-         *           未选字段保持默认值；顺序与全表读逐字节一致。
+         * @internal 顺序是（属主、变量名文本、文件、行、列、来源）：变量名
+         *           在库里是编号，语句连接字符串表取出文本再排。槽在内存
+         *           里的先后由这个顺序决定，按文本排使它只由源码内容决定，
+         *           不随变量名入库的先后漂移。
          */
         [[nodiscard]]
         auto load_type_hints_analysis() -> std::vector<TypeHintRow>;
@@ -1185,9 +1247,8 @@ namespace cg::db
          * @brief load_type_hints_analysis 的按文件投影（快照恢复的脏文件
          *        delta 专用）。
          *
-         * @internal 只读 file_id 命中给定集合的行，列裁剪与排序和全表读
-         *           逐字节一致（同一 order_by），空集返回空——调用方据此
-         *           走全量或纯快照路径。
+         * @internal 只读 file_id 命中给定集合的行，排序与全表读一致（同一
+         *           order_by），空集返回空——调用方据此走全量或纯快照路径。
          */
         [[nodiscard]]
         auto load_type_hints_analysis_files(const std::vector<FileId>& files)
@@ -1197,9 +1258,9 @@ namespace cg::db
          *        的全行集）。
          *
          * @internal 快照增量路径给保留槽回灌转型声称缓冲用：声称行只占
-         *           hint 总量的极小子集（WHERE 走表扫但免整表物化），列裁
-         *           剪与排序和全表读逐字节一致（同一 order_by）；文件级
-         *           过滤（重读集排除）由调用方做——集是内存小集。
+         *           hint 总量的极小子集（WHERE 走表扫但免整表物化），排序
+         *           与全表读一致（同一 order_by）；文件级过滤（重读集排除）
+         *           由调用方做——集是内存小集。
          */
         [[nodiscard]]
         auto load_type_hints_of_source(std::int64_t source)
@@ -1209,8 +1270,7 @@ namespace cg::db
          * @brief 单属主的类型线索读取（查询路径的属主点查）。
          *
          * @internal WHERE ownerId 走 type_hints_owner_var 复合索引前缀，
-         *           不做列裁剪（行含 id），排序与 all_type_hints 的确定性
-         *           order_by 一致。全表需求（分析装载、跨属主摘要）仍走
+         *           排序是编号序。全表需求（分析装载、跨属主摘要）仍走
          *           all_type_hints 系。
          */
         [[nodiscard]]
@@ -1221,13 +1281,23 @@ namespace cg::db
          * @internal 供 dispatch 的 external_of 装载直取 R(I) 边界行：与
          *           all_type_hints 后内存过滤 source/var_name 的旧行集逐行
          *           相等（同列、同一 order_by，WHERE 只删行不改序不换列）。
-         *           (source, varName) 无专用索引时引擎仍走表扫，但免整表
-         *           物化与逐行反序列化。
+         *           槽名先换成变量名编号，编号在字符串表里不存在就直接
+         *           返回空。(source, varId) 无专用索引时引擎仍走表扫，但
+         *           免整表物化与逐行反序列化。
          */
         [[nodiscard]]
         auto type_hints_of_source(
             std::int64_t     source,
             std::string_view var_name) -> std::vector<TypeHintRow>;
+        /**
+         * @brief 指定来源+关联键编号的类型线索读取（WHERE 投影）。
+         *
+         * @internal 取址证据行按"来源加被取址符号的唯一键编号"命中；排序
+         *           与 all_type_hints 一致。
+         */
+        [[nodiscard]]
+        auto type_hints_with_related(std::int64_t source, StrId related_key_id)
+            -> std::vector<TypeHintRow>;
 
         /**
          * @brief 写入一条调用点并返回 site_id；同一唯一键重复写返回既有 id
@@ -1274,13 +1344,40 @@ namespace cg::db
             int    site_line);
 
         /**
+         * @brief 类型集的文本形态：给定类型编号数组，逐个反查字符串表，
+         *        按文本字典序排好拼成 JSON 数组文本。
+         *
+         * @internal 输出层的反查口。库里与传播内存里都只有编号，要看文本
+         *           的消费点（展示、测试断言）经这里取。
+         */
+        [[nodiscard]]
+        auto type_set_text(std::span<const TypeId> ids) -> std::string;
+
+        /**
+         * @brief 类型键到类型编号的换算：取它在字符串表里的编号（第一次
+         *        见到当场驻留）再收窄成 32 位。
+         *
+         * @internal 字符串表编号是 64 位，超出 32 位有符号范围时抛异常。
+         *           全店只有这一处做收窄：线索写入与传播内存里的类型表
+         *           都经这里拿编号。
+         */
+        [[nodiscard]]
+        auto type_id_of(std::string_view type_key) -> TypeId;
+
+        /**
          * @brief 写入/刷新一行传播槽终态（schema v12）。
          *
          * @internal 冲突路径拆分形态（本 sqlpp23 pin 无 excluded.）：insert
-         *           do nothing 命中冲突时落到按键 update 全列。
+         *           do nothing 命中冲突时落到按键 update 全列。类型集由载荷
+         *           里的编号数组编码成字节块再绑定。
          */
         void upsert_analysis_slot(const AnalysisSlotWrite& w);
-        /** @brief 整表读取槽终态（确定序：owner_sym, var_name）。 */
+
+        /**
+         * @brief 整表读取槽终态（确定序：属主编号, 变量名编号）。
+         *
+         * @internal 行里只有编号：类型集解码成编号数组，不反查文本。
+         */
         [[nodiscard]]
         auto all_analysis_slots() -> std::vector<AnalysisSlotRow>;
 
@@ -1307,9 +1404,7 @@ namespace cg::db
         /** @brief 清空槽终态表（降级全量重算后的整表重写前调用）。 */
         void erase_analysis_slots_all();
         /** @brief 删除一行槽终态（增量写回的消失槽半边）。 */
-        void erase_analysis_slot(
-            std::string_view owner_key,
-            std::string_view var_name);
+        void erase_analysis_slot(SlotId id);
         /**
          * @brief purge/erase 前捕获该文件的派生数据旧边见证（设计评审修正）。
          *
@@ -1779,6 +1874,24 @@ namespace cg::db
         auto load_str_(std::string_view s) -> std::optional<StrId>;
 
         /**
+         * @internal 条目映射表里（文件，命令摘要）对应的条目编号；这个
+         *           条目还没有映射行时无值。条目编号不做内存缓存：文件行
+         *           被删时映射行随外键级联消失，编号可能被新条目复用，
+         *           每次都问库。
+         */
+        [[nodiscard]]
+        auto contrib_entry_of_(FileId file, std::string_view digest)
+            -> std::optional<std::int64_t>;
+
+        /** @internal 同上，但这个条目第一次插票时建映射行。 */
+        auto intern_contrib_entry_(FileId file, std::string_view digest)
+            -> std::int64_t;
+
+        /** @internal 某个条目当前投过票的全部符号，sym_id 升序。 */
+        [[nodiscard]]
+        auto votes_of_entry_(std::int64_t entry) -> std::vector<SymId>;
+
+        /**
          * @internal 库内记录的内容哈希（files.content_hash，按路径查）：
          * 未驻留或无 files 行时无值。出队判定用它对快照哈希——不一致
          * 说明索引不是当前字节的结论。
@@ -1897,6 +2010,8 @@ namespace cg::db
         NativeStmt hc_sel_;
         NativeStmt fid_ins_;
         NativeStmt fid_sel_;
+        /** @internal 按编号列表批量取字符串的旁路查询（adopt_strings）。 */
+        NativeStmt str_ids_sel_;
 
         /** @internal 在连接上预编译一条旁路语句并交给拥有型指针；预编译
          *            失败返回空，库可能留下的半成品语句随拥有者回收。 */
@@ -2242,6 +2357,80 @@ namespace cg::db
             }
             return std::string{*s};
         }
+
+        /** @brief 变量名文本的连接表（线索表读取的投影与按文本排序共用同一
+         *         别名）。 */
+        auto hint_var_text_table() { return tab::Str{}.as(tab::hint_str_var); }
+
+        /**
+         * @brief 线索表读取的统一投影：线索表的全部列，连接字符串表两次
+         *        取出变量名文本与关联键文本。
+         *
+         * @internal 全部线索读取函数共用这一份投影，再各自加 where 与
+         *           order_by。关联键编号为 0（没有关联键）时右表没有对应
+         *           行、文本取空串，所以两个连接都是左连接。
+         */
+        auto type_hint_select()
+        {
+            const tab::TypeHints th{};
+            const auto           var_text = hint_var_text_table();
+            const auto           rel_text = tab::Str{}.as(tab::hint_str_rel);
+            return sqlpp::select(
+                       th.hintId,
+                       th.ownerId,
+                       th.varId,
+                       var_text.s.as(tab::hint_var_text),
+                       th.fileId,
+                       th.line,
+                       th.col,
+                       th.typeSet,
+                       th.source,
+                       th.confidence,
+                       th.fallbackReason,
+                       th.paramIndex,
+                       th.relatedVar,
+                       th.relatedKeyId,
+                       rel_text.s.as(tab::hint_rel_text))
+                .from(th.left_outer_join(var_text)
+                          .on(th.varId == var_text.id)
+                          .left_outer_join(rel_text)
+                          .on(th.relatedKeyId == rel_text.id));
+        }
+
+        /**
+         * @brief 线索读取语句的收尾：跑出来的每一行解包成 TypeHintRow。
+         *
+         * @internal 全部线索读取函数共用：语句各自拼 where 与 order_by，
+         *           行集一律经这里解包。行集对象只能按非常量迭代，所以
+         *           用转发引用接住语句刚跑出来的结果。
+         */
+        template <typename Rows>
+        auto to_hint_rows(Rows&& rows) -> std::vector<TypeHintRow>
+        {
+            std::vector<TypeHintRow> out;
+            for (const auto& row : rows)
+            {
+                out.push_back(to_type_hint_row(row));
+            }
+            return out;
+        }
+
+        /**
+         * @brief 把类型集字节块交给语句参数。
+         *
+         * @internal 连接器按"数据地址加长度"绑定字节块，地址是空指针时
+         *           绑成空值，撞上类型集列的非空约束（空类型集必须是长度
+         *           为 0 的字节块）。参数里的向量经拷贝赋值得到空集时没
+         *           有任何存储，数据地址就是空指针，所以空集要补一块存储。
+         */
+        void set_blob_param(TypeSetBytes& param, const TypeSetBytes& bytes)
+        {
+            param = bytes;
+            if (param.empty())
+            {
+                param.reserve(1);
+            }
+        }
     } // namespace
 
     auto GraphStore::store_str_(std::string_view s) -> StrId
@@ -2338,6 +2527,79 @@ namespace cg::db
                 std::format("cg.db: no str row with id {}", id));
         }
         return *found;
+    }
+
+    auto GraphStore::str_view_of(StrId id) -> std::string_view
+    {
+        if (const auto cached = interner_.str(id))
+        {
+            return *cached;
+        }
+        // str_of 对库里不存在的编号会抛；取到即收养进池，视图从此稳定。
+        interner_.adopt(id, str_of(id));
+        return *interner_.str(id);
+    }
+
+    void GraphStore::adopt_strings(std::span<const StrId> ids)
+    {
+        std::vector<StrId>        missing;
+        std::unordered_set<StrId> seen;
+        missing.reserve(ids.size());
+        seen.reserve(ids.size() * 2);
+        for (const StrId id : ids)
+        {
+            if (!interner_.str(id).has_value() && seen.insert(id).second)
+            {
+                missing.push_back(id);
+            }
+        }
+        if (missing.empty())
+        {
+            return;
+        }
+        // 一条按编号列表的查询：编号以 JSON 数组交给库里的 json_each。
+        cg::util::json::Array arr;
+        for (const StrId id : missing)
+        {
+            arr.add(id);
+        }
+        const std::string json = cg::util::json::stringify(std::move(arr));
+        if (!impl_->str_ids_sel_)
+        {
+            impl_->str_ids_sel_ = impl_->prepare_side_stmt_(
+                "select id, s from str where id in (select value from "
+                "json_each(?))");
+        }
+        if (impl_->str_ids_sel_)
+        {
+            sqlite3_stmt* sel = impl_->str_ids_sel_.get();
+            sqlite3_bind_text(
+                sel,
+                1,
+                json.c_str(),
+                static_cast<int>(json.size()),
+                SQLITE_TRANSIENT);
+            while (sqlite3_step(sel) == SQLITE_ROW)
+            {
+                const StrId id = sqlite3_column_int64(sel, 0);
+                const char* text =
+                    reinterpret_cast<const char*>(sqlite3_column_text(sel, 1));
+                const auto len =
+                    static_cast<std::size_t>(sqlite3_column_bytes(sel, 1));
+                interner_.adopt(id, std::string_view{text, len});
+            }
+            sqlite3_reset(sel);
+            sqlite3_clear_bindings(sel);
+        }
+        // 旁路语句不可用（库版本没有 json_each 等），或查询没返回的编号：
+        // 逐个补取（库里没有的编号在 str_of 里抛错）。
+        for (const StrId id : missing)
+        {
+            if (!interner_.str(id).has_value())
+            {
+                interner_.adopt(id, str_of(id));
+            }
+        }
     }
 
     auto GraphStore::upsert_file(std::string_view normalized_path) -> FileId
@@ -2646,76 +2908,54 @@ namespace cg::db
 
     void GraphStore::upsert_type_hint(const TypeHintWrite& w)
     {
+        std::vector<TypeId> ids;
+        ids.reserve(w.type_keys.size());
+        for (const std::string& key : w.type_keys)
+        {
+            ids.push_back(type_id_of(key));
+        }
         auto& ins = std::get<HINT_INSERT>(*impl_->st_);
         ins.parameters.ownerId = w.owner_id;
-        ins.parameters.varName = to_string_param(w.var_name);
+        ins.parameters.varId = intern(w.var_name);
         ins.parameters.fileId = w.file_id;
         ins.parameters.line = w.line;
         ins.parameters.col = w.col;
-        ins.parameters.typeSet = to_string_param(w.type_set);
+        set_blob_param(ins.parameters.typeSet, encode_type_set(ids));
         ins.parameters.source = w.source;
         ins.parameters.confidence = w.confidence;
         ins.parameters.fallbackReason = to_string_param(w.fallback_reason);
         ins.parameters.paramIndex = w.param_index;
         ins.parameters.relatedVar = to_string_param(w.related_var);
-        ins.parameters.relatedKey = to_string_param(w.related_key);
+        ins.parameters.relatedKeyId =
+            w.related_key.empty() ? 0 : intern(w.related_key);
         impl_->run(ins);
     }
 
     auto GraphStore::all_type_hints() -> std::vector<TypeHintRow>
     {
-        const tab::TypeHints     th{};
-        std::vector<TypeHintRow> out;
-        auto                     rows = impl_->run(
-            sqlpp::select(sqlpp::all_of(th))
-                .from(th)
-                .order_by(
-                    th.ownerId.asc(),
-                    th.varName.asc(),
-                    th.fileId.asc(),
-                    th.line.asc(),
-                    th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            TypeHintRow r = to_type_hint_row(row);
-            r.id = static_cast<std::int64_t>(row.hintId);
-            out.push_back(std::move(r));
-        }
-        return out;
+        const tab::TypeHints th{};
+        return to_hint_rows(impl_->run(
+            type_hint_select().order_by(
+                th.ownerId.asc(),
+                th.varId.asc(),
+                th.fileId.asc(),
+                th.line.asc(),
+                th.col.asc(),
+                th.source.asc())));
     }
 
     auto GraphStore::load_type_hints_analysis() -> std::vector<TypeHintRow>
     {
-        const tab::TypeHints     th{};
-        std::vector<TypeHintRow> out;
-        auto                     rows = impl_->run(
-            sqlpp::select(
-                th.ownerId,
-                th.varName,
-                th.fileId,
-                th.line,
-                th.col,
-                th.typeSet,
-                th.source,
-                th.confidence,
-                th.fallbackReason,
-                th.paramIndex,
-                th.relatedVar,
-                th.relatedKey)
-                .from(th)
-                .order_by(
-                    th.ownerId.asc(),
-                    th.varName.asc(),
-                    th.fileId.asc(),
-                    th.line.asc(),
-                    th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            out.push_back(to_type_hint_row(row));
-        }
-        return out;
+        const tab::TypeHints th{};
+        const auto           var_text = hint_var_text_table();
+        return to_hint_rows(impl_->run(
+            type_hint_select().order_by(
+                th.ownerId.asc(),
+                var_text.s.asc(),
+                th.fileId.asc(),
+                th.line.asc(),
+                th.col.asc(),
+                th.source.asc())));
     }
 
     auto GraphStore::load_type_hints_analysis_files(
@@ -2727,122 +2967,89 @@ namespace cg::db
         }
         const std::vector<std::int64_t> id_list{files.begin(), files.end()};
         const tab::TypeHints            th{};
-        std::vector<TypeHintRow>        out;
-        auto                            rows = impl_->run(
-            sqlpp::select(
-                th.ownerId,
-                th.varName,
-                th.fileId,
-                th.line,
-                th.col,
-                th.typeSet,
-                th.source,
-                th.confidence,
-                th.fallbackReason,
-                th.paramIndex,
-                th.relatedVar,
-                th.relatedKey)
-                .from(th)
+        const auto                      var_text = hint_var_text_table();
+        return to_hint_rows(impl_->run(
+            type_hint_select()
                 .where(th.fileId.in(id_list))
                 .order_by(
                     th.ownerId.asc(),
-                    th.varName.asc(),
+                    var_text.s.asc(),
                     th.fileId.asc(),
                     th.line.asc(),
                     th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            out.push_back(to_type_hint_row(row));
-        }
-        return out;
+                    th.source.asc())));
     }
 
     auto GraphStore::load_type_hints_of_source(std::int64_t source)
         -> std::vector<TypeHintRow>
     {
-        const tab::TypeHints     th{};
-        std::vector<TypeHintRow> out;
-        auto                     rows = impl_->run(
-            sqlpp::select(
-                th.ownerId,
-                th.varName,
-                th.fileId,
-                th.line,
-                th.col,
-                th.typeSet,
-                th.source,
-                th.confidence,
-                th.fallbackReason,
-                th.paramIndex,
-                th.relatedVar,
-                th.relatedKey)
-                .from(th)
+        const tab::TypeHints th{};
+        const auto           var_text = hint_var_text_table();
+        return to_hint_rows(impl_->run(
+            type_hint_select()
                 .where(th.source == source)
                 .order_by(
                     th.ownerId.asc(),
-                    th.varName.asc(),
+                    var_text.s.asc(),
                     th.fileId.asc(),
                     th.line.asc(),
                     th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            out.push_back(to_type_hint_row(row));
-        }
-        return out;
+                    th.source.asc())));
     }
 
     auto GraphStore::type_hints_of_owner(SymId owner)
         -> std::vector<TypeHintRow>
     {
-        const tab::TypeHints     th{};
-        std::vector<TypeHintRow> out;
-        auto                     rows = impl_->run(
-            sqlpp::select(sqlpp::all_of(th))
-                .from(th)
+        const tab::TypeHints th{};
+        return to_hint_rows(impl_->run(
+            type_hint_select()
                 .where(th.ownerId == owner)
                 .order_by(
                     th.ownerId.asc(),
-                    th.varName.asc(),
+                    th.varId.asc(),
                     th.fileId.asc(),
                     th.line.asc(),
                     th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            TypeHintRow r = to_type_hint_row(row);
-            r.id = static_cast<std::int64_t>(row.hintId);
-            out.push_back(std::move(r));
-        }
-        return out;
+                    th.source.asc())));
     }
 
     auto GraphStore::type_hints_of_source(
         std::int64_t     source,
         std::string_view var_name) -> std::vector<TypeHintRow>
     {
-        const tab::TypeHints     th{};
-        std::vector<TypeHintRow> out;
-        auto                     rows = impl_->run(
-            sqlpp::select(sqlpp::all_of(th))
-                .from(th)
-                .where(
-                    th.source == source && th.varName == std::string{var_name})
+        const auto var_id = find_str(var_name);
+        if (!var_id.has_value())
+        {
+            return {};
+        }
+        const tab::TypeHints th{};
+        return to_hint_rows(impl_->run(
+            type_hint_select()
+                .where(th.source == source && th.varId == *var_id)
                 .order_by(
                     th.ownerId.asc(),
-                    th.varName.asc(),
+                    th.varId.asc(),
                     th.fileId.asc(),
                     th.line.asc(),
                     th.col.asc(),
-                    th.source.asc()));
-        for (const auto& row : rows)
-        {
-            TypeHintRow r = to_type_hint_row(row);
-            r.id = static_cast<std::int64_t>(row.hintId);
-            out.push_back(std::move(r));
-        }
-        return out;
+                    th.source.asc())));
+    }
+
+    auto GraphStore::type_hints_with_related(
+        std::int64_t source,
+        StrId        related_key_id) -> std::vector<TypeHintRow>
+    {
+        const tab::TypeHints th{};
+        return to_hint_rows(impl_->run(
+            type_hint_select()
+                .where(th.source == source && th.relatedKeyId == related_key_id)
+                .order_by(
+                    th.ownerId.asc(),
+                    th.varId.asc(),
+                    th.fileId.asc(),
+                    th.line.asc(),
+                    th.col.asc(),
+                    th.source.asc())));
     }
 
     auto GraphStore::upsert_call_site(const CallSiteWrite& w) -> std::int64_t
@@ -3031,34 +3238,64 @@ namespace cg::db
         impl_->run(del);
     }
 
+    auto GraphStore::type_id_of(std::string_view type_key) -> TypeId
+    {
+        const StrId id = intern(type_key);
+        if (id > std::numeric_limits<TypeId>::max())
+        {
+            throw std::runtime_error(
+                std::format(
+                    "cg.db: type key id {} does not fit a 32-bit type id",
+                    id));
+        }
+        return static_cast<TypeId>(id);
+    }
+
+    auto GraphStore::type_set_text(std::span<const TypeId> ids) -> std::string
+    {
+        std::vector<std::string> owned;
+        owned.reserve(ids.size());
+        for (const TypeId id : ids)
+        {
+            owned.push_back(str_of(static_cast<StrId>(id)));
+        }
+        const std::vector<std::string_view> keys{owned.begin(), owned.end()};
+        return type_set_json(keys);
+    }
+
     void GraphStore::upsert_analysis_slot(const AnalysisSlotWrite& w)
     {
-        auto& ins = std::get<SLOT_INSERT>(*impl_->st_);
-        ins.parameters.ownerSym = to_string_param(w.owner_key);
-        ins.parameters.varName = to_string_param(w.var_name);
-        ins.parameters.typeSet = to_string_param(w.type_set);
+        const TypeSetBytes bytes = encode_type_set(w.type_ids);
+        auto&              ins = std::get<SLOT_INSERT>(*impl_->st_);
+        ins.parameters.ownerKeyId = w.id.owner;
+        ins.parameters.varId = w.id.var;
+        set_blob_param(ins.parameters.typeSet, bytes);
         ins.parameters.confidence = w.confidence;
         ins.parameters.source = w.source;
         ins.parameters.reason = to_string_param(w.reason);
         ins.parameters.truncated = w.truncated ? 1 : 0;
         ins.parameters.ver = w.ver;
-        ins.parameters.aliasSrc = to_string_param(w.alias_src);
-        ins.parameters.retSrc = to_string_param(w.ret_src);
+        ins.parameters.aliasOwnerId = w.alias_src.owner;
+        ins.parameters.aliasVarId = w.alias_src.var;
+        ins.parameters.retOwnerId = w.ret_src.owner;
+        ins.parameters.retVarId = w.ret_src.var;
         if (impl_->run(ins).affected_rows != 0)
         {
             return;
         }
         auto& upd = std::get<SLOT_UPDATE>(*impl_->st_);
-        upd.parameters.ownerSym = to_string_param(w.owner_key);
-        upd.parameters.varName = to_string_param(w.var_name);
-        upd.parameters.typeSet = to_string_param(w.type_set);
+        upd.parameters.ownerKeyId = w.id.owner;
+        upd.parameters.varId = w.id.var;
+        set_blob_param(upd.parameters.typeSet, bytes);
         upd.parameters.confidence = w.confidence;
         upd.parameters.source = w.source;
         upd.parameters.reason = to_string_param(w.reason);
         upd.parameters.truncated = w.truncated ? 1 : 0;
         upd.parameters.ver = w.ver;
-        upd.parameters.aliasSrc = to_string_param(w.alias_src);
-        upd.parameters.retSrc = to_string_param(w.ret_src);
+        upd.parameters.aliasOwnerId = w.alias_src.owner;
+        upd.parameters.aliasVarId = w.alias_src.var;
+        upd.parameters.retOwnerId = w.ret_src.owner;
+        upd.parameters.retVarId = w.ret_src.var;
         impl_->run(upd);
     }
 
@@ -3070,16 +3307,22 @@ namespace cg::db
         for (const auto& row : rows)
         {
             AnalysisSlotRow r;
-            r.owner_key = std::string{row.ownerSym};
-            r.var_name = std::string{row.varName};
-            r.type_set = std::string{row.typeSet};
+            r.id = SlotId{
+                static_cast<StrId>(row.ownerKeyId),
+                static_cast<StrId>(row.varId)};
+            r.type_ids =
+                decode_type_set({row.typeSet.data(), row.typeSet.size()});
             r.confidence = static_cast<int>(row.confidence);
             r.source = static_cast<int>(row.source);
             r.reason = std::string{row.reason};
             r.truncated = static_cast<std::int64_t>(row.truncated) != 0;
             r.ver = static_cast<int>(row.ver);
-            r.alias_src = std::string{row.aliasSrc};
-            r.ret_src = std::string{row.retSrc};
+            r.alias_src = SlotId{
+                static_cast<StrId>(row.aliasOwnerId),
+                static_cast<StrId>(row.aliasVarId)};
+            r.ret_src = SlotId{
+                static_cast<StrId>(row.retOwnerId),
+                static_cast<StrId>(row.retVarId)};
             out.push_back(std::move(r));
         }
         return out;
@@ -3090,13 +3333,11 @@ namespace cg::db
         impl_->run(std::get<SLOT_DELETE_ALL>(*impl_->st_));
     }
 
-    void GraphStore::erase_analysis_slot(
-        std::string_view owner_key,
-        std::string_view var_name)
+    void GraphStore::erase_analysis_slot(SlotId id)
     {
         auto& del = std::get<SLOT_DELETE_KEY>(*impl_->st_);
-        del.parameters.ownerSym = to_string_param(owner_key);
-        del.parameters.varName = to_string_param(var_name);
+        del.parameters.ownerKeyId = id.owner;
+        del.parameters.varId = id.var;
         impl_->run(del);
     }
 
@@ -3204,20 +3445,22 @@ namespace cg::db
     {
         PurgeCapture out;
         {
-            // 该文件线索行涉及的槽键（C++ 侧去重）：行删除即槽输入变化——
-            // 槽的 owner 可以属于别的文件（字段槽按使用点落行）。
+            // 该文件线索行涉及的槽（C++ 侧去重）：行删除即槽输入变化——
+            // 槽的 owner 可以属于别的文件（字段槽按使用点落行）。属主取
+            // 唯一键编号，变量名取编号，都是稳定身份。
             const tab::TypeHints th{};
             const tab::Symbols   s{};
             auto                 rows = impl_->run(
-                sqlpp::select(s.uniqueKeyId, th.varName)
+                sqlpp::select(s.uniqueKeyId, th.varId)
                     .from(th.join(s).on(th.ownerId == s.symId))
                     .where(th.fileId == file));
-            std::set<std::pair<std::string, std::string>> seen;
+            std::set<SlotId> seen;
             for (const auto& row : rows)
             {
                 seen.emplace(
-                    str_of(static_cast<StrId>(row.uniqueKeyId)),
-                    std::string{row.varName});
+                    SlotId{
+                        static_cast<StrId>(row.uniqueKeyId),
+                        static_cast<StrId>(row.varId)});
             }
             out.slots.assign(seen.begin(), seen.end());
         }
@@ -4189,6 +4432,56 @@ namespace cg::db
         }
     }
 
+    auto GraphStore::contrib_entry_of_(FileId file, std::string_view digest)
+        -> std::optional<std::int64_t>
+    {
+        auto& sel = std::get<CONTRIB_ENTRY_OF_KEY>(*impl_->st_);
+        sel.parameters.fileId = file;
+        sel.parameters.cmdDigest = to_string_param(digest);
+        auto                        rows = impl_->run(sel);
+        std::optional<std::int64_t> found;
+        for (const auto& row : rows)
+        {
+            found = row.entryId;
+        }
+        return found;
+    }
+
+    auto GraphStore::intern_contrib_entry_(FileId file, std::string_view digest)
+        -> std::int64_t
+    {
+        auto& ins = std::get<CONTRIB_ENTRY_INSERT>(*impl_->st_);
+        ins.parameters.fileId = file;
+        ins.parameters.cmdDigest = to_string_param(digest);
+        const auto result = impl_->run(ins);
+        if (result.affected_rows != 0)
+        {
+            return result.last_insert_id; // 新 rowid 就是条目编号
+        }
+        // 冲突（这一对已经有映射行）：落到按键 select。
+        const auto found = contrib_entry_of_(file, digest);
+        if (!found.has_value())
+        {
+            throw std::runtime_error(
+                "cg.db: contrib entry row disappeared between upsert and "
+                "select");
+        }
+        return *found;
+    }
+
+    auto GraphStore::votes_of_entry_(std::int64_t entry) -> std::vector<SymId>
+    {
+        std::vector<SymId> out;
+        auto&              sel = std::get<CONTRIB_OF_ENTRY>(*impl_->st_);
+        sel.parameters.entryId = entry;
+        auto rows = impl_->run(sel);
+        for (const auto& row : rows)
+        {
+            out.push_back(static_cast<SymId>(row.symId));
+        }
+        return out;
+    }
+
     void GraphStore::contribute_symbols(
         FileId                 file,
         std::string_view       digest,
@@ -4198,12 +4491,17 @@ namespace cg::db
         {
             return;
         }
+        const std::int64_t entry = intern_contrib_entry_(file, digest);
+        // 符号编号排成升序、去重再插：票表的两棵树按序填充，页内不留
+        // 乱序插入劈出来的洞；重复的编号本来就只会留下第一行。
+        std::vector<SymId> sorted(ids.begin(), ids.end());
+        std::ranges::sort(sorted);
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
         auto& ins = std::get<CONTRIB_INSERT>(*impl_->st_);
-        for (const SymId id : ids)
+        ins.parameters.entryId = entry;
+        for (const SymId id : sorted)
         {
             ins.parameters.symId = id;
-            ins.parameters.fileId = file;
-            ins.parameters.cmdDigest = digest;
             impl_->run(ins);
         }
     }
@@ -4212,16 +4510,12 @@ namespace cg::db
         FileId           file,
         std::string_view digest) -> std::vector<SymId>
     {
-        std::vector<SymId> out;
-        auto&              sel = std::get<CONTRIB_OF_ENTRY>(*impl_->st_);
-        sel.parameters.fileId = file;
-        sel.parameters.cmdDigest = digest;
-        auto rows = impl_->run(sel);
-        for (const auto& row : rows)
+        const auto entry = contrib_entry_of_(file, digest);
+        if (!entry.has_value())
         {
-            out.push_back(static_cast<SymId>(row.symId));
+            return {}; // 这个条目从来没有投过票
         }
-        return out;
+        return votes_of_entry_(*entry);
     }
 
     void GraphStore::retract_contribution(
@@ -4229,10 +4523,14 @@ namespace cg::db
         FileId           file,
         std::string_view digest)
     {
+        const auto entry = contrib_entry_of_(file, digest);
+        if (!entry.has_value())
+        {
+            return; // 这个条目从来没有投过票：幂等空操作
+        }
         auto& del = std::get<CONTRIB_DEL_ONE>(*impl_->st_);
         del.parameters.symId = sym;
-        del.parameters.fileId = file;
-        del.parameters.cmdDigest = digest;
+        del.parameters.entryId = *entry;
         impl_->run(del);
     }
 
@@ -4240,11 +4538,15 @@ namespace cg::db
         FileId           file,
         std::string_view digest) -> std::vector<SymId>
     {
+        const auto entry = contrib_entry_of_(file, digest);
+        if (!entry.has_value())
+        {
+            return {}; // 这个条目从来没有投过票
+        }
         // 先读后删：受影响符号集是归零仲裁的输入，必须在删除前物化。
-        std::vector<SymId> affected = contributions_of_entry(file, digest);
+        std::vector<SymId> affected = votes_of_entry_(*entry);
         auto&              del = std::get<CONTRIB_DEL_ENTRY>(*impl_->st_);
-        del.parameters.fileId = file;
-        del.parameters.cmdDigest = digest;
+        del.parameters.entryId = *entry;
         impl_->run(del);
         return affected;
     }

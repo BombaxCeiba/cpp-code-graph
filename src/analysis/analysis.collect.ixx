@@ -428,6 +428,17 @@ export namespace cg::analysis
             std::string writeback;
         };
 
+        /**
+         * @brief 出参包装类的构造函数里绑定 own 模板形参的形参（T** 形参）。
+         */
+        struct OutparamCtorBinding
+        {
+            /** @brief 绑定的 own 模板形参下标。 */
+            int index;
+            /** @brief 构造函数形参位置（只数形参声明）。 */
+            int pos;
+        };
+
         /** @brief 成员链比对判据的结论。 */
         enum class AddressofChain : std::uint8_t
         {
@@ -489,15 +500,15 @@ export namespace cg::analysis
 
         struct Walker
         {
-            const CollectOptions&                        opt;
-            cg::util::PathCaseCache&                     case_cache;
-            TuAnalysis                                   out;
-            std::unordered_map<std::string, std::string> path_cache_;
-            std::unordered_set<std::string>              hint_seen_;
+            const CollectOptions&            opt;
+            cg::util::PathCaseCache&         case_cache;
+            TuAnalysis                       out;
+            cg::util::StringMap<std::string> path_cache_;
+            cg::util::StringSet              hint_seen_;
             /** @brief 透传 getter 登记（getter_key）的 TU 内去重。 */
-            std::unordered_set<std::string> passthrough_seen_;
+            cg::util::StringSet passthrough_seen_;
             /** @brief lambda 符号登记（key）的 TU 内去重。 */
-            std::unordered_set<std::string> lambda_seen_;
+            cg::util::StringSet lambda_seen_;
             /**
              * @brief 当前采集语境的函数体游标（lambda 跨域记名闸基准）。
              *
@@ -518,16 +529,14 @@ export namespace cg::analysis
             bool        ext_invoke_capped_ = false;
             /** @brief 已扫描的实例 host（TU
              * 内去重：同实例多调用点只扫体一次）。 */
-            std::unordered_set<std::string> ext_host_seen_;
+            cg::util::StringSet ext_host_seen_;
             // 结构判据缓存（usr 键）：判据要遍历类成员/方法体，按唯一游标身份
             // 记一次结论；Walker 与 TU 同生命周期，天然按 TU 隔离。
-            std::unordered_map<std::string, std::optional<OutparamWrapper>>
-                                                  wrapper_cache_;
-            std::unordered_map<std::string, bool> shell_cache_;
+            cg::util::StringMap<std::optional<OutparamWrapper>> wrapper_cache_;
+            cg::util::StringMap<bool>                           shell_cache_;
             /** @brief 壳直属 T* 存储字段缓存（pattern usr -> 字段位）。 */
-            std::unordered_map<std::string, std::optional<ShellTpField>>
-                shell_field_cache_;
-            std::unordered_map<std::string, std::optional<AddressofMethod>>
+            cg::util::StringMap<std::optional<ShellTpField>> shell_field_cache_;
+            cg::util::StringMap<std::optional<AddressofMethod>>
                 addressof_cache_;
             /**
              * @brief 透明转发函数判据缓存（函数 usr -> 透明形参位）。
@@ -537,8 +546,7 @@ export namespace cg::analysis
              * 判据缓存同生命周期（TU 内有效，标准库/项目助手每 TU 首次调用
              * 解析一次）。
              */
-            std::unordered_map<std::string, std::optional<int>>
-                forwarder_cache_;
+            cg::util::StringMap<std::optional<int>> forwarder_cache_;
             /**
              * @brief 透传壳 pointee 实参位缓存（主模板 usr -> 实参位）。
              *
@@ -547,13 +555,12 @@ export namespace cg::analysis
              *           index）；与其它结构判据缓存同生命周期（TU 内有效，
              *           标准库/项目壳每 TU 首次调用解析一次）。
              */
-            std::unordered_map<std::string, std::optional<int>>
-                passthrough_pointee_cache_;
+            cg::util::StringMap<std::optional<int>> passthrough_pointee_cache_;
             /** @brief 断链 4 体追源缓存（方法 usr -> 透传 getter 对象游标）。
              */
-            std::unordered_map<std::string, CXCursor> plain_getter_cache_;
+            cg::util::StringMap<CXCursor> plain_getter_cache_;
             /** @brief 函数内出参壳绑定表：(fn_key, 壳变量名) -> 出参槽。 */
-            std::unordered_map<std::string, OutparamBinding> outparam_bindings_;
+            cg::util::StringMap<OutparamBinding> outparam_bindings_;
             /**
              * @brief 声明期容器元素槽登记表：(owner_key, 容器名)。
              *
@@ -562,7 +569,7 @@ export namespace cg::analysis
              * 内声明先于使用， C++ 语义保证；跨 TU 的字段声明不在本 TU 时
              * record key 为空、 登记失败、整链 no-op——宁漏勿误）。
              */
-            std::unordered_set<std::string> elem_slots_;
+            cg::util::StringSet elem_slots_;
 
             explicit Walker(
                 const CollectOptions&    o,
@@ -867,8 +874,8 @@ export namespace cg::analysis
              * @internal 形态边界（AST 判据，不做文本猜测）：仅
              *           reinterpret_cast / static_cast / C 样式三种指针/引用
              *           转型——dynamic_cast 自带运行时下发语义（既有 CastDown
-             *           判据维持）、const_cast 不改类型、值转型走 expr_type_keys
-             *           既有值档；操作数携带动态证据（new/值记录等，与
+             *           判据维持）、const_cast 不改类型、值转型走
+             * expr_type_keys 既有值档；操作数携带动态证据（new/值记录等，与
              *           hint_from_expr 转型臂的 operand_has_evidence 同一口
              *           径）时指针来源已知，返回空——既有 CastDown/传播语义
              *           逐字节保持。语义担保方是程序员的转型声称：声称行只落
@@ -1145,6 +1152,90 @@ export namespace cg::analysis
                 return -1;
             }
 
+            /**
+             * @brief 游标的类型剥掉 layers 层指针或引用后是不是 own 模板形参。
+             *
+             * @internal 判据与 own_tp_index 相同；是则给出形参下标，否则 -1
+             *           （剥不出类型串时也是 -1）。
+             */
+            [[nodiscard]]
+            static auto tp_index_of_pointee(
+                const CXCursor& cur,
+                int             layers,
+                int             own_count) -> int
+            {
+                if (const auto core =
+                        cg::clang::canonical_pointee_spelling(cur, layers))
+                {
+                    return own_tp_index(*core, own_count);
+                }
+                return -1;
+            }
+
+            /**
+             * @brief 构造函数的形参里绑定 own 模板形参的那些（T** 形参）。
+             *
+             * @internal 形参位置只数形参声明；每个命中的形参各记一条，
+             *           多于一条时调用方整体放弃。
+             */
+            [[nodiscard]]
+            static auto ctor_tp_bindings(const CXCursor& ctor, int own_count)
+                -> std::vector<OutparamCtorBinding>
+            {
+                std::vector<OutparamCtorBinding> out;
+                int                              pos = -1;
+                for_each_child(
+                    ctor,
+                    [&](const CXCursor& p)
+                    {
+                        if (cg::clang::kind(p) != CXCursor_ParmDecl)
+                        {
+                            return;
+                        }
+                        ++pos;
+                        const int i = tp_index_of_pointee(p, 2, own_count);
+                        if (i >= 0)
+                        {
+                            out.push_back({i, pos});
+                        }
+                    });
+                return out;
+            }
+
+            /**
+             * @brief 写回方法的唯一形参所绑定的 own 模板形参下标。
+             *
+             * @internal 形参声明必须恰一个，且它的类型（剥一层）指向 own
+             *           模板形参；不是这个形态时为空。
+             */
+            [[nodiscard]]
+            static auto writeback_tp_index(
+                const CXCursor& method,
+                int             own_count) -> std::optional<int>
+            {
+                int parm_count = 0;
+                int index = -1;
+                for_each_child(
+                    method,
+                    [&](const CXCursor& p)
+                    {
+                        if (cg::clang::kind(p) != CXCursor_ParmDecl)
+                        {
+                            return;
+                        }
+                        ++parm_count;
+                        if (index < 0)
+                        {
+                            index = tp_index_of_pointee(p, 1, own_count);
+                        }
+                    });
+                if (parm_count != 1 || index < 0)
+                {
+                    return std::nullopt;
+                }
+                return index;
+            }
+
             [[nodiscard]]
             static auto is_outparam_wrapper_class(const CXCursor& cls)
                 -> std::optional<OutparamWrapper>
@@ -1168,11 +1259,6 @@ export namespace cg::analysis
                 {
                     return std::nullopt;
                 }
-                struct Binding
-                {
-                    int index;
-                    int pos;
-                };
                 struct FieldShape
                 {
                     int      index;
@@ -1183,9 +1269,9 @@ export namespace cg::analysis
                     int      index;
                     CXCursor decl;
                 };
-                std::vector<Binding>        bindings;
-                std::vector<FieldShape>     fields;
-                std::vector<WritebackShape> writebacks;
+                std::vector<OutparamCtorBinding> bindings;
+                std::vector<FieldShape>          fields;
+                std::vector<WritebackShape>      writebacks;
                 for_each_child(
                     cls,
                     [&](const CXCursor& ch)
@@ -1193,73 +1279,26 @@ export namespace cg::analysis
                         const CXCursorKind k = cg::clang::kind(ch);
                         if (k == CXCursor_FieldDecl)
                         {
-                            if (const auto core =
-                                    cg::clang::canonical_pointee_spelling(
-                                        ch,
-                                        2))
+                            const int i = tp_index_of_pointee(ch, 2, own_count);
+                            if (i >= 0)
                             {
-                                const int i = own_tp_index(*core, own_count);
-                                if (i >= 0)
-                                {
-                                    fields.push_back({i, ch});
-                                }
+                                fields.push_back({i, ch});
                             }
                             return;
                         }
                         if (k == CXCursor_Constructor)
                         {
-                            int pos = -1;
-                            for_each_child(
-                                ch,
-                                [&](const CXCursor& p)
-                                {
-                                    if (cg::clang::kind(p) != CXCursor_ParmDecl)
-                                    {
-                                        return;
-                                    }
-                                    ++pos;
-                                    if (const auto core = cg::clang::
-                                            canonical_pointee_spelling(p, 2))
-                                    {
-                                        const int i =
-                                            own_tp_index(*core, own_count);
-                                        if (i >= 0)
-                                        {
-                                            bindings.push_back({i, pos});
-                                        }
-                                    }
-                                });
+                            bindings.append_range(
+                                ctor_tp_bindings(ch, own_count));
                             return;
                         }
                         if (k == CXCursor_CXXMethod
                             && !cg::clang::is_static_method(ch))
                         {
-                            int parm_count = 0;
-                            int wb_index = -1;
-                            for_each_child(
-                                ch,
-                                [&](const CXCursor& p)
-                                {
-                                    if (cg::clang::kind(p) != CXCursor_ParmDecl)
-                                    {
-                                        return;
-                                    }
-                                    ++parm_count;
-                                    if (wb_index < 0)
-                                    {
-                                        if (const auto core = cg::clang::
-                                                canonical_pointee_spelling(
-                                                    p,
-                                                    1))
-                                        {
-                                            wb_index =
-                                                own_tp_index(*core, own_count);
-                                        }
-                                    }
-                                });
-                            if (parm_count == 1 && wb_index >= 0)
+                            if (const auto i =
+                                    writeback_tp_index(ch, own_count))
                             {
-                                writebacks.push_back({wb_index, ch});
+                                writebacks.push_back({*i, ch});
                             }
                         }
                     });
@@ -1267,8 +1306,8 @@ export namespace cg::analysis
                 {
                     return std::nullopt; // 无绑定，或多 T** 绑定形参：no-op
                 }
-                const Binding bind = bindings.front();
-                const auto    field_matches = [&](const FieldShape& f)
+                const OutparamCtorBinding bind = bindings.front();
+                const auto field_matches = [&](const FieldShape& f)
                 { return f.index == bind.index; };
                 // 存储字段唯一性：index 匹配的 dp 字段候选必须恰 1
                 // 个。双候选时首 个匹配选法无法证明构造绑定的就是它（构造绑
@@ -1815,7 +1854,7 @@ export namespace cg::analysis
             {
                 const CXCursor        want = normalize_record_decl(base);
                 std::vector<CXCursor> frontier{derived};
-                std::unordered_set<std::string> seen{cg::clang::usr(derived)};
+                cg::util::StringSet   seen{cg::clang::usr(derived)};
                 for (int depth = 0;
                      depth < 6 && !frontier.empty() && seen.size() <= 64;
                      ++depth)
@@ -2810,7 +2849,7 @@ export namespace cg::analysis
                 {
                     cast_claim = cast_claim_target(rhs);
                 }
-                std::string    related_var = ref_var_name(rhs);
+                std::string related_var = ref_var_name(rhs);
                 // 断链 1（赋值侧）：RHS 是透传 getter 调用（*pp = p.Get() /
                 // x.f = q.Get()）时槽引用取 getter 接收者——值 = 壳实例槽的
                 // pointee（getter 的 pattern #ret 恒空，@fn 返回边是死路）。
@@ -2902,8 +2941,8 @@ export namespace cg::analysis
                 {
                     return;
                 }
-                const auto emit_cast_claim = [&](const std::string& owner,
-                                                 const std::string& var)
+                const auto emit_cast_claim =
+                    [&](const std::string& owner, const std::string& var)
                 {
                     if (cast_claim.empty() || owner.empty() || var.empty())
                     {
@@ -8337,8 +8376,8 @@ export namespace cg::analysis
                 {
                     return;
                 }
-                std::unordered_map<std::string, int> params;
-                int                                  ordinal = 0;
+                cg::util::StringMap<int> params;
+                int                      ordinal = 0;
                 for_each_child(
                     fn,
                     [&](const CXCursor& ch)
@@ -8379,9 +8418,9 @@ export namespace cg::analysis
              * 拒收——其库内无符号，连边也无 SymId，属正确降级）。
              */
             void ext_field_def(
-                const CXCursor&                             node,
-                const std::unordered_map<std::string, int>& params,
-                const std::string&                          entry_caller)
+                const CXCursor&                 node,
+                const cg::util::StringMap<int>& params,
+                const std::string&              entry_caller)
             {
                 const std::vector<CXCursor> kids = direct_children(node);
                 if (kids.size() != 2)
@@ -8457,10 +8496,10 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             bool ext_field_use(
-                const CXCursor&                             call,
-                const CXCursor&                             callee,
-                const std::string&                          host_usr,
-                const std::unordered_map<std::string, int>& params)
+                const CXCursor&                 call,
+                const CXCursor&                 callee,
+                const std::string&              host_usr,
+                const cg::util::StringMap<int>& params)
             {
                 const CXCursor fld = cg::clang::referenced(callee);
                 if (cg::clang::kind(fld) != CXCursor_FieldDecl)
@@ -8544,10 +8583,10 @@ export namespace cg::analysis
              *    形态）不采——宁漏勿猜。
              */
             void collect_param_invokes(
-                const CXCursor&                             node,
-                const std::string&                          host_usr,
-                const std::unordered_map<std::string, int>& params,
-                const std::string&                          entry_caller = {})
+                const CXCursor&                 node,
+                const std::string&              host_usr,
+                const cg::util::StringMap<int>& params,
+                const std::string&              entry_caller = {})
             {
                 for_each_child(
                     node,

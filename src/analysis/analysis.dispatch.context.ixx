@@ -74,12 +74,7 @@ export namespace cg::analysis
              * @internal 调用方持有 string_view 键，直查免逐次构造临
              *           时键。
              */
-            std::unordered_map<
-                std::string,
-                std::int64_t,
-                cg::util::string_hash,
-                std::equal_to<>>
-                by_key;
+            cg::util::StringMap<std::int64_t> by_key;
             /**
              * @brief 直接成员含 pure virtual 方法的记录集。
              * @internal "具体类"判定的图内口径：只看直接声明，继承的
@@ -96,23 +91,19 @@ export namespace cg::analysis
             std::unordered_map<std::int64_t, std::map<std::int64_t, int>>
                 dist_of;
             /** @brief 前置声明键兜底索引（首个 miss 键触发构建）。 */
-            std::optional<
-                std::unordered_map<std::string, std::vector<std::int64_t>>>
+            std::optional<cg::util::StringMap<std::vector<std::int64_t>>>
                 trimmed_key_ids;
             /** @brief 槽级声明面索引（首个命中站点触发构建）。 */
-            std::optional<
-                std::unordered_map<std::string, const PropagatedHint*>>
+            std::optional<cg::util::StringMap<const PropagatedHint*>>
                 hint_by_slot;
             /** @brief 排除域闭包 memo（键 = 原始静态键序列）。 */
-            std::unordered_map<std::string, std::shared_ptr<const Subtree>>
-                xeno_scope_of;
+            cg::util::StringMap<std::shared_ptr<const Subtree>> xeno_scope_of;
             /** @brief 折算缺边行集（首个守卫查询触发构建）。 */
             std::optional<std::unordered_set<std::int64_t>> fold_gap_rows;
             /** @brief 起点记录 -> 折算缺边命中 memo。 */
             std::unordered_map<std::int64_t, bool> fold_gap_chain_of;
             /** @brief 同名方法行索引（首个闭包守卫查询触发构建）。 */
-            std::optional<
-                std::unordered_map<std::string, std::vector<std::int64_t>>>
+            std::optional<cg::util::StringMap<std::vector<std::int64_t>>>
                 method_rows_by_name;
             /** @brief method -> 闭包缺边 memo。 */
             std::unordered_map<std::int64_t, bool> closure_gap_of;
@@ -194,7 +185,9 @@ export namespace cg::analysis
          * @internal WHERE 投影直取 R(I) 边界行：行集与
          *           all_type_hints 全表读后内存过滤 source==External
          *           且 var_name==external_slot 的旧行集逐行相等，免
-         *           整表物化。
+         *           整表物化。行里的类型集是类型编号：逐个反查字符串表
+         *           取文本，再按键解析成符号（沿用带"剥文件段"兜底的
+         *           解析）。
          */
         inline ResolveContext::ResolveContext(
             cg::db::GraphStore&                  store,
@@ -226,9 +219,11 @@ export namespace cg::analysis
             {
                 ExternalReach& reach = external_of[row.owner_id];
                 reach.reason = row.fallback_reason;
-                for (const std::string& key : parse_string_array(row.type_set))
+                for (const cg::db::TypeId type_id : row.type_ids)
                 {
-                    if (const auto id = id_of_key(key); id.has_value())
+                    if (const auto id = id_of_key(
+                            store.str_of(static_cast<cg::db::StrId>(type_id)));
+                        id.has_value())
                     {
                         reach.ids.insert(*id);
                     }
@@ -296,8 +291,7 @@ export namespace cg::analysis
          */
         [[nodiscard]]
         inline auto first_declared_hint(
-            const std::unordered_map<std::string, const PropagatedHint*>&
-                                  by_slot,
+            const cg::util::StringMap<const PropagatedHint*>& by_slot,
             const PropagatedSite& site) -> const PropagatedHint*
         {
             if (!site.receiver_owner_key.empty())

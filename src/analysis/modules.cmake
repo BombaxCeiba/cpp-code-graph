@@ -6,6 +6,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     analysis.points_to.ixx
     analysis.collect.ixx
     analysis.snapshot.ixx
+    analysis.typeorder.ixx
     analysis.propagate.ixx
     analysis.dispatch.graph.ixx
     analysis.dispatch.context.ixx

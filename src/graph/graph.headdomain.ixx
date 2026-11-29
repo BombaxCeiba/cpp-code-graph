@@ -34,10 +34,10 @@ export namespace cg::graph
              *        分解在开 / 内存库外的极端形态按启用判定构造）。 */
             std::optional<headcache::HeadCache> headcache_;
             /** @brief 归属文件 → 闭包摘要（运行期只读快照，缓存键输入）。 */
-            std::unordered_map<std::string, std::string> head_closure_of_;
+            cg::util::StringMap<std::string> head_closure_of_;
             /** @brief 主文件路径 → 内容哈希（缓存主文件锚输入；无哈希者
              *         不参与缓存——桥不建、记录跳过）。 */
-            std::unordered_map<std::string, std::string> hc_main_hash_of_;
+            cg::util::StringMap<std::string> hc_main_hash_of_;
             /** @brief 观察者增量合并（包含差量 add 方向）的站点文件集。 */
             std::unordered_set<cg::db::FileId> bump_feed_;
             /** @brief 指令摘要的写回载荷（提交后落 file_instr_digest）。 */

@@ -57,7 +57,8 @@ handle 与 schema-mirror 两个测试单元、纯 C 冒烟测试 `sqlite_smoke.c
 
 | 模块 | 文件 | 导入（项目内） | GMF 第三方 include | 职责 |
 |---|---|---|---|---|
-| `cg.util` | `src/util/util.ixx`（+ `cg.util.json` = `src/util/util.json.ixx`、`cg.util.platform` = `src/util/util.platform.ixx`、`cg.util.handle` = `src/util/util.handle.ixx`、`cg.util.ownedptr` = `src/util/util.ownedptr.ixx`，均由总接口模块再导出） | — | `cpp_yyjson.hpp`（仅在 `cg.util.json` 中，带 §10.2 的 assert 垫片）；平台头（`io.h`/`windows.h`/`objbase.h` 或 `unistd.h`/`dirent.h`/`dlfcn.h`/`sys/mman.h`；封装单元清单里的单元，另有少数单元为了不涉及资源的系统调用而包含） | 版本串；FNV-1a 64；限定名拆分/拼接；路径规范化（正斜杠、小写盘符）；`PathCaseCache` + 磁盘大小写重拼写；内存 `Interner` 缓存；基于 yyjson-cpp 的最小 JSON 读/写门面；`cg.util.handle` 的拥有型句柄与删除器、`cg.util.ownedptr` 的带删除器拥有型指针、`cg.util.platform` 的控制台与管道 stdin 探测（直接取用或释放操作系统资源的单元清单见下文“C 接口资源的持有规则与封装单元”） |
+| `cg.util` | `src/util/util.ixx`（+ `cg.util.json` = `src/util/util.json.ixx`、`cg.util.platform` = `src/util/util.platform.ixx`、`cg.util.handle` = `src/util/util.handle.ixx`、`cg.util.ownedptr` = `src/util/util.ownedptr.ixx`、`cg.util.xxhash` = `src/util/util.xxhash.ixx`，均由总接口模块再导出） | `cg.util.xxhash` | `cpp_yyjson.hpp`（仅在 `cg.util.json` 中，带 §10.2 的 assert 垫片）；平台头（`io.h`/`windows.h`/`objbase.h` 或 `unistd.h`/`dirent.h`/`dlfcn.h`/`sys/mman.h`；封装单元清单里的单元，另有少数单元为了不涉及资源的系统调用而包含） | 版本串；签名哈希 `sig_hash_of`（xxh3，经 `cg.util.xxhash`）；限定名拆分/拼接；路径规范化（正斜杠、小写盘符）；`PathCaseCache` + 磁盘大小写重拼写；内存 `Interner` 缓存；基于 yyjson-cpp 的最小 JSON 读/写门面；字符串键哈希表的容器别名与哈希器 `string_hash`（xxh3）；`cg.util.handle` 的拥有型句柄与删除器、`cg.util.ownedptr` 的带删除器拥有型指针、`cg.util.platform` 的控制台与管道 stdin 探测（直接取用或释放操作系统资源的单元清单见下文“C 接口资源的持有规则与封装单元”） |
+| `cg.util.xxhash` | `src/util/util.xxhash.ixx`（经总接口 `cg.util` 再导出） | — | `xxhash.h`（仅在 `cg.util.xxhash` 中） | xxHash 正式版之上的唯一门面：xxh3 一次算完的 64 位与 128 位两个函数（种子恒为零；64 位函数有一个直接收文本的重载，结果就是哈希值类型），外加一个带种子的 64 位一次算完函数，只给分析快照的文件整体摘要用，种子取自程序身份串。签名哈希、字符串键哈希表的哈希器、类型集区段与组合键里的字符串字段都走种子为零的那两个 |
 | `cg.util.pcre2`、`cg.util.regex` | `src/util/util.pcre2.ixx`、`src/util/util.regex.ixx`（不经总接口 `cg.util` 再导出） | `cg.util.regex` 导入 `cg.util.pcre2` | `pcre2.h`（仅在 `cg.util.pcre2` 中，8 位码元宽度） | `cg.util.pcre2` 是 PCRE2 C 接口的纯再导出（函数、不透明类型、选项与返回值常量；不设包装类、不含实现）；`cg.util.regex` 是钩子受限正则路径的匹配层：一个编译好的模式对象拥有匹配数据块与匹配上下文，给出全名字匹配（首尾两个锚定选项）、部分匹配（不带选项位）与能否匹配空串（按部分匹配语义用空串试一次）三个查询，每次匹配带显式的步数上限，结局三分（命中、不命中、触限等错误；扫描层把第三类按不命中处理并累计其数目，交出口披露） |
 | `cg.cli.scan.names` | `src/cli/cli.scan.names.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util.regex`、`cg.db.schema`、`cg.db.store`、`cg.db.query.dumpkeys`；`cg.cli.hook` 导入它 | — | 钩子受限正则路径的符号名表扫描：按段物化符号名、逐名匹配，先按全匹配扫一遍，零命中且模式不能匹配空串时再按部分匹配重扫一遍，返回命中名与步数触限的名字数（属于产出最终命中名的那一遍）；段间与段内截止探针由调用方以可调用对象注入，触线即整体放弃。不读环境变量、不读时钟、不决定命中之后的出口 |
 | `cg.cli.lookup.name` | `src/cli/cli.lookup.name.ixx`（不经总接口 `cg.cli` 再导出） | 只导入标准库；`cg.cli.hook` 导入它 | — | 钩子查找路径对符号名的两处形态判定：限定链在尖括号之外最后一个双冒号处切开（模板实参里的双冒号不是分隔符）；名字能否原样当作查找模式重查回来（裸标识符不受长度护栏约束，其余形态不超过模式长度上限、不含正则特殊字符与控制字符、尖括号之外没有双冒号；噪声词由调用方结合词表排除）。纯字符串判定，不碰库 |
@@ -66,7 +67,7 @@ handle 与 schema-mirror 两个测试单元、纯 C 冒烟测试 `sqlite_smoke.c
 | `cg.db.tables` | `src/db/db.tables.ixx`（入口，自身不声明任何内容，只再导出下面四个子模块；不经总接口 `cg.db` 再导出）+ `cg.db.tables.core`（`db.tables.core.ixx`）、`cg.db.tables.graph`（`db.tables.graph.ixx`）、`cg.db.tables.sites`（`db.tables.sites.ixx`）、`cg.db.tables.analysis`（`db.tables.analysis.ixx`） | — | `sqlpp23/core/name/create_name_tag.h`（仅宏） | sqlpp23 表模型（命名空间 `cg::db::tab`），手写形状，表与表互不引用：`core` 是元数据与字符串表、kind/边类型字典、sqlite 目录表的只读模型、文件登记、指纹、失败条目、实时变更协调各表，加聚合与连接用的全部别名标签；`graph` 是符号、边、包含、导入四张表；`sites` 是类型线索与调用点两张表；`analysis` 是传播槽、透传包装、实例桥传入侧与体内调用侧、符号贡献登记五张表。用到表模型名字的单元自己 `import cg.db.tables;` |
 | `cg.clang` | `src/clang/clang.ixx` + `cg.clang.loader`、`cg.clang.capi`（`clang.capi.ixx`）、`cg.clang.driver`、`cg.clang.tu`（`clang.tu.ixx`）、`cg.clang.compile_db`（`clang.compile_db.ixx`）、`cg.clang.bmi` | `cg.util` | `clang-c/Index.h`（仅在 `cg.clang.capi` 中） | `cg.clang.capi` 再导出 CX 类型 + RAII（`Str`、`Index`、`Tu`）+ 薄游标门面（kind/spelling/location/children/…）；`cg.clang.tu` 解析 + 诊断；`cg.clang.compile_db` 读取 compile_commands.json、对命令串分词、构建每 TU 的 argv |
 | `cg.extract` | `src/extract/extract.ixx` + `cg.extract.model`（`extract.model.ixx`）、`cg.extract.visitor`（`extract.visitor.ixx`） | `cg.clang`、`cg.util` | — | `cg.extract.model` 的纯记录类型（`SymbolRec`、`EdgeRec`、`IncludeRec`、`ImportRec`、`TuExtract`）+ 那个唯一的 `unique_key` 构建器（单一事实来源，§4）；`cg.extract.visitor` 遍历一个 TU 的游标树并产出记录（具名模块 import 来自 `CXCursor_ModuleImportDecl`、主文件过滤）。纯函数：无 DB、无 I/O |
-| `cg.analysis` | `src/analysis/analysis.ixx` + `cg.analysis.model`（`analysis.model.ixx`）、`cg.analysis.collect`（`analysis.collect.ixx`）、`cg.analysis.points_to`（`analysis.points_to.ixx`）、`cg.analysis.propagate`（`analysis.propagate.ixx`）、`cg.analysis.dispatch`（`analysis.dispatch.ixx`） | `cg.clang`、`cg.db`、`cg.util` | — | 动态派发分析（schema v11）。`model`：纯数据 + 置信度阶梯 + 字节一致的 `unique_key` 构建器（analysis 不能导入 `cg.extract`）；`collect`：第二次定向 AST 遍历，产出 `TuAnalysis`（L0 线索：声明、`new T`、聚合、`make_unique/shared`、转型、`&obj`、实参；纯数据，无游标离开工作线程）；`points_to`：`TypeOracle` 接缝（今天是桩，全程序指针/别名分析将来只替换该模块）；`propagate`：L1 函数内别名/返回值流 + L2 对已持久化提示/调用点的全局工作列表不动点（有界、确定）；`dispatch`：重写家族 ∩ 动态类型集合 → `virtual_dispatch` 边 + 候选集 + 如实回退。**依赖栅栏（既定设计）：analysis → 仅 db/clang；graph/cli → analysis；extract/db/clang 绝不导入 analysis**（由 `tests/portability_scan.cmake` 强制） |
+| `cg.analysis` | `src/analysis/analysis.ixx` + `cg.analysis.model`（`analysis.model.ixx`）、`cg.analysis.collect`（`analysis.collect.ixx`）、`cg.analysis.points_to`（`analysis.points_to.ixx`）、`cg.analysis.propagate`（`analysis.propagate.ixx`）、`cg.analysis.snapshot`（`analysis.snapshot.ixx`）、`cg.analysis.typeorder`（`analysis.typeorder.ixx`）、`cg.analysis.dispatch`（`analysis.dispatch.ixx`） | `cg.clang`、`cg.db`、`cg.util` | — | 动态派发分析（schema v11）。`model`：纯数据 + 置信度阶梯 + 字节一致的 `unique_key` 构建器（analysis 不能导入 `cg.extract`）；`collect`：第二次定向 AST 遍历，产出 `TuAnalysis`（L0 线索：声明、`new T`、聚合、`make_unique/shared`、转型、`&obj`、实参；纯数据，无游标离开工作线程）；`points_to`：`TypeOracle` 接缝（今天是桩，全程序指针/别名分析将来只替换该模块）；`propagate`：L1 函数内别名/返回值流 + L2 对已持久化提示/调用点的全局工作列表不动点（有界、确定）；`snapshot`（`analysis.snapshot.ixx`）与 `typeorder`（`analysis.typeorder.ixx`）：传播槽侧状态的紧凑完整转储——144 字节的槽记录就是内存里的记录原样（身份用字符串表的稳定编号，初始集与上一轮结果共用一个去重的类型集区段数组，静态类型与源文件编号是扁平数组，少数没有编号的文本留一段原样字节），读回时映射文件、用带种子的 xxh3 对整个文件算一遍与元数据表里的哈希比对（种子是程序身份串：应用版本、格式版本、槽行版本、库结构版本与布局自述），然后整块拷贝加少量指针修正；上一轮结果只读地留在每条记录里，本轮值放在另外的成员里，新快照在写出时合成（快照只是加速器，删掉结果不变）；`typeorder`：本轮类型表与按名次截断；`dispatch`：重写家族 ∩ 动态类型集合 → `virtual_dispatch` 边 + 候选集 + 如实回退。**依赖栅栏（既定设计）：analysis → 仅 db/clang；graph/cli → analysis；extract/db/clang 绝不导入 analysis**（由 `tests/portability_scan.cmake` 强制） |
 | `cg.graph` | `src/graph/graph.ixx` + `cg.graph.build`（`graph.build.ixx`）、`cg.graph.traverse`（`graph.traverse.ixx`） | `cg.extract`、`cg.analysis`、`cg.db`、`cg.util` | — | `cg.graph.build` 批量导入（两阶段：先符号，后边解析级联）、真增量索引（指纹陈旧检查、include 闭包脏扩展、悬空边重解析、覆盖完备的按文件替换、带具名失败类别的模块 BMI 输入校验——SCHEMA.md §7）；`cg.graph.traverse` 面向 callers/callees/impact/trace 的 BFS/最短路径算法、变更集传播（changes）、include 环检查（在已解析 include 图上求 SCC；IncludeResolver 位于此模块，`cg.graph.build` 导入它，双方共享同一套解析规则） |
 | `cg.cli` | `src/cli/cli.ixx`（总接口：run_main，再导出整个家族）+ `cg.cli.parse`（`cli.parse.ixx`）、`cg.cli.render`（`cli.render.ixx`）、`cg.cli.runners`（`cli.runners.ixx`，共享主干：引擎准备、命令列表解析、索引收尾、store 打开与模块单元扫描管道）、`cg.cli.commands`（`cli.commands.ixx`：查询执行器 + 分发，它导入四个 runner 模块——即汇聚点）以及 runner 模块 `cg.cli.index`/`cg.cli.update`/`cg.cli.msbuild`/`cg.cli.config`（各自内联持有入口函数与私有辅助函数） | `cg.graph`、`cg.db`、`cg.util`、（`cg.clang`、`cg.msbuild` 仅在 runner/主干模块中） | — | `cg.cli.parse`：argv → `Command` 变体 + 用法错误/exit 2；`cg.cli.render`：文本与 JSON 输出形态（JSON 经 `cg.util.json`）；`cg.cli.runners`：共享主干；`cg.cli.commands`：查询执行器 + 分发；四个 runner 模块内联持有各自入口（它们曾是实现单元——点分名模块重构废除了这种无 BMI 的拆分后，现在全部是接口）。分层无环：commands → runner 模块 → runners → parse/render；总接口再导出一切，故 `import cg.cli;` 不变 |
 | `app.main` | `src/app/main.ixx` | `cg.cli` | — | `export int main()`（已验证模式；clang 的 `-Wmain-attached-to-named-module` 是良性噪声）。顶层 try/catch、退出码映射 |
@@ -77,6 +78,16 @@ handle 与 schema-mirror 两个测试单元、纯 C 冒烟测试 `sqlite_smoke.c
 再导出子模块，自身不声明任何大块内容。（历史上这些是模块分区；点分名
 模块重构把分区语法化解为普通点分名模块，因此总接口的 `import cg.util;`
 表面不变。）
+
+### 字符串键的哈希表
+
+键是 `std::string` 或 `std::string_view` 的哈希表不直接写 `std::unordered_map` / `std::unordered_set`，一律用 `cg.util` 里的容器别名：`cg::util::StringMap<V>`、`cg::util::StringSet`、`cg::util::StringViewMap<V>`、`cg::util::StringViewSet`。别名的哈希器是 `cg::util::string_hash`，相等比较是透明的 `std::equal_to<>`，所以查表时可以直接传 `string_view`，不必先构造 `std::string`；要换哈希算法只改 `string_hash` 一处。`string_hash` 的哈希值取 xxh3（经门面 `cg.util.xxhash`，种子为零）。GCC 的标准库只在哈希器“登记成慢哈希”或“调用时可能抛出”时才把哈希值存进节点，其余哈希器在插入、查找走过桶内节点、扩容重排、删除时都要重算。登记要特化标准库的内部登记表，而只 `import std;` 的单元既看不到那个名字，也看不到 `__GLIBCXX__` 这类标准库头里的宏，所以不登记：GCC 编译器下（`__GNUC__` 且不是 `__clang__`，判别常量是 `cg::util::is_gcc`）本项目自己的哈希器（字符串键的 `string_hash`，整数键的 `SlotIdHash`、`SlotKeyHash`、`EdgeFeed::KeyHash`）调用运算符都写成 `noexcept(!cg::util::is_gcc)`（它们实际不会抛出），标准库因此把哈希值存进节点；另两个编译器下保持 `noexcept`。全仓的自定义哈希器统一这一条规则。透明删除（给 `erase` 传 `string_view`）不要用：clang 构建树自带的 libc++ 还没有它。键为其它类型的哈希表照旧用标准库容器。
+
+### 查表哈希的来源
+
+查表用的哈希有三类做法。字符串键、类型集区段（一段连续的整数数组）与组合键里的字符串字段用 xxh3，经门面 `cg.util.xxhash` 调 xxHash 正式版，种子一律为零。只含整数的组合键把整数原样揉进去，不过标准库哈希：提交段由五个整数组成的站点键逐个经 `cg.util` 的 `mix_hash`；两个编号组成的槽键只混合一次不够（小整数只落在结果的低位），用 `cg.util` 的 `pair_hash`（先把两个数拼进 64 位，再一次乘法摊开）。两者都比 xxh3 对十几字节的输入快，而有的标准库对整数做逐字节的乘法。带字符串的组合键（边身份、线索与调用点的去重键）把字符串字段各算一次 xxh3，整数与小标志原样，再逐个 `mix_hash`。库的流式接口不用。键就是一个整数的哈希表照旧用标准库哈希。文件内容、命令与清单的“变没变”判断用的是内容摘要 SHA-256，不属于查表哈希，不在这里的范围内。
+
+哈希函数决定了哈希表的遍历顺序。凡是结果依赖遍历顺序的地方——遍历结果进了输出、写进了库、或者有“先到先得”的逻辑——都要显式排序，不能依赖遍历顺序：换哈希算法、换编译器的标准库都会让遍历顺序变。
 
 ### C 接口资源的持有规则与封装单元
 
@@ -219,7 +230,10 @@ compile_commands.json
   `kind|namespace|name|defining_file_path[|p<sig_hash>][|c]`
   （`|c` 标记 const 方法；参数后缀仅用于函数类 kind）。它驻留进 `str`
   表；`symbols.unique_key_id` 为 UNIQUE，因此 sym_id 跨重索引稳定——按文件
-  替换依赖这一点。
+  替换依赖这一点。`sig_hash` 是规范参数类型列表（拼写以逗号连接）的 xxh3
+  值（64 位、种子为零，经 `cg.util.xxhash`）按有符号 64 位的重解释，全仓
+  唯一实现是 `cg::util::sig_hash_of`；换了哈希算法，重载符号的唯一键会变，
+  已有库要重建。
 - 两阶段导入（§2）之所以存在，是因为 TU A 的调用目标位于 TU B；对着完整
   的符号索引解析消除了 TU 顺序敏感性。
 - CALLS 解析级联（3 级，在参考语料库上实测；边上的 `confidence` 记录哪一
@@ -346,12 +360,17 @@ endfunction()
 # validates CPPYYJSON_PFR_TARGET). Pins and OPTIONS verbatim below
 # (all proven GREEN on this machine):
 #   pfr        boostorg/pfr            boost-1.92.0                       -> Boost::pfr
-#   yyjson     ibireme/yyjson          1f934d2aaee3e2d016fc1f271b6a01388581dcbf (static, tests/doc/misc/fuzzer OFF)
+#   yyjson     ibireme/yyjson          0.13.0 (static, tests/doc/misc/fuzzer OFF)
 #   cpp_yyjson BombaxCeiba/yyjson-cpp  2ed9d20e485a5040e64165b8990ed0682dce458c (GIT_SUBMODULES "",
-#              CPPYYJSON_PFR_TARGET=Boost::pfr, CPPYYJSON_USE_STD_FORMAT=ON, test/bench OFF)
-#   sqlpp23    rbock/sqlpp23           7e8c9a7fde5a7bcc6a1cf694c29a4e9a886ffeb6
+#              GIT_SHALLOW FALSE, CPPYYJSON_PFR_TARGET=Boost::pfr, CPPYYJSON_USE_STD_FORMAT=ON, test/bench OFF)
+#   sqlpp23    rbock/sqlpp23           0.70
 #              (BUILD_SQLITE3_CONNECTOR=ON, BUILD_WITH_MODULES=ON -> import sqlpp23.core / sqlpp23.sqlite3)
-# All: GIT_SHALLOW TRUE, SYSTEM YES, EXCLUDE_FROM_ALL YES, URLs "${GITHUB_MIRROR_URL}/<org>/<repo>.git"
+#   tree-sitter        tree-sitter/tree-sitter          v0.27.1 (DOWNLOAD_ONLY; lib/src/lib.c -> cg::treesitter)
+#   tree-sitter-bash   tree-sitter/tree-sitter-bash     v0.25.1 (DOWNLOAD_ONLY; src/parser.c + src/scanner.c -> cg::treesitter_bash)
+#   pcre2      PCRE2Project/pcre2 release archive pcre2-10.49 (URL + SHA256; static pcre2-8-static -> cg::pcre2, no JIT)
+#   xxhash     Cyan4973/xxHash          v0.8.4 (DOWNLOAD_ONLY; xxhash.c -> cg::xxhash)
+# All: SYSTEM YES, EXCLUDE_FROM_ALL YES; the git ones GIT_SHALLOW TRUE (cpp_yyjson: FALSE),
+# URLs "${GITHUB_MIRROR_URL}/<org>/<repo>.git"
 
 _config_sqlite3()
 _config_libclang()
@@ -359,13 +378,19 @@ _cpm_add_pfr()
 _cpm_add_yyjson()
 _cpm_add_yyjson_cpp()
 _cpm_add_sqlpp23()
+_cpm_add_treesitter()
+_cpm_add_treesitter_bash()
+_cpm_add_pcre2()
+_cpm_add_xxhash()
 ```
 消费规则（单一所有者、GMF include 位置）：
 
 - `cg_core` 链接 `cg::sqlite3`、`cg::libclang`、`sqlpp23::sqlite3_module`
   （连带拖入 `sqlpp23::core_module`）、`cpp_yyjson::cpp_yyjson`、
   `cg::pcre2`（PCRE2 10.49，静态库，解释器档、不开即时编译；目标公开
-  头文件目录与静态链接宏）。
+  头文件目录与静态链接宏）、`cg::xxhash`（xxHash v0.8.4，静态库；上游
+  把构建清单放在 `build/cmake` 下、仓库根目录没有，内容包管理器只下载
+  不配置，由接线脚本把 `xxhash.c` 编成静态库，头文件目录经目标公开）。
 - sqlpp23 被直接 import（`import sqlpp23.core; import sqlpp23.sqlite3;`）
   ——在本工具链上已验证；不需要包装 .ixx。原生 DDL/PRAGMA 经连接的调用
   运算符 `db(R"(...)")` 走；手写的 schema 结构在 GMF 中使用仅宏头文件
@@ -383,6 +408,10 @@ _cpm_add_sqlpp23()
 - yyjson-cpp 只能经 `cg.util.json` 的门面触达。
 - PCRE2 只能经 `cg.util.pcre2` 的再导出触达；只有 `cg.util.regex` 与
   它的测试导入该单元。
+- xxHash 只能经 `cg.util.xxhash` 的门面触达：库头文件只出现在该单元的
+  全局模块片段，库函数与库类型对导入方不可见；对外给种子为零的查表函数
+  （64 位函数另有一个直接收文本的重载），另有一个带种子的 64 位函数只给
+  分析快照的文件整体摘要用。
 - libclang 只能经 `cg.clang.capi` 的导出触达。
 - SQLite 3.54.0 amalgamation 只是已文档化的升级路径——v1 不要接线。
 

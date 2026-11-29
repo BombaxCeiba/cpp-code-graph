@@ -4,8 +4,7 @@
  * @brief 波式分解域（值语义域对象）：解析期逐波拆解的驻留槽、账本与
  *        intern 表，及提交期回放的判据。
  *
- * @internal cg.graph.build 以值成员嵌入并再导出本单元。构建族共用的
- *           哈希混合步（mix_hash）唯一定义在此，编排层经导入消费。
+ * @internal cg.graph.build 以值成员嵌入并再导出本单元。
  */
 
 export module cg.graph.waveflush;
@@ -21,14 +20,6 @@ export namespace cg::graph
 {
     namespace detail
     {
-        /** @brief 哈希混合步（黄金比例扰动；组合键哈希的单点实现）。 */
-        // ccg-out-param: 哈希种子读改写（seed 进出的标准 combine
-        // 形态，非结果承载）
-        constexpr void mix_hash(std::size_t& h, std::size_t v) noexcept
-        {
-            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        }
-
         /**
          * @brief 波式分解域：解析期逐波把成功 TU 的重型载荷拆解进
          *        "槽 + 账本"并即刻释放原始载荷（内存峰值的收益来源）。
@@ -138,14 +129,9 @@ export namespace cg::graph
             bool      fb_active_ = false; // 本运行启用了波式分解
             long long fb_wave_size_ = 0;  // 波大小（TU 数；0 = 关）
             /** @brief keep 集消费游标（账本与 jobs 序同序，单调推进）。 */
-            std::size_t               fb_keep_cursor_ = 0;
-            std::vector<FlushLamSlot> fb_lams_;
-            std::unordered_map<
-                std::string,
-                std::uint32_t,
-                cg::util::string_hash,
-                std::equal_to<>>
-                fb_lam_of_;
+            std::size_t                        fb_keep_cursor_ = 0;
+            std::vector<FlushLamSlot>          fb_lams_;
+            cg::util::StringMap<std::uint32_t> fb_lam_of_;
             /** @brief 类型线索槽：首现定序+首写胜出（upsert 冲突忽略不刷列）。
              */
             std::vector<cg::analysis::TypeHintRec> fb_hints_;
@@ -159,11 +145,7 @@ export namespace cg::graph
             double                    t_flush_us_ = 0;
             std::int64_t              fb_waves_ = 0; // 已拆解波数（观测面）
             std::vector<FlushSymSlot> fb_syms_;
-            std::unordered_map<
-                std::string,
-                std::uint32_t,
-                cg::util::string_hash,
-                std::equal_to<>>
+            cg::util::StringMap<std::uint32_t>
                 fb_sym_of_; // 拥有键串；值 = fb_syms_ 下标
             std::vector<FlushEdgeSlot> fb_edges_;
             /** @brief 边槽哈希桶：哈希（槽身份）→
@@ -172,19 +154,11 @@ export namespace cg::graph
             std::unordered_map<std::size_t, std::vector<std::uint32_t>>
                                        fb_edge_of_;
             std::vector<FlushLedgerTu> fb_ledger_;
-            std::unordered_map<
-                std::string,
-                std::uint32_t,
-                cg::util::string_hash,
-                std::equal_to<>>
+            cg::util::StringMap<std::uint32_t>
                 fb_key_intern_; // 唯一键串 → intern 号
             std::vector<const std::string*>
                 fb_key_list_; // intern 号 → 键串（节点稳定）
-            std::unordered_map<
-                std::string,
-                std::uint32_t,
-                cg::util::string_hash,
-                std::equal_to<>>
+            cg::util::StringMap<std::uint32_t>
                 fb_path_intern_;                           // 路径串 → intern 号
             std::vector<const std::string*> fb_path_list_; // intern 号 → 路径串
             /** @brief 文件 → 本批新发射键 intern
@@ -231,39 +205,46 @@ export namespace cg::graph
             }
 
             /**
-             * @brief 边身份哈希：字符串键去重的哈希半边。
+             * @brief 边身份哈希：字符串键去重的哈希半边。六个字符串字段
+             *        各算一次 xxh3，整数与小标志原样，按固定顺序经
+             *        mix_hash 揉进种子。
              *
              * @internal 等价性根据见 FlushEdgeSlot 的说明——(src 键, dst 身份,
              *           kind, 站点路径, 行) 到解析后站点键的映射是单射，字符
              *           串键去重与解析后键去重在行集与行序上逐字节等价。
              */
             [[nodiscard]]
-            static auto edge_hash_(const cg::extract::EdgeRec& e) -> std::size_t
+            std::size_t edge_hash_(const cg::extract::EdgeRec& e)
             {
-                std::size_t h = std::hash<std::string_view>{}(e.src_key);
-                detail::mix_hash(h, e.dst.is_key ? 1 : 0);
-                detail::mix_hash(h, std::hash<std::string_view>{}(e.dst.key));
-                detail::mix_hash(
+                std::size_t h = cg::util::xxhash::hash64(e.src_key);
+                h = cg::util::mix_hash(h, e.dst.is_key ? 1 : 0);
+                h = cg::util::mix_hash(h, cg::util::xxhash::hash64(e.dst.key));
+                h = cg::util::mix_hash(
                     h,
-                    std::hash<std::string_view>{}(e.dst.meta.name));
-                detail::mix_hash(
+                    cg::util::xxhash::hash64(e.dst.meta.name));
+                h = cg::util::mix_hash(
                     h,
-                    std::hash<std::string_view>{}(e.dst.meta.ns));
-                detail::mix_hash(
+                    cg::util::xxhash::hash64(e.dst.meta.ns));
+                h = cg::util::mix_hash(
                     h,
-                    std::hash<std::string_view>{}(e.dst.meta.parent));
-                detail::mix_hash(
+                    cg::util::xxhash::hash64(e.dst.meta.parent));
+                h = cg::util::mix_hash(
                     h,
                     e.dst.meta.sig_hash.has_value()
                         ? static_cast<std::size_t>(*e.dst.meta.sig_hash)
                         : std::size_t{0});
-                detail::mix_hash(h, e.dst.meta.const_method ? 1 : 0);
-                detail::mix_hash(h, static_cast<std::size_t>(e.dst.meta.kind));
-                detail::mix_hash(h, e.dst.meta.arg_dep ? 1 : 0);
-                detail::mix_hash(h, static_cast<std::size_t>(e.kind));
-                detail::mix_hash(h, std::hash<std::string_view>{}(e.site_file));
-                detail::mix_hash(h, static_cast<std::size_t>(e.site_line));
-                return h;
+                h = cg::util::mix_hash(h, e.dst.meta.const_method ? 1 : 0);
+                h = cg::util::mix_hash(
+                    h,
+                    static_cast<std::size_t>(e.dst.meta.kind));
+                h = cg::util::mix_hash(h, e.dst.meta.arg_dep ? 1 : 0);
+                h = cg::util::mix_hash(h, static_cast<std::size_t>(e.kind));
+                h = cg::util::mix_hash(
+                    h,
+                    cg::util::xxhash::hash64(e.site_file));
+                return cg::util::mix_hash(
+                    h,
+                    static_cast<std::size_t>(e.site_line));
             }
 
             /**
@@ -375,6 +356,48 @@ export namespace cg::graph
             }
 
             /**
+             * @brief 线索去重键的哈希：属主键、文件、变量名三个字符串字段
+             *        各算一次 xxh3，行、列、来源原样，经 mix_hash 揉进种子
+             *        （写法同 edge_hash_）。
+             */
+            [[nodiscard]]
+            std::size_t hint_hash_(const cg::analysis::TypeHintRec& h)
+            {
+                std::size_t seed = cg::util::xxhash::hash64(h.owner_key);
+                seed =
+                    cg::util::mix_hash(seed, cg::util::xxhash::hash64(h.file));
+                seed =
+                    cg::util::mix_hash(seed, static_cast<std::size_t>(h.line));
+                seed =
+                    cg::util::mix_hash(seed, static_cast<std::size_t>(h.col));
+                seed = cg::util::mix_hash(
+                    seed,
+                    cg::util::xxhash::hash64(h.var_name));
+                return cg::util::mix_hash(
+                    seed,
+                    static_cast<std::size_t>(static_cast<int>(h.source)));
+            }
+
+            /**
+             * @brief 调用点去重键的哈希：调用者键、文件两个字符串字段各算
+             *        一次 xxh3，行、列、两个标志原样，经 mix_hash 揉进种子
+             *        （写法同 edge_hash_）。
+             */
+            [[nodiscard]]
+            std::size_t site_hash_(const cg::analysis::CallSiteRec& c)
+            {
+                std::size_t seed = cg::util::xxhash::hash64(c.caller_key);
+                seed =
+                    cg::util::mix_hash(seed, cg::util::xxhash::hash64(c.file));
+                seed =
+                    cg::util::mix_hash(seed, static_cast<std::size_t>(c.line));
+                seed =
+                    cg::util::mix_hash(seed, static_cast<std::size_t>(c.col));
+                seed = cg::util::mix_hash(seed, c.is_virtual ? 1 : 0);
+                return cg::util::mix_hash(seed, c.indirect ? 1 : 0);
+            }
+
+            /**
              * @brief 单 TU 分析载荷去重入槽（槽+账本的本义补全）。
              *
              * @internal lambda：末写胜出（upsert_symbol 冲突走 SYM_REFRESH 刷
@@ -386,18 +409,9 @@ export namespace cg::graph
             {
                 for (cg::analysis::TypeHintRec& h : lt.analysis.hints)
                 {
-                    std::size_t kh = std::hash<std::string_view>{}(h.owner_key);
-                    detail::mix_hash(kh, std::hash<std::string_view>{}(h.file));
-                    detail::mix_hash(kh, static_cast<std::size_t>(h.line));
-                    detail::mix_hash(kh, static_cast<std::size_t>(h.col));
-                    detail::mix_hash(
-                        kh,
-                        std::hash<std::string_view>{}(h.var_name));
-                    detail::mix_hash(
-                        kh,
-                        static_cast<std::size_t>(static_cast<int>(h.source)));
-                    std::vector<std::uint32_t>& chain = fb_hint_of_[kh];
-                    bool                        dup = false;
+                    std::vector<std::uint32_t>& chain =
+                        fb_hint_of_[hint_hash_(h)];
+                    bool dup = false;
                     for (const std::uint32_t ci : chain)
                     {
                         const cg::analysis::TypeHintRec& e = fb_hints_[ci];
@@ -418,15 +432,9 @@ export namespace cg::graph
                 }
                 for (cg::analysis::CallSiteRec& c : lt.analysis.call_sites)
                 {
-                    std::size_t kh =
-                        std::hash<std::string_view>{}(c.caller_key);
-                    detail::mix_hash(kh, std::hash<std::string_view>{}(c.file));
-                    detail::mix_hash(kh, static_cast<std::size_t>(c.line));
-                    detail::mix_hash(kh, static_cast<std::size_t>(c.col));
-                    detail::mix_hash(kh, c.is_virtual ? 1 : 0);
-                    detail::mix_hash(kh, c.indirect ? 1 : 0);
-                    std::vector<std::uint32_t>& chain = fb_site_of_[kh];
-                    bool                        dup = false;
+                    std::vector<std::uint32_t>& chain =
+                        fb_site_of_[site_hash_(c)];
+                    bool dup = false;
                     for (const std::uint32_t ci : chain)
                     {
                         const cg::analysis::CallSiteRec& e = fb_sites_[ci];
@@ -473,11 +481,10 @@ export namespace cg::graph
              */
             [[nodiscard]]
             auto fresh_union_has_(
-                const std::unordered_map<
-                    cg::db::FileId,
-                    std::unordered_set<std::string>>& fresh_union,
-                cg::db::FileId                        f,
-                const std::string&                    key) const -> bool
+                const std::unordered_map<cg::db::FileId, cg::util::StringSet>&
+                                   fresh_union,
+                cg::db::FileId     f,
+                const std::string& key) const -> bool
             {
                 if (!fb_active_)
                 {
@@ -499,12 +506,7 @@ export namespace cg::graph
             {
                 fb_keep_cursor_ = 0;
                 std::vector<FlushLamSlot>().swap(fb_lams_);
-                std::unordered_map<
-                    std::string,
-                    std::uint32_t,
-                    cg::util::string_hash,
-                    std::equal_to<>>()
-                    .swap(fb_lam_of_);
+                cg::util::StringMap<std::uint32_t>().swap(fb_lam_of_);
                 std::vector<cg::analysis::TypeHintRec>().swap(fb_hints_);
                 std::unordered_map<std::size_t, std::vector<std::uint32_t>>()
                     .swap(fb_hint_of_);
@@ -512,29 +514,14 @@ export namespace cg::graph
                 std::unordered_map<std::size_t, std::vector<std::uint32_t>>()
                     .swap(fb_site_of_);
                 std::vector<FlushSymSlot>().swap(fb_syms_);
-                std::unordered_map<
-                    std::string,
-                    std::uint32_t,
-                    cg::util::string_hash,
-                    std::equal_to<>>()
-                    .swap(fb_sym_of_);
+                cg::util::StringMap<std::uint32_t>().swap(fb_sym_of_);
                 std::vector<FlushEdgeSlot>().swap(fb_edges_);
                 std::unordered_map<std::size_t, std::vector<std::uint32_t>>()
                     .swap(fb_edge_of_);
                 std::vector<FlushLedgerTu>().swap(fb_ledger_);
-                std::unordered_map<
-                    std::string,
-                    std::uint32_t,
-                    cg::util::string_hash,
-                    std::equal_to<>>()
-                    .swap(fb_key_intern_);
+                cg::util::StringMap<std::uint32_t>().swap(fb_key_intern_);
                 std::vector<const std::string*>().swap(fb_key_list_);
-                std::unordered_map<
-                    std::string,
-                    std::uint32_t,
-                    cg::util::string_hash,
-                    std::equal_to<>>()
-                    .swap(fb_path_intern_);
+                cg::util::StringMap<std::uint32_t>().swap(fb_path_intern_);
                 std::vector<const std::string*>().swap(fb_path_list_);
                 std::unordered_map<
                     cg::db::FileId,

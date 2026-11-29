@@ -633,8 +633,8 @@ export namespace cg::cli
             }
 
             std::vector<std::pair<std::string, std::string>>
-                                            deduped; // (喂入, 规范)
-            std::unordered_set<std::string> seen;
+                                deduped; // (喂入, 规范)
+            cg::util::StringSet seen;
             for (const std::string& p : raw)
             {
                 std::error_code ec;

@@ -59,10 +59,10 @@ export namespace cg::clang
          * 与每个参数类型中浮现。
          */
         void record_decls_of_type(
-            const CXType&                    t,
-            int                              depth,
-            std::vector<CXCursor>&           out,
-            std::unordered_set<std::string>& seen)
+            const CXType&          t,
+            int                    depth,
+            std::vector<CXCursor>& out,
+            cg::util::StringSet&   seen)
         {
             constexpr int         MAX_DEPTH = 8;
             constexpr std::size_t MAX_RECORDS = 32;
@@ -222,7 +222,7 @@ export namespace cg::clang
         {
             t = detail::api().clang_getCursorType(c);
         }
-        std::unordered_set<std::string> seen;
+        cg::util::StringSet seen;
         detail::record_decls_of_type(t, 0, out, seen);
         return out;
     }

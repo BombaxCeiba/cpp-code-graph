@@ -37,9 +37,9 @@ namespace cg::db::tab
     {
         SQLPP_NAME_TAG_GUTS(owner_id, ownerId);
     };
-    export struct TypeHints_VarName_tag
+    export struct TypeHints_VarId_tag
     {
-        SQLPP_NAME_TAG_GUTS(var_name, varName);
+        SQLPP_NAME_TAG_GUTS(var_id, varId);
     };
     export struct TypeHints_FileId_tag
     {
@@ -77,14 +77,18 @@ namespace cg::db::tab
     {
         SQLPP_NAME_TAG_GUTS(related_var, relatedVar);
     };
-    export struct TypeHints_RelatedKey_tag
+    export struct TypeHints_RelatedKeyId_tag
     {
-        SQLPP_NAME_TAG_GUTS(related_key, relatedKey);
+        SQLPP_NAME_TAG_GUTS(related_key_id, relatedKeyId);
     };
 
     /**
      * @brief 类型线索（schema v9）：owner 符号内某变量/形参/返回槽的动态
-     *        类型候选集（JSON 数组）。
+     *        类型候选集。
+     *
+     * @internal 变量名与关联键存字符串表里的编号（0 表示没有关联键）；
+     *           类型集是类型编号数组的字节块（每个元素 4 字节小端、按编号
+     *           升序、去重，空集是长度为 0 的字节块），不是 JSON 文本。
      */
     export struct TypeHints_
     {
@@ -100,11 +104,11 @@ namespace cg::db::tab
             using data_type = ::sqlpp::integral;
             using has_default = std::false_type;
         };
-        struct VarName
+        struct VarId
         {
-            using _sqlpp_name_tag = TypeHints_VarName_tag;
-            using data_type = ::sqlpp::text;
-            using has_default = std::true_type;
+            using _sqlpp_name_tag = TypeHints_VarId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
         };
         struct FileId
         {
@@ -127,8 +131,8 @@ namespace cg::db::tab
         struct TypeSet
         {
             using _sqlpp_name_tag = TypeHints_TypeSet_tag;
-            using data_type = ::sqlpp::text;
-            using has_default = std::true_type;
+            using data_type = ::sqlpp::blob;
+            using has_default = std::false_type;
         };
         struct Source
         {
@@ -160,10 +164,10 @@ namespace cg::db::tab
             using data_type = ::sqlpp::text;
             using has_default = std::true_type;
         };
-        struct RelatedKey
+        struct RelatedKeyId
         {
-            using _sqlpp_name_tag = TypeHints_RelatedKey_tag;
-            using data_type = ::sqlpp::text;
+            using _sqlpp_name_tag = TypeHints_RelatedKeyId_tag;
+            using data_type = ::sqlpp::integral;
             using has_default = std::true_type;
         };
         SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(type_hints, typeHints);
@@ -172,7 +176,7 @@ namespace cg::db::tab
             T,
             HintId,
             OwnerId,
-            VarName,
+            VarId,
             FileId,
             Line,
             Col,
@@ -182,10 +186,10 @@ namespace cg::db::tab
             FallbackReason,
             ParamIndex,
             RelatedVar,
-            RelatedKey>;
+            RelatedKeyId>;
         using _required_insert_columns = ::sqlpp::detail::type_set<
             ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, OwnerId>,
-            ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, VarName>,
+            ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, VarId>,
             ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, FileId>,
             ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, Line>,
             ::sqlpp::column_t<::sqlpp::table_t<TypeHints_>, Col>,

@@ -61,6 +61,10 @@ target_link_libraries(cg_core PUBLIC
     # 钩子受限正则路径的匹配引擎：再导出单元在全局模块片段包含
     # 引擎头文件，头文件路径与静态链接宏经目标公开。
     cg::pcre2
+    # 查表哈希 xxh3 的来源：门面 cg.util.xxhash 在全局模块片段包含
+    # 库头文件，头文件路径经目标公开；库的源码文件由第三方接线编成
+    # 这个静态库。
+    cg::xxhash
     sqlpp23::sqlite3_module
     cpp_yyjson::cpp_yyjson)
 if(MSVC)

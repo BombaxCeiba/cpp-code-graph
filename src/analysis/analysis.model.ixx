@@ -472,8 +472,8 @@ export namespace cg::analysis
     }
 
     /**
-     * @brief 签名哈希：与 cg.extract::sig_hash_of 逐字节相同（FNV-1a64，
-     *        参数拼写以 ',' 连接）。
+     * @brief 签名哈希：与 cg.extract::sig_hash_of 逐字节相同（xxh3，64 位，
+     *        种子为零；参数拼写以 ',' 连接）。
      *
      * 两层都已收编 cg::util::sig_hash_of（该值进 unique_key 与库列，全仓
      * 单一实现逐位不变）；本名是 analysis 层的既有导出面，转发保持调用点
@@ -978,6 +978,25 @@ export namespace cg::analysis
     {
 
         /**
+         * @brief 解析 JSON 文本；文本不合法时返回空，不向外抛。
+         *
+         * @internal 解析失败由门面按异常上报，这里接住并折成"没有返回值"。
+         */
+        [[nodiscard]]
+        inline auto try_parse_document(std::string_view text)
+            -> std::optional<cg::util::json::Document>
+        {
+            try
+            {
+                return cg::util::json::Document::parse(text);
+            }
+            catch (const std::runtime_error&)
+            {
+                return std::nullopt;
+            }
+        }
+
+        /**
          * @brief 经 yyjson 门面把 JSON 文本读成字符串数组的行集。
          *
          * 根须为数组；元素为字符串则成单元素行，元素为数组则取其全部字符串
@@ -989,17 +1008,7 @@ export namespace cg::analysis
             -> std::vector<std::vector<std::string>>
         {
             std::vector<std::vector<std::string>> rows;
-            const auto doc = [&]() -> std::optional<cg::util::json::Document>
-            {
-                try
-                {
-                    return cg::util::json::Document::parse(text);
-                }
-                catch (const std::runtime_error&)
-                {
-                    return std::nullopt;
-                }
-            }();
+            const auto doc = try_parse_document(text);
             if (!doc.has_value())
             {
                 return rows;

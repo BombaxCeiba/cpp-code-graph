@@ -35,10 +35,10 @@ export namespace cg::clang
     {
         std::vector<ModuleFeed> feeds; // 模块名 -> 绝对 bmi 路径
         /** @brief feeds 的反向视图（绝对 pcm 路径 -> 模块名）。 */
-        std::unordered_map<std::string, std::string> module_of_pcm;
+        cg::util::StringMap<std::string> module_of_pcm;
         /** @brief 逐模块的 P1689 requires 闭包（"usages"），即上述契约
          *  下消费编译应投喂的精确集合。 */
-        std::unordered_map<std::string, std::vector<std::string>> usages;
+        cg::util::StringMap<std::vector<std::string>> usages;
     };
 
     namespace detail
@@ -145,9 +145,9 @@ export namespace cg::clang
          * @internal 一个目标的全部模块条目共享同一份姊妹 CXXModules.json，
          * 且 load() 在测试中可能反复运行。
          */
-        auto bmi_map_cache() -> std::unordered_map<std::string, BmiMap>&
+        auto bmi_map_cache() -> cg::util::StringMap<BmiMap>&
         {
-            static std::unordered_map<std::string, BmiMap> cache;
+            static cg::util::StringMap<BmiMap> cache;
             return cache;
         }
 

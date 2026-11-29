@@ -183,9 +183,9 @@ export namespace cg::clang
 
         /** @brief 生产记录按 key 首插或整条覆写（overwrite 门控）。 */
         inline void upsert_producer(
-            std::unordered_map<std::string, ProducerRec>& producers,
-            ProducerRec                                   rec,
-            bool                                          overwrite)
+            cg::util::StringMap<ProducerRec>& producers,
+            ProducerRec                       rec,
+            bool                              overwrite)
         {
             if (rec.key.empty())
             {

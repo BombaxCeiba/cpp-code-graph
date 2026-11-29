@@ -142,9 +142,8 @@ export namespace cg::cli::render
             methods,
             fields);
         // 分组：own 先、基类按首见序；逐组渲染（无继承时单组=旧形态）。
-        std::vector<std::string> group_order;
-        std::unordered_map<std::string, std::vector<const cg::db::MemberRow*>>
-            groups;
+        std::vector<std::string>                                   group_order;
+        cg::util::StringMap<std::vector<const cg::db::MemberRow*>> groups;
         for (const auto& m : rows)
         {
             if (!groups.contains(m.origin))

@@ -261,7 +261,7 @@ export namespace cg::clang
          * @internal 不在映射中的单元（cl 路由的单元、或记录缺席者）无权威
          * 可守、回落基线 argv。
          */
-        std::unordered_map<std::string, CompileCommand> recorded;
+        cg::util::StringMap<CompileCommand> recorded;
         /**
          * @brief 本趟服务的构建配置签名（诊断用）。
          *
@@ -1160,12 +1160,11 @@ export namespace cg::clang
          */
         [[nodiscard]]
         inline auto merge_manifest_entries(
-            BmiManifest&                           target,
-            const BmiManifest&                     disk,
-            const std::unordered_set<std::string>& skip_keys = {})
-            -> std::size_t
+            BmiManifest&               target,
+            const BmiManifest&         disk,
+            const cg::util::StringSet& skip_keys = {}) -> std::size_t
         {
-            std::unordered_set<std::string> keys;
+            cg::util::StringSet keys;
             keys.reserve(target.entries.size());
             for (const BmiEntry& e : target.entries)
             {
@@ -1345,8 +1344,8 @@ export namespace cg::clang
                     roots.push_back(root);
                 }
             }
-            std::vector<std::string> versions; // 工具集版本串
-            std::unordered_map<std::string, std::string> dir_of;
+            std::vector<std::string>         versions; // 工具集版本串
+            cg::util::StringMap<std::string> dir_of;
             for (const std::string& vs_root : roots)
             {
                 for (const fs::directory_entry& edition :
@@ -2361,7 +2360,7 @@ export namespace cg::clang
                 files.push_back(cg::util::norm_path(cc->file));
                 flags_per_file.push_back(std::move(flags));
             }
-            std::unordered_map<std::string, ScanRule> classic_rules;
+            cg::util::StringMap<ScanRule> classic_rules;
             {
                 // 纯头单元条目的 primary-output 回显为空（TU 无模块产
                 // 出，扫描器不回显注入的 -o 名）：条数与待扫清单相符时
@@ -2700,13 +2699,12 @@ export namespace cg::clang
          */
         [[nodiscard]]
         auto topo_layers(
-            const std::unordered_map<std::string, BmiNode>& nodes,
-            const std::vector<std::string>&                 interface_names)
+            const cg::util::StringMap<BmiNode>& nodes,
+            const std::vector<std::string>&     interface_names)
             -> std::vector<std::vector<std::string>>
         {
-            std::unordered_map<std::string, std::size_t> degree;
-            std::unordered_map<std::string, std::vector<std::string>>
-                dependents;
+            cg::util::StringMap<std::size_t>              degree;
+            cg::util::StringMap<std::vector<std::string>> dependents;
             for (const std::string& name : interface_names)
             {
                 const auto it = nodes.find(name);
@@ -2767,9 +2765,9 @@ export namespace cg::clang
          */
         [[nodiscard]]
         auto closure_of(
-            const std::string&                                         name,
-            const std::unordered_map<std::string, BmiNode>&            nodes,
-            std::unordered_map<std::string, std::vector<std::string>>& memo)
+            const std::string&                             name,
+            const cg::util::StringMap<BmiNode>&            nodes,
+            cg::util::StringMap<std::vector<std::string>>& memo)
             -> std::vector<std::string>
         {
             if (const auto it = memo.find(name); it != memo.end())
@@ -2780,8 +2778,8 @@ export namespace cg::clang
             const auto               it = nodes.find(name);
             if (it != nodes.end())
             {
-                std::unordered_set<std::string> seen;
-                std::vector<std::string>        stack = it->second.direct;
+                cg::util::StringSet      seen;
+                std::vector<std::string> stack = it->second.direct;
                 while (!stack.empty())
                 {
                     const std::string dep = stack.back();
@@ -2824,10 +2822,9 @@ export namespace cg::clang
          */
         [[nodiscard]]
         auto requires_std(
-            const std::vector<ScanRequire>&                            reqs,
-            const std::unordered_map<std::string, BmiNode>&            nodes,
-            std::unordered_map<std::string, std::vector<std::string>>& memo)
-            -> bool
+            const std::vector<ScanRequire>&                reqs,
+            const cg::util::StringMap<BmiNode>&            nodes,
+            cg::util::StringMap<std::vector<std::string>>& memo) -> bool
         {
             return std::ranges::any_of(
                 reqs,
@@ -2942,12 +2939,10 @@ export namespace cg::clang
         {
             const fs::path manifest_path{
                 fs::path{engine_dir} / "manifest.json"};
-            std::unordered_set<std::string> target_set(
-                targets.begin(),
-                targets.end());
-            std::error_code read_ec;
-            BmiManifest     manifest;
-            bool            have_manifest = false;
+            cg::util::StringSet target_set(targets.begin(), targets.end());
+            std::error_code     read_ec;
+            BmiManifest         manifest;
+            bool                have_manifest = false;
             if (fs::is_regular_file(manifest_path, read_ec))
             {
                 if (const auto manifest_text =
@@ -2982,7 +2977,7 @@ export namespace cg::clang
                     // （被失效的键绝不复活）。读文本的 helper 返回即销毁
                     // 句柄——Windows 上未以 FILE_SHARE_DELETE 打开的句柄会
                     // 挡住随后的 atomic_replace，写前不留句柄。
-                    std::unordered_set<std::string> keys;
+                    cg::util::StringSet keys;
                     for (const BmiEntry& e : manifest.entries)
                     {
                         keys.insert(std::format("{}\n{}", e.name, e.command));
@@ -3192,18 +3187,18 @@ export namespace cg::clang
          */
         struct StdBuildCtx
         {
-            const SelfBuildOptions&                          opt;
-            const StdModuleSource&                           std_source;
-            const std::string&                               driver;
-            const std::string&                               config_dir;
-            const std::string&                               engine_dir;
-            const std::string&                               shared_ccg_root;
-            const std::string&                               engine_key;
-            const std::string&                               engine_version;
-            const std::string&                               cl_std;
-            const std::vector<std::string>&                  langopt_axes;
-            const std::unordered_map<std::string, BmiEntry>& prior;
-            bool                                             dialect_cl = false;
+            const SelfBuildOptions&              opt;
+            const StdModuleSource&               std_source;
+            const std::string&                   driver;
+            const std::string&                   config_dir;
+            const std::string&                   engine_dir;
+            const std::string&                   shared_ccg_root;
+            const std::string&                   engine_key;
+            const std::string&                   engine_version;
+            const std::string&                   cl_std;
+            const std::vector<std::string>&      langopt_axes;
+            const cg::util::StringMap<BmiEntry>& prior;
+            bool                                 dialect_cl = false;
         };
 
         /**
@@ -3624,8 +3619,8 @@ export namespace cg::clang
          */
         [[nodiscard]]
         inline auto unit_scan_flags_of(
-            const ScanFlagsBase&                                    base,
-            const std::unordered_map<std::string, MsvcModuleStrip>& stripped,
+            const ScanFlagsBase&                        base,
+            const cg::util::StringMap<MsvcModuleStrip>& stripped,
             const std::string& file) -> std::vector<std::string>
         {
             if (base.db)
@@ -3668,13 +3663,13 @@ export namespace cg::clang
          */
         [[nodiscard]]
         inline auto scan_unit_batch(
-            const ScanFlagsBase&                                    base,
-            const std::unordered_map<std::string, MsvcModuleStrip>& stripped,
-            const std::string&                                      argv0,
-            const std::string&                                      scan_deps,
-            const std::vector<std::string>&                         files,
-            bool                            module_units_batch,
-            const std::vector<std::string>* unified_flags = nullptr)
+            const ScanFlagsBase&                        base,
+            const cg::util::StringMap<MsvcModuleStrip>& stripped,
+            const std::string&                          argv0,
+            const std::string&                          scan_deps,
+            const std::vector<std::string>&             files,
+            bool                                        module_units_batch,
+            const std::vector<std::string>*             unified_flags = nullptr)
             -> P1689Scan
         {
             std::vector<std::vector<std::string>> per_file;
@@ -3720,14 +3715,14 @@ export namespace cg::clang
          * 记名（工人线程里未捕获的 C++ 异常会终止整个进程）。
          */
         inline void run_layer_build_task(
-            const std::vector<LayerPrep>&                   preps,
-            std::vector<LayerOutcome>&                      outcomes,
-            const std::unordered_map<std::string, BmiNode>& nodes,
-            const std::string&                              driver,
-            const std::string&                              engine_dir,
-            const std::string&                              db_config_label,
-            bool                                            dialect_cl,
-            std::size_t                                     idx)
+            const std::vector<LayerPrep>&       preps,
+            std::vector<LayerOutcome>&          outcomes,
+            const cg::util::StringMap<BmiNode>& nodes,
+            const std::string&                  driver,
+            const std::string&                  engine_dir,
+            const std::string&                  db_config_label,
+            bool                                dialect_cl,
+            std::size_t                         idx)
         {
             namespace fs = std::filesystem;
             const LayerPrep& prep = preps[idx];
@@ -3873,9 +3868,9 @@ export namespace cg::clang
 
         /** @brief 条目产物路径的规范绝对形记进引用集（孤儿清扫豁免面）。 */
         inline void note_referenced_artifact(
-            std::unordered_set<std::string>& referenced,
-            const std::string&               engine_dir,
-            const BmiEntry&                  e)
+            cg::util::StringSet& referenced,
+            const std::string&   engine_dir,
+            const BmiEntry&      e)
         {
             namespace fs = std::filesystem;
             referenced.insert(
@@ -3977,14 +3972,13 @@ export namespace cg::clang
          * 允许 overlay；文本 STL 包含（stdafx 形态）单独绝不触发。
          */
         inline void apply_degrade_rules_for(
-            CompileCommand&                                 cc,
-            const std::vector<ScanRequire>&                 reqs,
-            std::vector<ModuleFeed>&                        feeds,
-            bool                                            dialect_cl,
-            const std::unordered_map<std::string, BmiNode>& nodes,
-            std::unordered_map<std::string, std::vector<std::string>>&
-                                            closure_memo,
-            const std::vector<std::string>& toolset_roots)
+            CompileCommand&                                cc,
+            const std::vector<ScanRequire>&                reqs,
+            std::vector<ModuleFeed>&                       feeds,
+            bool                                           dialect_cl,
+            const cg::util::StringMap<BmiNode>&            nodes,
+            cg::util::StringMap<std::vector<std::string>>& closure_memo,
+            const std::vector<std::string>&                toolset_roots)
         {
             attach_header_unit_overlay(cc, reqs);
             const bool needs_std = requires_std(reqs, nodes, closure_memo);
@@ -4038,16 +4032,14 @@ export namespace cg::clang
          */
         [[nodiscard]]
         inline auto module_feeds_error(
-            const std::vector<std::string>&                 names,
-            std::vector<ModuleFeed>&                        feeds,
-            const std::vector<std::string>*                 reference_names,
-            const std::unordered_map<std::string, BmiNode>& nodes,
-            std::unordered_map<std::string, std::vector<std::string>>&
-                closure_memo,
-            const std::unordered_map<std::string, std::string>&
-                ambiguous_of_name,
-            const std::unordered_map<std::string, std::string>&
-                std_node_failure) -> std::optional<std::string>
+            const std::vector<std::string>&                names,
+            std::vector<ModuleFeed>&                       feeds,
+            const std::vector<std::string>*                reference_names,
+            const cg::util::StringMap<BmiNode>&            nodes,
+            cg::util::StringMap<std::vector<std::string>>& closure_memo,
+            const cg::util::StringMap<std::string>&        ambiguous_of_name,
+            const cg::util::StringMap<std::string>&        std_node_failure)
+            -> std::optional<std::string>
         {
             std::map<std::string, std::string> resolved; // 有序、去重
             for (const std::string& direct : names)
@@ -4128,12 +4120,12 @@ export namespace cg::clang
          * @brief 按源路径归属把扫描规则映射回待扫单元表。
          */
         inline void populate_unit_rules(
-            const std::vector<ScanRule>&               rules,
-            const std::vector<std::string>&            scan_units,
-            std::unordered_map<std::string, ScanRule>& rule_of_unit)
+            const std::vector<ScanRule>&    rules,
+            const std::vector<std::string>& scan_units,
+            cg::util::StringMap<ScanRule>&  rule_of_unit)
         {
             rule_of_unit.clear();
-            std::unordered_map<std::string, ScanRule> by_source;
+            cg::util::StringMap<ScanRule> by_source;
             for (const ScanRule& rule : rules)
             {
                 for (const ScanProvide& p : rule.provides)
@@ -4606,16 +4598,14 @@ export namespace cg::clang
         // /reference 的名字是构建系统声明的消费名单，喂给注入与扫描器结
         // 果取并集（扫描器漏检由它兜底）。gnu 方言命令无这些开关，剥离是
         // 逐字节恒等操作。
-        std::unordered_map<std::string, detail::MsvcModuleStrip>
-            stripped_recorded;
+        cg::util::StringMap<detail::MsvcModuleStrip> stripped_recorded;
         for (const auto& [file, rec] : opt.recorded)
         {
             detail::MsvcModuleStrip strip =
                 detail::strip_msvc_module_switches(rec.argv);
             stripped_recorded.emplace(file, std::move(strip));
         }
-        std::unordered_map<std::string, std::vector<std::string>>
-            reference_modules;
+        cg::util::StringMap<std::vector<std::string>> reference_modules;
         for (const auto& [file, strip] : stripped_recorded)
         {
             if (!strip.references.empty())
@@ -4647,7 +4637,7 @@ export namespace cg::clang
         std::string              scan_argv0;
         std::vector<std::string> scan_units;
         {
-            std::unordered_set<std::string> seen;
+            cg::util::StringSet seen;
             for (const std::string& unit : module_units)
             {
                 const std::string norm = cg::util::norm_path(unit);
@@ -4657,7 +4647,7 @@ export namespace cg::clang
                 }
             }
         }
-        std::unordered_map<std::string, ScanRule> rule_of_unit;
+        cg::util::StringMap<ScanRule> rule_of_unit;
         std::string batch_scan_err; // 初始整批扫描的 stderr 首行（归属模糊）
         {
             detail::P1689Scan batch = detail::scan_unit_batch(
@@ -4738,7 +4728,7 @@ export namespace cg::clang
                 }
             }
         }
-        std::unordered_map<std::string, std::string> scan_err_of_unit;
+        cg::util::StringMap<std::string> scan_err_of_unit;
         for (const std::string& unit : scan_units)
         {
             if (rule_of_unit.contains(unit))
@@ -4784,7 +4774,7 @@ export namespace cg::clang
                     std::move(strip.references));
             }
         }
-        std::unordered_map<std::string, ScanRule> classic_rules;
+        cg::util::StringMap<ScanRule> classic_rules;
         for (const CompileCommand& cc : classic)
         {
             if (!text_has_import(cc.file))
@@ -5062,7 +5052,7 @@ export namespace cg::clang
                 }
             }
         }
-        std::unordered_map<std::string, BmiEntry> prior;
+        cg::util::StringMap<BmiEntry> prior;
         for (BmiEntry& e : manifest.entries)
         {
             prior.emplace(
@@ -5075,9 +5065,9 @@ export namespace cg::clang
         manifest.config_key = config_key;
         manifest.toolset_id = std_source.toolset_id;
 
-        std::unordered_map<std::string, detail::BmiNode> nodes;
-        std::unordered_map<std::string, std::string>     source_of_name;
-        std::unordered_map<std::string, std::string>     ambiguous_of_name;
+        cg::util::StringMap<detail::BmiNode> nodes;
+        cg::util::StringMap<std::string>     source_of_name;
+        cg::util::StringMap<std::string>     ambiguous_of_name;
 
         for (const auto& [unit, rule] : rule_of_unit)
         {
@@ -5138,9 +5128,7 @@ export namespace cg::clang
             order.insert(order.end(), layer.begin(), layer.end());
         }
         {
-            const std::unordered_set<std::string> ordered{
-                order.begin(),
-                order.end()};
+            const cg::util::StringSet ordered{order.begin(), order.end()};
             for (const std::string& name : interface_names)
             {
                 if (ordered.contains(name))
@@ -5272,7 +5260,7 @@ export namespace cg::clang
             }
         }
 
-        std::unordered_map<std::string, std::string> std_node_failure;
+        cg::util::StringMap<std::string> std_node_failure;
         if (std_available)
         {
             detail::BmiNode node;
@@ -5312,7 +5300,7 @@ export namespace cg::clang
         {
             detail::ensure_cache_dir(config_dir);
         }
-        std::unordered_map<std::string, std::vector<std::string>> closure_memo;
+        cg::util::StringMap<std::vector<std::string>> closure_memo;
         // 闭包预算：closure_of 只读构建期不变的 direct 字段（扫描期冻结），
         // 循环前按展平序一次算齐——此后含层内并行任务全程只读零锁。
         for (const std::string& name : order)
@@ -5703,7 +5691,7 @@ export namespace cg::clang
             // 收集的是模块级依赖源，失败记录把它们压进 deps_json。
             std::vector<std::string> failure_dep_paths;
             {
-                std::unordered_set<std::string> dep_names;
+                cg::util::StringSet dep_names;
                 for (const ScanRequire& rq : rit->second.requires_names)
                 {
                     dep_names.insert(rq.name);
@@ -5946,12 +5934,12 @@ export namespace cg::clang
             constexpr std::chrono::hours grace{1};
             // pcm 拼写为 "`<config_key>`/`<module>`.pcm"；首段不是本趟配置键
             // 即兄弟配置的产物——即便 --force/--full 也不回收。
-            std::unordered_set<std::string> live;
+            cg::util::StringSet live;
             for (const BmiEntry& e : manifest.entries)
             {
                 live.insert(detail::bmi_entry_key(e.name, e.command));
             }
-            std::unordered_set<std::string> dropped;
+            cg::util::StringSet dropped;
             for (auto& [key, entry] : prior)
             {
                 if (live.contains(key))
@@ -5991,7 +5979,7 @@ export namespace cg::clang
                         {
                             // 本趟已写出的条目不在 skip 集里——并集按身份
                             // 键去重；只有显式丢弃的键被排除。
-                            std::unordered_set<std::string> skip;
+                            cg::util::StringSet skip;
                             for (const std::string& key : dropped)
                             {
                                 skip.insert(key);
@@ -6032,8 +6020,8 @@ export namespace cg::clang
             // 宽限，且不在重新读取的完整清单（含兄弟配置）引用集中。
             // 清单读不回时整段跳过——没有完整引用集就无法证明任何文件
             // 是孤儿，宁可留盘也不误删别的配置。
-            std::unordered_set<std::string> referenced;
-            bool                            have_disk_manifest = false;
+            cg::util::StringSet referenced;
+            bool                have_disk_manifest = false;
             {
                 for (const BmiEntry& e : manifest.entries)
                 {

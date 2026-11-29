@@ -1,50 +1,37 @@
 /**
  * @module cg.analysis.snapshot
  *
- * @brief 槽侧内存态的多段单文件快照：dispatch 提交后原子落盘，下一
- *        进程装载时 mmap 恢复 + 按文件指纹 delta，替代 hints 全表读与
- *        analysis_slots 全表读（warm）。
+ * @brief 类型传播槽侧状态的紧凑完整转储：提交后原子落盘，下一进程映射
+ *        文件、整体校验一遍哈希后直接装载，替代线索表与槽终态表的全表
+ *        读。
  *
- * @internal 文件形态：定长头部（magic/版本戳/snapshot_seq/计数与
- *           CRC）+ 段目录（kind/offset/bytes/crc32，10 段）+ 数据段
- *           （16 字节对齐，逐段 CRC32）+ 尾部（数据区总长/数据区
- *           CRC/magic 复写）。段：字符串池（写侧去重）、槽记录（定长
- *           128 字节，初始与终态两套区段+标量）、var 域、类型域（字
- *           典序）、初始 arena、终态 arena、行级别名边、槽源文件索引、
- *           静态类型集、指纹基线。全部整数小端固定，头部端序标记不符
- *           即弃；段内 int64 访问依赖 16 字节段对齐（映射地址页对齐 +
- *           段偏移 16 的倍数），未对齐访问不出现在任何路径上。
+ * @internal 文件形态：定长头部（魔数、格式版本、端序标记、总字节数、七
+ *           个计数）+ 程序身份串 + 段目录（八条的偏移与字节数）+ 七个数
+ *           据段（16 字节对齐）+ 一个空的保留段。段：文本（原因、关联变
+ *           量、关联键、终态原因、行级别名的对方变量名、指纹的命令摘要
+ *           的原样字节，写侧去重）、槽记录（144 字节定长，就是内存里槽
+ *           记录的前半部分）、类型集区段（32 位整数，初始集与终态集共
+ *           用）、静态类型编号、源文件编号、行级别名、指纹基线。整数数
+ *           组原样存取；记录里的区段引用与文本引用在装载时原样可用，装
+ *           载只做整块拷贝与必要的指针修正。
  *
- *           身份与失效：快照路径 = `<db_path>`.snap（与库同目录同基名，
- *           多配置库天然隔离）。头部 snapshot_seq 与库 meta 的同名键
- *           相等 + 全部版本戳相符才可恢复；任一失配或任何段 CRC 坏都
- *           弃快照，调用方走既有全表读路径（零分叉降级）。写侧在提
- *           交事务内递增 meta snapshot_seq 并序列化，事务提交成功后由
- *           调用方经 tmp+atomic_replace 落盘——先库后快照，崩溃窗口
- *           全安全（库提交快照未写则 seq 失配自弃，不存在快照比库新
- *           的窗口）。并发读者只读映射与单写者原子替换的共存安全性由
- *           原子替换协议背书（旧映射者继续读旧字节）。
+ *           身份与失效：快照路径 = `<db_path>`.snap。库里记着文件整体
+ *           的哈希与字节数（元数据键 analysis_snapshot_hash 与
+ *           analysis_snap_bytes，与写回同一事务写入）；哈希是带种子
+ *           的 xxh3，种子取自当前程序的身份串（应用版本、格式版本、槽
+ *           行版本、库结构版本与布局自述相接），不从文件里读任何值来算。
+ *           读侧顺序：库里没有哈希键就不开文件；开了先做几项整数比较的
+ *           浅查（身份串不等即刻否决），再把整个文件算一遍哈希，对上才
+ *           用。它同时管住"是不是该用的那一份、内容有没有坏、格式是不是
+ *           当前版本"。快照只是加速器：随时可以删，删了走全表读，结果不
+ *           变。
  *
- *           槽身份存键字符串不存符号 id：符号行 id 在文件重写后不稳
- *           定（删旧插新），owner 规范 id 随符号投影首见序漂移；恢复
- *           时以键串经当前符号域重新规范化，符号已删的槽丢弃——其源
- *           文件必在指纹脏集，SQL 重建路径同样建不出该槽，两条装载路
- *           径行为一致。var 域 id 在恢复批保持快照值（域原样载入，脏
- *           文件新变量追加新号），域 id 连续由恢复侧自检验证。
+ *           槽身份存稳定编号（字符串表里的编号）：属主编号是唯一键的
+ *           编号，变量名编号同理；文本一律不在快照里（属主键取自符号投
+ *           影，变量名按编号批量取），只有库里没有编号的文本留原样字节。
  *
- *           类型域保序：恢复域 = sort(快照域 ∪ 脏文件新类型串)，新串
- *           插入产生保序重映射（旧 id → 新 id 严格递增），两个 arena
- *           段逐元素重映射后 "整数序 == 字符串序" 的全局不变量仍然成
- *           立（域是字典序超集，序性质保持；MAX_TYPES 截断与集合并
- *           集归并都依赖该性质）。域内含已从库中消失的串是常态（脏文
- *           件删除形态），只是内部编号有洞，对一切消费面不可观测。
- *
- *           双 arena 必要性：闭包内槽复位到初始值重算、闭包外槽沿用
- *           warm 终态——初始态与终态都要持久化，且传播期的追加与分代
- *           压缩不回写快照，两份 buf 在各自时刻独立拍下。
- *
- *           x64-only：32 位进程不做映射+堆双份（超 2GB 地址空间），
- *           恢复与写盘资格由调用方按库路径有效性判定。
+ *           只发布 64 位程序；恢复资格由调用方按库路径是不是文件库判
+ *           定。
  */
 
 module;
@@ -55,733 +42,702 @@ export module cg.analysis.snapshot;
 import std;
 import cg.util;
 import cg.util.platform;
+import cg.util.xxhash;
 import cg.db;
 
 export namespace cg::analysis::snap
 {
 
-    /** @brief 快照格式版本（头部 fmt_ver；结构变更时递增，失配即弃）。 */
-    inline constexpr std::uint32_t format_version = 1;
+    /** @brief 快照格式版本（头部 fmt_ver；布局或语义变更时递增，失配即弃）。 */
+    inline constexpr std::uint32_t format_version = 3;
 
-    /** @brief 头部与尾部的魔数。 */
-    inline constexpr std::string_view magic = "CCGSNAP1";
+    /** @brief 头部的魔数。 */
+    inline constexpr std::string_view magic = "CCGSNAP3";
 
-    /** @brief 槽记录的定长字节数（快照内形态）。 */
-    inline constexpr std::size_t slot_record_bytes = 128;
+    /** @brief 槽记录的定长字节数（文件内与内存里同构）。 */
+    inline constexpr std::size_t slot_record_bytes = 144;
+
+    /** @brief 程序身份串在文件头里占的字节数（零结尾、零填充）。 */
+    inline constexpr std::size_t identity_bytes = 96;
+
+    /** @brief 槽记录初始态标志位。 */
+    namespace init_flags
+    {
+        /** @brief 槽带 OutParamFlow 行（取址实参回填的行存在性门槛）。 */
+        inline constexpr std::uint32_t has_outparam_flow = 1U;
+        /** @brief 槽带 out_param_this 或 iid 锁一类的派生行。 */
+        inline constexpr std::uint32_t derived_seed = 2U;
+    } // namespace init_flags
+
+    /** @brief 槽记录上一轮结果的标志位。 */
+    namespace warm_flags
+    {
+        /** @brief 上一轮终态带槽级截断标记。 */
+        inline constexpr std::uint32_t truncated = 1U;
+    } // namespace warm_flags
 
     /**
-     * @brief 槽的快照记录：初始态与终态各一套区段+标量。
+     * @brief 槽的完整记录：身份、初始值、上一轮结果；文件记录与内存里
+     *        槽记录的前半部分是同一个结构，平凡可拷贝。
      *
-     * @internal 初始标量取装载段收尾时刻（oracle 之后）的槽形态；终态标
-     *           量取 finalize 循环的 PropagatedHint 形态（写回八列同源）。
-     *           字符串在文件内经串池 (off,len) 引用，恢复后物化为串；
-     *           static_types 与 files 是与槽对齐的变长附属集。
+     * @internal 区段引用 (off, len) 指向类型集区段数组；文本引用指向文
+     *           本段；静态类型与源文件引用指向各自的扁平数组。全部是
+     *           4 字节或 8 字节字段，无对齐洞。上一轮结果只读：传播期
+     *           改写的是槽的另外一组"本轮值"，写出时才合成为新的上一轮
+     *           结果。别名源与返回源是槽的稳定编号，全 0 表示没有。
      */
     struct SlotRec
     {
-        std::string owner_key;
-        std::string var_name;
-        // ---- 初始态（装载段收尾）----
+        // ---- 身份 ----
+        cg::db::StrId owner_id = 0;
+        cg::db::StrId var_id = 0;
+        // ---- 初始值 ----
         std::uint32_t init_off = 0;
         std::uint32_t init_len = 0;
-        int           confidence = 0;
-        int           source = 0;
-        std::string   reason;
-        std::string   related_var;
-        std::string   related_key;
-        int           param_index = -1;
-        bool          has_outparam_flow = false;
-        /** @brief 槽带 out_param_this 派生行（层级变化批的种子面）。 */
-        bool derived_seed = false;
-        // ---- 终态（finalize；warm 行同源）----
+        std::int32_t  init_conf = 0;
+        std::int32_t  init_src = 0;
+        std::uint32_t reason_off = 0;
+        std::uint32_t reason_len = 0;
+        std::uint32_t relvar_off = 0;
+        std::uint32_t relvar_len = 0;
+        std::uint32_t relkey_off = 0;
+        std::uint32_t relkey_len = 0;
+        std::int32_t  param_index = -1;
+        std::uint32_t init_flags = 0;
+        std::uint32_t statics_off = 0;
+        std::uint32_t statics_len = 0;
+        std::uint32_t files_off = 0;
+        std::uint32_t files_len = 0;
+        // ---- 上一轮结果 ----
         std::uint32_t warm_off = 0;
         std::uint32_t warm_len = 0;
-        int           warm_confidence = 0;
-        int           warm_source = 0;
-        std::string   warm_reason;
-        std::string   alias_src;
-        std::string   ret_src;
-        bool          truncated = false;
-        // ---- 平面附属 ----
-        std::vector<std::string>    static_types;
-        std::vector<cg::db::FileId> files;
+        std::int32_t  warm_conf = 0;
+        std::int32_t  warm_src = 0;
+        std::uint32_t wreason_off = 0;
+        std::uint32_t wreason_len = 0;
+        std::uint32_t warm_flags = 0;
+        std::uint32_t reserved = 0;
+        cg::db::StrId alias_owner = 0;
+        cg::db::StrId alias_var = 0;
+        cg::db::StrId ret_owner = 0;
+        cg::db::StrId ret_var = 0;
+
+        /** @brief 别名源的稳定编号（全 0 表示没有）。 */
+        [[nodiscard]]
+        constexpr auto alias_id() const noexcept -> cg::db::SlotId
+        {
+            return {alias_owner, alias_var};
+        }
+
+        /** @brief 返回源的稳定编号（全 0 表示没有）。 */
+        [[nodiscard]]
+        constexpr auto ret_id() const noexcept -> cg::db::SlotId
+        {
+            return {ret_owner, ret_var};
+        }
     };
+    static_assert(sizeof(SlotRec) == slot_record_bytes);
+    static_assert(std::is_trivially_copyable_v<SlotRec>);
+
+    /** @brief 行级别名边：槽下标与对方变量名的文本引用。 */
+    struct RowAliasRec
+    {
+        std::uint32_t slot = 0;
+        std::uint32_t rel_off = 0;
+        std::uint32_t rel_len = 0;
+    };
+    static_assert(sizeof(RowAliasRec) == 12);
+
+    /** @brief 指纹基线一条：命令摘要是文本引用（空摘要长度为零）。 */
+    struct FingerprintRec
+    {
+        std::int64_t  file_id = 0;
+        std::int64_t  mtime_ns = 0;
+        std::int64_t  size = 0;
+        std::uint32_t digest_off = 0;
+        std::uint32_t digest_len = 0;
+        std::uint32_t reserved = 0;
+    };
+    static_assert(sizeof(FingerprintRec) == 40);
 
     /**
-     * @brief 一份快照的完整平面数据（写侧装配、读侧恢复同构）。
+     * @brief 一份快照的合成产物（写侧装配；读侧不物化成它）。
      *
-     * @internal arena 的 int32 是类型域下标；var_domain 条目 id 连续
-     *           [0, next_var_id)；row_alias 的槽下标域与 slots 同序；
-     *           fingerprints 是写侧提交事务内的全表终态（恢复侧的比对
-     *           基线）。
+     * @internal 以整数数组为主，文本是一段字符串（text；fingerprints 里
+     *           的命令摘要也是串）：槽记录按下标对齐，区段引用指向
+     *           arena，文本引用指向 text。
      */
     struct SnapshotData
     {
-        /** @brief 写侧事务内递增后的 meta 值（头部身份戳）。 */
-        std::uint64_t                                     snapshot_seq = 0;
-        std::uint32_t                                     slots_ver = 0;
-        std::uint32_t                                     schema_version = 0;
-        std::vector<SlotRec>                              slots;
-        std::vector<std::int32_t>                         arena_init;
-        std::vector<std::int32_t>                         arena_warm;
-        std::vector<std::pair<std::string, std::int32_t>> var_domain;
-        std::int32_t                                      next_var_id = 0;
-        /** @brief 类型域（字典序；恢复侧 merge 脏文件新串后整体保序重映射）。
-         */
-        std::vector<std::string> type_of_id;
-        /** @brief 行级别名边（槽下标, related_var）。 */
-        std::vector<std::pair<std::uint32_t, std::string>> row_alias;
-        /** @brief 指纹基线。 */
+        std::vector<SlotRec>                slots;
+        std::vector<std::int32_t>           arena;
+        std::string                         text;
+        std::vector<std::int32_t>           statics;
+        std::vector<std::int64_t>           files;
+        std::vector<RowAliasRec>            row_alias;
         std::vector<cg::db::FingerprintRow> fingerprints;
-    };
-
-    /**
-     * @brief 恢复请求：路径 + 库内 snapshot_seq 当前值（调用方在装载前读）。
-     */
-    struct RestoreRequest
-    {
-        std::filesystem::path path;
-        std::uint64_t         snapshot_seq = 0;
-    };
-
-    /**
-     * @brief 恢复结果：平面数据 + 指纹比对出的脏文件集（快照写后库指纹
-     *        变化过的文件：条目新增/删除/字段变化，按 (file_id, cmd_digest)
-     *        主键对称差）。
-     */
-    struct RestoreResult
-    {
-        SnapshotData                       data;
-        std::unordered_set<cg::db::FileId> dirty_files;
     };
 
     namespace detail
     {
 
-        [[nodiscard]]
-        inline auto crc32(std::span<const std::byte> bytes) -> std::uint32_t
-        {
-            static const std::array<std::uint32_t, 256> table = []
-            {
-                std::array<std::uint32_t, 256> t{};
-                for (std::uint32_t i = 0; i < 256; ++i)
-                {
-                    std::uint32_t c = i;
-                    for (int k = 0; k < 8; ++k)
-                    {
-                        c = (c & 1U) != 0 ? 0xEDB88320U ^ (c >> 1) : c >> 1;
-                    }
-                    t[i] = c;
-                }
-                return t;
-            }();
-            std::uint32_t c = 0xFFFFFFFFU;
-            for (const std::byte b : bytes)
-            {
-                c = table[(c ^ static_cast<std::uint8_t>(b)) & 0xFFU]
-                    ^ (c >> 8);
-            }
-            return c ^ 0xFFFFFFFFU;
-        }
-
-        /** @brief 串池：写侧去重追加，(off,len) 引用。 */
-        class StringPool
-        {
-        public:
-            /** @brief 登记或复用，返回串池内偏移（长度由调用方自持）。 */
-            [[nodiscard]]
-            auto add(std::string_view s) -> std::uint32_t
-            {
-                if (const auto it = index_.find(s); it != index_.end())
-                {
-                    return it->second;
-                }
-                const auto off = static_cast<std::uint32_t>(buf_.size());
-                buf_.append(s);
-                index_.emplace(std::string{s}, off);
-                return off;
-            }
-
-            [[nodiscard]]
-            auto take() -> std::string
-            {
-                return std::move(buf_);
-            }
-
-        private:
-            std::string buf_;
-            // 透明哈希：intern(string_view) 的查重路径免临时键拷贝。
-            std::unordered_map<
-                std::string,
-                std::uint32_t,
-                cg::util::string_hash,
-                std::equal_to<>>
-                index_;
-        };
-
-        /** @brief 段构造器：字节追加 + 16 字节尾部对齐。 */
-        class SegmentBuilder
-        {
-        public:
-            /** @brief 当前段内偏移（供变长记录互指）。 */
-            [[nodiscard]]
-            auto size() const -> std::size_t
-            {
-                return buf_.size();
-            }
-
-            void append(std::span<const std::byte> bytes)
-            {
-                buf_.append(
-                    reinterpret_cast<const char*>(bytes.data()),
-                    bytes.size());
-            }
-
-            template <typename Pod>
-            void append_pod(const Pod& value)
-            {
-                static_assert(std::is_trivially_copyable_v<Pod>);
-                append(
-                    {reinterpret_cast<const std::byte*>(&value), sizeof(Pod)});
-            }
-
-            /** @brief 尾部对齐到 16 字节（填充零字节）。 */
-            void align()
-            {
-                while (buf_.size() % 16 != 0)
-                {
-                    buf_.push_back('\0');
-                }
-            }
-
-            [[nodiscard]]
-            auto take() -> std::string
-            {
-                return std::move(buf_);
-            }
-
-        private:
-            std::string buf_;
-        };
-
-        /** @brief 快照头部（96 字节；小端）。 */
+        /** @brief 头部（80 字节；小端）。 */
         struct HeaderPod
         {
             char          magic[8];
             std::uint32_t fmt_ver;
-            std::uint32_t slots_ver;
-            std::uint32_t schema_version;
             std::uint32_t endian_marker;
-            std::uint64_t snapshot_seq;
+            std::uint64_t total_bytes;
             std::uint64_t slot_count;
-            std::uint32_t var_count;
-            std::uint32_t next_var_id;
-            std::uint64_t type_count;
-            std::uint64_t arena_init_count;
-            std::uint64_t arena_warm_count;
+            std::uint64_t arena_count;
+            std::uint64_t statics_count;
+            std::uint64_t files_count;
             std::uint64_t row_alias_count;
-            std::uint64_t fingerprint_count;
-            std::uint32_t header_crc32; // 覆盖本结构此前全部字节
-            std::uint32_t reserved;
+            std::uint64_t fp_count;
+            std::uint64_t text_bytes;
         };
-        static_assert(sizeof(HeaderPod) == 96);
+        static_assert(sizeof(HeaderPod) == 80);
 
-        /** @brief 段目录条目（32 字节）。 */
+        /** @brief 段目录条目（24 字节）。 */
         struct SegEntryPod
         {
             std::uint32_t kind;
             std::uint32_t reserved;
             std::uint64_t offset;
             std::uint64_t bytes;
-            std::uint32_t crc32;
-            std::uint32_t reserved2;
         };
-        static_assert(sizeof(SegEntryPod) == 32);
+        static_assert(sizeof(SegEntryPod) == 24);
 
-        /** @brief 槽记录（128 字节；字段全 4 字节宽，无对齐洞）。 */
-        struct SlotPod
+        /** @brief 段的个数（目录条数）：文本、槽记录、区段、静态类型、
+         *        源文件、行级别名、指纹、保留。 */
+        inline constexpr std::size_t segment_count = 8;
+        inline constexpr std::size_t directory_bytes =
+            sizeof(HeaderPod) + identity_bytes
+            + segment_count * sizeof(SegEntryPod);
+
+        /** @brief 把若干布局数值拼成身份串里的布局自述（64 位）。 */
+        [[nodiscard]]
+        inline auto layout_digest() -> std::uint64_t
         {
-            std::uint32_t owner_off, owner_len;
-            std::uint32_t var_off, var_len;
-            std::uint32_t init_off, init_len;
-            std::int32_t  confidence;
-            std::int32_t  source;
-            std::uint32_t reason_off, reason_len;
-            std::uint32_t relvar_off, relvar_len;
-            std::uint32_t relkey_off, relkey_len;
-            std::int32_t  param_index;
-            std::uint32_t pad0;
-            std::uint32_t warm_off, warm_len;
-            std::int32_t  warm_confidence;
-            std::int32_t  warm_source;
-            std::uint32_t wreason_off, wreason_len;
-            std::uint32_t alias_off, alias_len;
-            std::uint32_t ret_off, ret_len;
-            std::uint32_t statics_off;
-            std::uint32_t files_off;
-            std::uint32_t
-                flags;          // bit0 = has_outparam_flow，bit1 = derived_seed
-            std::uint32_t tail; // byte0 = truncated
-            std::uint32_t reserved[2];
-        };
-        static_assert(sizeof(SlotPod) == slot_record_bytes);
-
-    } // namespace detail
-
-    /**
-     * @brief 序列化一份快照（头部、段目录、10 个数据段、尾部）。
-     *
-     * @return 完整文件字节；空串表示数据自身不健全（var 域 id 不连续或
-     *         arena 的 id 越出类型域），调用方按"快照不可写"处理。
-     */
-    [[nodiscard]]
-    inline auto serialize(const SnapshotData& data) -> std::string
-    {
-        using detail::SegmentBuilder;
-        using detail::SlotPod;
-        using detail::StringPool;
-
-        // ---- 平面自检：var 域 id 连续、arena id 落在类型域内。----
-        std::vector<char> var_seen(
-            data.next_var_id > 0 ? static_cast<std::size_t>(data.next_var_id)
-                                 : 0,
-            0);
-        for (const auto& [name, id] : data.var_domain)
-        {
-            (void)name;
-            if (id < 0 || static_cast<std::size_t>(id) >= var_seen.size()
-                || var_seen[static_cast<std::size_t>(id)] != 0)
-            {
-                return {};
-            }
-            var_seen[static_cast<std::size_t>(id)] = 1;
+            const std::array<std::uint64_t, 31> words{
+                sizeof(SlotRec),
+                offsetof(SlotRec, owner_id),
+                offsetof(SlotRec, var_id),
+                offsetof(SlotRec, init_off),
+                offsetof(SlotRec, init_len),
+                offsetof(SlotRec, init_conf),
+                offsetof(SlotRec, init_src),
+                offsetof(SlotRec, reason_off),
+                offsetof(SlotRec, reason_len),
+                offsetof(SlotRec, relvar_off),
+                offsetof(SlotRec, relvar_len),
+                offsetof(SlotRec, relkey_off),
+                offsetof(SlotRec, relkey_len),
+                offsetof(SlotRec, param_index),
+                offsetof(SlotRec, init_flags),
+                offsetof(SlotRec, statics_off),
+                offsetof(SlotRec, statics_len),
+                offsetof(SlotRec, files_off),
+                offsetof(SlotRec, files_len),
+                offsetof(SlotRec, warm_off),
+                offsetof(SlotRec, warm_len),
+                offsetof(SlotRec, warm_conf),
+                offsetof(SlotRec, warm_src),
+                offsetof(SlotRec, wreason_off),
+                offsetof(SlotRec, wreason_len),
+                offsetof(SlotRec, warm_flags),
+                offsetof(SlotRec, alias_owner),
+                offsetof(SlotRec, ret_var),
+                sizeof(HeaderPod),
+                sizeof(FingerprintRec),
+            };
+            return cg::util::xxhash::hash64(std::as_bytes(std::span{words}));
         }
-        for (const char seen : var_seen)
+
+        /** @brief 把长度向上对齐到 16 的倍数。 */
+        [[nodiscard]]
+        constexpr auto align16(std::uint64_t n) noexcept -> std::uint64_t
         {
-            if (seen == 0)
-            {
-                return {};
-            }
+            return (n + 15U) & ~std::uint64_t{15U};
         }
-        const std::uint64_t type_count = data.type_of_id.size();
-        const auto          ids_ok = [&](const std::vector<std::int32_t>& buf)
+
+        /** @brief 区段引用 (off, len) 是否整个落在长度为 size 的数组里。 */
+        [[nodiscard]]
+        constexpr auto within(
+            std::uint32_t off,
+            std::uint32_t len,
+            std::uint64_t size) noexcept -> bool
         {
-            for (const std::int32_t id : buf)
+            return static_cast<std::uint64_t>(off) + len <= size;
+        }
+
+        /** @brief 段长是否装得下 need 字节（条数乘每条字节数）。 */
+        [[nodiscard]]
+        constexpr auto holds(
+            std::uint64_t seg_bytes,
+            std::uint64_t need) noexcept -> bool
+        {
+            return seg_bytes >= need;
+        }
+
+        /**
+         * @brief 写侧自检：每条记录的引用都在各自数组的界内，编号都为
+         *        正，类型编号非负。
+         *
+         * @internal 哈希只回答"文件字节与写出时一致"，不回答"写出时的结
+         *           构合法"；这里就是写侧的深查，不过按序列化失败处理。
+         */
+        [[nodiscard]]
+        inline auto structure_ok(const SnapshotData& d) -> bool
+        {
+            for (const SlotRec& s : d.slots)
             {
-                if (id < 0 || static_cast<std::uint64_t>(id) >= type_count)
+                if (s.owner_id <= 0 || s.var_id <= 0)
+                {
+                    return false;
+                }
+                if (!within(s.init_off, s.init_len, d.arena.size())
+                    || !within(s.warm_off, s.warm_len, d.arena.size())
+                    || !within(s.statics_off, s.statics_len, d.statics.size())
+                    || !within(s.files_off, s.files_len, d.files.size()))
+                {
+                    return false;
+                }
+                if (!within(s.reason_off, s.reason_len, d.text.size())
+                    || !within(s.relvar_off, s.relvar_len, d.text.size())
+                    || !within(s.relkey_off, s.relkey_len, d.text.size())
+                    || !within(s.wreason_off, s.wreason_len, d.text.size()))
+                {
+                    return false;
+                }
+                for (const cg::db::SlotId src : {s.alias_id(), s.ret_id()})
+                {
+                    const bool none = src.owner == 0 && src.var == 0;
+                    const bool some = src.owner > 0 && src.var > 0;
+                    if (!none && !some)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for (const std::int32_t v : d.arena)
+            {
+                if (v < 0)
+                {
+                    return false;
+                }
+            }
+            for (const std::int32_t v : d.statics)
+            {
+                if (v < 0)
+                {
+                    return false;
+                }
+            }
+            for (const RowAliasRec& a : d.row_alias)
+            {
+                if (a.slot >= d.slots.size()
+                    || !within(a.rel_off, a.rel_len, d.text.size()))
                 {
                     return false;
                 }
             }
             return true;
-        };
-        if (!ids_ok(data.arena_init) || !ids_ok(data.arena_warm))
+        }
+
+    } // namespace detail
+
+    /**
+     * @brief 当前程序的身份串：应用版本、格式版本、槽行版本、库结构版
+     *        本与布局自述以竖线相接。
+     *
+     * @internal 布局自述从真实的结构定义算出，记录的尺寸或字段位置一变
+     *           身份串就变；字段换含义、比较规则变这类自述看不见的事，
+     *           仍要递增格式版本或槽行版本。身份串的哈希是文件哈希的种
+     *           子，所以程序一变旧快照必然对不上。
+     */
+    [[nodiscard]]
+    inline auto program_identity(std::uint32_t slots_ver) -> std::string
+    {
+        return std::format(
+            "{}|{}|{}|{}|{:016x}",
+            cg::util::version,
+            format_version,
+            slots_ver,
+            cg::db::schema_version,
+            detail::layout_digest());
+    }
+
+    /** @brief 身份串派生的哈希种子（身份串本身的 xxh3，种子为零）。 */
+    [[nodiscard]]
+    inline auto identity_seed(std::string_view identity) -> std::uint64_t
+    {
+        return cg::util::xxhash::hash64(identity);
+    }
+
+    /**
+     * @brief 文件整体哈希：带种子的 xxh3 一次算完，种子取自身份串。
+     *
+     * @internal 读侧传入的身份串必须是当前程序自己的，不能从文件里读
+     *           出来再算——否则新程序会把旧程序写的、字节没变的文件算
+     *           出同一个哈希而接受它。
+     */
+    [[nodiscard]]
+    inline auto file_hash(
+        std::span<const std::byte> bytes,
+        std::string_view           identity) -> std::uint64_t
+    {
+        return cg::util::xxhash::hash64_seeded(bytes, identity_seed(identity));
+    }
+
+    /**
+     * @brief 序列化一份快照：头部、身份串、段目录、七个数据段。
+     *
+     * @param identity 当前程序的身份串（写进文件头供人看与快速否决）。
+     * @return 完整文件字节；空串表示数据自身不健全（引用越界、编号非
+     *         正、类型编号为负），调用方按"快照不可写"处理并清除库里
+     *         的哈希键。
+     */
+    [[nodiscard]]
+    inline auto serialize(const SnapshotData& data, std::string_view identity)
+        -> std::string
+    {
+        if (!detail::structure_ok(data) || identity.size() >= identity_bytes)
         {
             return {};
         }
-
-        // ---- 段构造（顺序即段目录 kind 1..10）。----
-        StringPool pool;
-        const auto sref = [&](std::string_view s)
-        {
-            const std::uint32_t off = pool.add(s);
-            return std::pair<std::uint32_t, std::uint32_t>{
-                off,
-                static_cast<std::uint32_t>(s.size())};
-        };
-
-        SegmentBuilder seg_slots;
-        SegmentBuilder seg_var;
-        SegmentBuilder seg_types;
-        SegmentBuilder seg_init;
-        SegmentBuilder seg_warm;
-        SegmentBuilder seg_alias;
-        SegmentBuilder seg_slotfiles;
-        SegmentBuilder seg_statics;
-        SegmentBuilder seg_fps;
-
-        for (const SlotRec& s : data.slots)
-        {
-            SlotPod pod{};
-            const auto [owner_off, owner_len] = sref(s.owner_key);
-            const auto [var_off, var_len] = sref(s.var_name);
-            const auto [reason_off, reason_len] = sref(s.reason);
-            const auto [relvar_off, relvar_len] = sref(s.related_var);
-            const auto [relkey_off, relkey_len] = sref(s.related_key);
-            const auto [wreason_off, wreason_len] = sref(s.warm_reason);
-            const auto [alias_off, alias_len] = sref(s.alias_src);
-            const auto [ret_off, ret_len] = sref(s.ret_src);
-            pod.owner_off = owner_off;
-            pod.owner_len = owner_len;
-            pod.var_off = var_off;
-            pod.var_len = var_len;
-            pod.init_off = s.init_off;
-            pod.init_len = s.init_len;
-            pod.confidence = s.confidence;
-            pod.source = s.source;
-            pod.reason_off = reason_off;
-            pod.reason_len = reason_len;
-            pod.relvar_off = relvar_off;
-            pod.relvar_len = relvar_len;
-            pod.relkey_off = relkey_off;
-            pod.relkey_len = relkey_len;
-            pod.param_index = s.param_index;
-            pod.warm_off = s.warm_off;
-            pod.warm_len = s.warm_len;
-            pod.warm_confidence = s.warm_confidence;
-            pod.warm_source = s.warm_source;
-            pod.wreason_off = wreason_off;
-            pod.wreason_len = wreason_len;
-            pod.alias_off = alias_off;
-            pod.alias_len = alias_len;
-            pod.ret_off = ret_off;
-            pod.ret_len = ret_len;
-            pod.flags =
-                (s.has_outparam_flow ? 1U : 0U) | (s.derived_seed ? 2U : 0U);
-            pod.tail = s.truncated ? 1U : 0U;
-            pod.statics_off = static_cast<std::uint32_t>(seg_statics.size());
-            const auto n_statics =
-                static_cast<std::uint32_t>(s.static_types.size());
-            seg_statics.append_pod(n_statics);
-            for (const std::string& t : s.static_types)
-            {
-                const auto [off, len] = sref(t);
-                seg_statics.append_pod(off);
-                seg_statics.append_pod(len);
-            }
-            pod.files_off = static_cast<std::uint32_t>(seg_slotfiles.size());
-            const auto n_files = static_cast<std::uint32_t>(s.files.size());
-            seg_slotfiles.append_pod(n_files);
-            for (const cg::db::FileId f : s.files)
-            {
-                seg_slotfiles.append_pod(f);
-            }
-            seg_slots.append_pod(pod);
-        }
-        for (const auto& [name, id] : data.var_domain)
-        {
-            const auto [off, len] = sref(name);
-            seg_var.append_pod(off);
-            seg_var.append_pod(len);
-            seg_var.append_pod(id);
-        }
-        for (const std::string& t : data.type_of_id)
-        {
-            const auto [off, len] = sref(t);
-            seg_types.append_pod(off);
-            seg_types.append_pod(len);
-        }
-        for (const std::int32_t v : data.arena_init)
-        {
-            seg_init.append_pod(v);
-        }
-        for (const std::int32_t v : data.arena_warm)
-        {
-            seg_warm.append_pod(v);
-        }
-        for (const auto& [slot, rel] : data.row_alias)
-        {
-            const auto [off, len] = sref(rel);
-            seg_alias.append_pod(slot);
-            seg_alias.append_pod(off);
-            seg_alias.append_pod(len);
-        }
-        for (const cg::db::FingerprintRow& fp : data.fingerprints)
-        {
-            const auto [off, len] = sref(fp.cmd_digest);
-            seg_fps.append_pod(fp.file_id);
-            seg_fps.append_pod(fp.mtime_ns);
-            seg_fps.append_pod(fp.size);
-            seg_fps.append_pod(off);
-            seg_fps.append_pod(len);
-        }
-
-        SegmentBuilder    seg_strings;
-        const std::string strings = pool.take();
-        seg_strings.append(
-            {reinterpret_cast<const std::byte*>(strings.data()),
-             strings.size()});
-
-        SegmentBuilder* builders[] = {
-            &seg_strings,
-            &seg_slots,
-            &seg_var,
-            &seg_types,
-            &seg_init,
-            &seg_warm,
-            &seg_alias,
-            &seg_slotfiles,
-            &seg_statics,
-            &seg_fps};
-        struct Segment
-        {
-            std::string bytes;
-        };
-        std::vector<Segment> segments;
-        segments.reserve(10);
-        for (SegmentBuilder* b : builders)
-        {
-            b->align();
-            segments.push_back({.bytes = b->take()});
-        }
-
-        // ---- 头部 + 目录 + 数据 + 尾部组装。----
+        using detail::SegEntryPod;
         detail::HeaderPod header{};
         std::memcpy(header.magic, magic.data(), magic.size());
         header.fmt_ver = format_version;
-        header.slots_ver = data.slots_ver;
-        header.schema_version = data.schema_version;
         header.endian_marker = 0x01020304U;
-        header.snapshot_seq = data.snapshot_seq;
         header.slot_count = data.slots.size();
-        header.var_count = data.var_domain.size();
-        header.next_var_id = static_cast<std::uint32_t>(data.next_var_id);
-        header.type_count = type_count;
-        header.arena_init_count = data.arena_init.size();
-        header.arena_warm_count = data.arena_warm.size();
+        header.arena_count = data.arena.size();
+        header.statics_count = data.statics.size();
+        header.files_count = data.files.size();
         header.row_alias_count = data.row_alias.size();
-        header.fingerprint_count = data.fingerprints.size();
+        header.fp_count = data.fingerprints.size();
 
-        constexpr std::size_t n_seg = 10;
-        const std::size_t     data_offset =
-            sizeof(detail::HeaderPod) + n_seg * sizeof(detail::SegEntryPod);
-        std::size_t                      cursor = data_offset;
-        std::vector<detail::SegEntryPod> entries;
-        entries.reserve(n_seg);
-        for (std::size_t i = 0; i < n_seg; ++i)
+        // 文本登记器：指纹的命令摘要也要进文本段。去重表的键是文本视图，
+        // 必须指向调用期间一直活着的串（data.fingerprints 里的摘要本身）；
+        // 指向临时串的键在临时串销毁后成了悬空视图，查重会时灵时不灵。
+        cg::util::StringViewMap<std::pair<std::uint32_t, std::uint32_t>>
+                                    digest_ref;
+        std::string                 text = data.text;
+        std::vector<FingerprintRec> fps;
+        fps.reserve(data.fingerprints.size());
+        for (const cg::db::FingerprintRow& fp : data.fingerprints)
         {
-            detail::SegEntryPod entry{};
-            entry.kind = static_cast<std::uint32_t>(i + 1);
-            entry.offset = cursor;
-            entry.bytes = segments[i].bytes.size();
-            entry.crc32 = detail::crc32(
-                {reinterpret_cast<const std::byte*>(segments[i].bytes.data()),
-                 segments[i].bytes.size()});
-            entries.push_back(entry);
-            cursor += segments[i].bytes.size();
+            std::pair<std::uint32_t, std::uint32_t> ref{0, 0};
+            if (!fp.cmd_digest.empty())
+            {
+                if (const auto it = digest_ref.find(fp.cmd_digest);
+                    it != digest_ref.end())
+                {
+                    ref = it->second;
+                }
+                else
+                {
+                    ref = {
+                        static_cast<std::uint32_t>(text.size()),
+                        static_cast<std::uint32_t>(fp.cmd_digest.size())};
+                    text.append(fp.cmd_digest);
+                    digest_ref.emplace(std::string_view{fp.cmd_digest}, ref);
+                }
+            }
+            fps.push_back(
+                FingerprintRec{
+                    .file_id = fp.file_id,
+                    .mtime_ns = fp.mtime_ns,
+                    .size = fp.size,
+                    .digest_off = ref.first,
+                    .digest_len = ref.second,
+                    .reserved = 0});
         }
+        header.text_bytes = text.size();
+
+        struct Segment
+        {
+            const void* data;
+            std::size_t bytes;
+        };
+        const std::array<Segment, detail::segment_count> segments{{
+            {text.data(), text.size()},
+            {data.slots.data(), data.slots.size() * sizeof(SlotRec)},
+            {data.arena.data(), data.arena.size() * 4},
+            {data.statics.data(), data.statics.size() * 4},
+            {data.files.data(), data.files.size() * 8},
+            {data.row_alias.data(),
+             data.row_alias.size() * sizeof(RowAliasRec)},
+            {fps.data(), fps.size() * sizeof(FingerprintRec)},
+            {nullptr, 0},
+        }};
+        std::array<SegEntryPod, detail::segment_count>   entries{};
+        std::uint64_t cursor = detail::directory_bytes;
+        for (std::size_t i = 0; i < detail::segment_count; ++i)
+        {
+            entries[i].kind = static_cast<std::uint32_t>(i + 1);
+            entries[i].offset = cursor;
+            entries[i].bytes = segments[i].bytes;
+            cursor = detail::align16(cursor + segments[i].bytes);
+        }
+        header.total_bytes = cursor;
 
         std::string out;
-        out.reserve(cursor + 24);
-        const std::span<const std::byte> head_prefix{
-            reinterpret_cast<const std::byte*>(&header),
-            offsetof(detail::HeaderPod, header_crc32)};
-        header.header_crc32 = detail::crc32(head_prefix);
+        out.reserve(static_cast<std::size_t>(cursor));
         out.append(reinterpret_cast<const char*>(&header), sizeof(header));
+        char identity_field[identity_bytes]{};
+        std::memcpy(identity_field, identity.data(), identity.size());
+        out.append(identity_field, identity_bytes);
         out.append(
             reinterpret_cast<const char*>(entries.data()),
-            entries.size() * sizeof(detail::SegEntryPod));
+            entries.size() * sizeof(SegEntryPod));
         for (const Segment& seg : segments)
         {
-            out += seg.bytes;
+            if (seg.bytes == 0)
+            {
+                continue;
+            }
+            out.append(static_cast<const char*>(seg.data), seg.bytes);
+            out.append(
+                static_cast<std::size_t>(detail::align16(out.size()))
+                    - out.size(),
+                '\0');
         }
-        const std::uint64_t total = cursor;
-        const std::uint32_t data_crc = detail::crc32(
-            {reinterpret_cast<const std::byte*>(out.data()) + data_offset,
-             total - data_offset});
-        char tail[24];
-        std::memcpy(tail, &total, sizeof(total));
-        std::memcpy(tail + 8, &data_crc, sizeof(data_crc));
-        const std::uint32_t tail_pad = 0;
-        std::memcpy(tail + 12, &tail_pad, sizeof(tail_pad));
-        std::memcpy(tail + 16, magic.data(), magic.size());
-        out.append(tail, sizeof(tail));
         return out;
     }
 
     /**
-     * @brief 尝试恢复：mmap 快照，校验身份与完整性，比对指纹得脏文件集。
-     *
-     * @param req 恢复请求（路径 + 库 meta snapshot_seq 当前值）。
-     * @param slots_ver 期望的槽行版本戳（analysis_slots_ver）。
-     * @param schema_version 期望的库 schema 版本。
-     * @param fingerprints_now 库内当前全量指纹（调用方读一次传入）。
-     * @param miss_reason 失败时写入人话原因（可观测面）；成功时清空。
-     * @return 恢复结果；任何校验失败返回 nullopt（调用方走全表读路径）。
+     * @brief 恢复请求：路径 + 库里记着的哈希与字节数（调用方在装载前读）。
      */
+    struct RestoreRequest
+    {
+        std::filesystem::path path;
+        std::uint64_t         expected_hash = 0;
+        std::uint64_t         expected_bytes = 0;
+    };
+
+    /**
+     * @brief 映射成功的快照：只读视图包，句柄与视图由本类持有。
+     *
+     * @internal 活到装载段结束：全部需要的数据拷进堆数组后即销毁，之后
+     *           写新快照时映射必然已解除。
+     */
+    class SnapshotImage
+    {
+    public:
+        SnapshotImage() = default;
+
+        /**
+         * @brief 建立映射并校验：浅查、整体哈希、指纹对称差。
+         *
+         * @internal 任何一步失败都返回空的可选对象并把原因写进 miss_reason
+         *           （哈希通过之前不读任何一条记录）；返回的对象映射必然
+         *           有效。
+         */
+        [[nodiscard]]
+        static auto open(
+            const RestoreRequest&                   req,
+            std::uint32_t                           slots_ver,
+            std::span<const cg::db::FingerprintRow> fingerprints_now,
+            std::string& miss_reason) -> std::optional<SnapshotImage>;
+
+        /** @brief 槽记录（只读）。 */
+        [[nodiscard]]
+        auto slots() const noexcept -> std::span<const SlotRec>
+        {
+            return slots_;
+        }
+
+        /** @brief 类型集区段（只读）。 */
+        [[nodiscard]]
+        auto arena() const noexcept -> std::span<const std::int32_t>
+        {
+            return arena_;
+        }
+
+        /** @brief 静态类型编号（只读）。 */
+        [[nodiscard]]
+        auto statics() const noexcept -> std::span<const std::int32_t>
+        {
+            return statics_;
+        }
+
+        /** @brief 源文件编号（只读）。 */
+        [[nodiscard]]
+        auto files() const noexcept -> std::span<const std::int64_t>
+        {
+            return files_;
+        }
+
+        /** @brief 一条槽记录引用的源文件编号区段（只读）。 */
+        [[nodiscard]]
+        auto files_of(const SlotRec& rec) const noexcept
+            -> std::span<const std::int64_t>
+        {
+            return files_.subspan(rec.files_off, rec.files_len);
+        }
+
+        /** @brief 行级别名边（只读）。 */
+        [[nodiscard]]
+        auto row_alias() const noexcept -> std::span<const RowAliasRec>
+        {
+            return row_alias_;
+        }
+
+        /** @brief 文本段（只读字节）。 */
+        [[nodiscard]]
+        auto text() const noexcept -> std::string_view
+        {
+            return text_;
+        }
+
+        /** @brief 指纹对称差报出的脏文件（调用方的脏文件集之外的补充）。 */
+        [[nodiscard]]
+        auto dirty_files() const noexcept
+            -> const std::unordered_set<cg::db::FileId>&
+        {
+            return dirty_files_;
+        }
+
+    private:
+        /** @brief 记下原因并返回"没有映像"。 */
+        [[nodiscard]]
+        static auto reject(std::string& miss_reason, std::string_view why)
+            -> std::optional<SnapshotImage>
+        {
+            miss_reason.assign(why);
+            return std::nullopt;
+        }
+
+        /** @brief 映射字节里的第 idx 段（目录已核对过界）。 */
+        [[nodiscard]]
+        auto segment(std::size_t idx) const noexcept
+            -> std::span<const std::byte>
+        {
+            const detail::SegEntryPod& e = entries_[idx];
+            return {
+                bytes_.data() + e.offset,
+                static_cast<std::size_t>(e.bytes)};
+        }
+
+        cg::util::platform::ReadOnlyMap    map_;
+        std::span<const std::byte>         bytes_;
+        const detail::SegEntryPod*         entries_ = nullptr;
+        std::span<const SlotRec>           slots_;
+        std::span<const std::int32_t>      arena_;
+        std::span<const std::int32_t>      statics_;
+        std::span<const std::int64_t>      files_;
+        std::span<const RowAliasRec>       row_alias_;
+        std::string_view                   text_;
+        std::unordered_set<cg::db::FileId> dirty_files_;
+    };
+
     [[nodiscard]]
-    inline auto restore(
+    inline auto SnapshotImage::open(
         const RestoreRequest&                   req,
         std::uint32_t                           slots_ver,
-        std::uint32_t                           schema_version,
         std::span<const cg::db::FingerprintRow> fingerprints_now,
-        std::string& miss_reason) -> std::optional<RestoreResult>
+        std::string& miss_reason) -> std::optional<SnapshotImage>
     {
         using detail::HeaderPod;
         using detail::SegEntryPod;
 
         miss_reason.clear();
-        const auto fail = [&miss_reason](std::string_view why)
+        const std::string identity = program_identity(slots_ver);
+        SnapshotImage     image;
+        image.map_ = cg::util::platform::ReadOnlyMap{req.path};
+        if (!image.map_.valid())
         {
-            miss_reason.assign(why);
-            return std::optional<RestoreResult>{};
-        };
-        const cg::util::platform::ReadOnlyMap map{req.path};
-        if (!map.valid())
-        {
-            return fail("open");
+            return reject(miss_reason, "open");
         }
-        const std::span<const std::byte> bytes = map.bytes();
-        constexpr std::size_t            n_seg = 10;
-        constexpr std::size_t            min_size =
-            sizeof(HeaderPod) + n_seg * sizeof(SegEntryPod) + 24;
-        if (bytes.size() < min_size)
+        image.bytes_ = image.map_.bytes();
+        const std::span<const std::byte>& bytes = image.bytes_;
+        if (bytes.size() != req.expected_bytes
+            || bytes.size() < detail::directory_bytes)
         {
-            return fail("size");
+            return reject(miss_reason, "size");
         }
-
-        // ---- 头部：身份与 CRC。----
         const auto* head = reinterpret_cast<const HeaderPod*>(bytes.data());
         if (std::memcmp(head->magic, magic.data(), magic.size()) != 0)
         {
-            return fail("magic");
+            if (std::memcmp(bytes.data(), "CCGSNAP1", 8) == 0)
+            {
+                // 旧格式：魔数不同，按版本不符报。
+                return reject(miss_reason, "fmt-ver");
+            }
+            return reject(miss_reason, "magic");
         }
         if (head->endian_marker != 0x01020304U)
         {
-            return fail("endian");
-        }
-        if (detail::crc32({bytes.data(), offsetof(HeaderPod, header_crc32)})
-            != head->header_crc32)
-        {
-            return fail("header-crc");
+            return reject(miss_reason, "endian");
         }
         if (head->fmt_ver != format_version)
         {
-            return fail("fmt-ver");
+            return reject(miss_reason, "fmt-ver");
         }
-        if (head->slots_ver != slots_ver
-            || head->schema_version != schema_version)
+        if (head->total_bytes != bytes.size())
         {
-            return fail("ver");
+            return reject(miss_reason, "size");
         }
-        if (head->snapshot_seq != req.snapshot_seq)
+        // 身份串：文件里的副本只用来快速否决，判定依据是哈希。
+        const std::string_view file_identity{
+            reinterpret_cast<const char*>(bytes.data() + sizeof(HeaderPod)),
+            identity_bytes};
+        const auto             id_end = file_identity.find('\0');
+        const std::string_view trimmed = id_end == std::string_view::npos
+                                             ? file_identity
+                                             : file_identity.substr(0, id_end);
+        if (trimmed != identity)
         {
-            return fail("seq");
+            return reject(miss_reason, "identity");
         }
-
-        // ---- 尾部与段目录（目录顺序即 kind 1..10；逐段 CRC 全量校验）。----
-        const std::size_t data_offset =
-            sizeof(HeaderPod) + n_seg * sizeof(SegEntryPod);
-        const std::size_t tail_offset = bytes.size() - 24;
-        if (tail_offset < data_offset)
-        {
-            return fail("size");
-        }
-        std::uint64_t total = 0;
-        std::uint32_t data_crc = 0;
-        std::memcpy(&total, bytes.data() + tail_offset, sizeof(total));
-        std::memcpy(
-            &data_crc,
-            bytes.data() + tail_offset + 8,
-            sizeof(data_crc));
-        if (total != tail_offset
-            || std::memcmp(
-                   bytes.data() + tail_offset + 16,
-                   magic.data(),
-                   magic.size())
-                   != 0)
-        {
-            return fail("tail");
-        }
-        if (detail::crc32({bytes.data() + data_offset, total - data_offset})
-            != data_crc)
-        {
-            return fail("data-crc");
-        }
-        const auto* entries = reinterpret_cast<const SegEntryPod*>(
-            bytes.data() + sizeof(HeaderPod));
-        const auto seg_span = [&](std::size_t idx) -> std::span<const std::byte>
-        {
-            const SegEntryPod& e = entries[idx];
-            return {bytes.data() + e.offset, static_cast<std::size_t>(e.bytes)};
-        };
-        for (std::size_t i = 0; i < n_seg; ++i)
+        // 段目录：八条，种类按序，偏移对齐、在界内、首尾相接。
+        image.entries_ = reinterpret_cast<const SegEntryPod*>(
+            bytes.data() + sizeof(HeaderPod) + identity_bytes);
+        const SegEntryPod* entries = image.entries_;
+        std::uint64_t      cursor = detail::directory_bytes;
+        for (std::size_t i = 0; i < detail::segment_count; ++i)
         {
             const SegEntryPod& e = entries[i];
-            // 段目录不受任何 CRC 覆盖，本行是唯一防线；offset/bytes 均 64
-            // 位无符号，"和上界"写法在 offset 或 bytes 接近 2^64 时回绕成小
-            // 值骗过检查（放行后越界 span 野读）。先证上界再作减法：两支合
-            // 取与"数学意义上 e.offset + e.bytes <= tail_offset"完全等价。
-            if (e.kind != i + 1 || e.offset < data_offset
-                || e.offset > tail_offset || e.bytes > tail_offset - e.offset
-                || (e.offset % 16) != 0)
+            if (e.kind != i + 1 || e.offset != cursor)
             {
-                return fail("seg-dir");
+                return reject(miss_reason, "seg-dir");
             }
-            if (detail::crc32(seg_span(i)) != e.crc32)
+            if (e.bytes > bytes.size() || e.offset > bytes.size() - e.bytes)
             {
-                return fail("seg-crc");
+                return reject(miss_reason, "seg-dir");
             }
+            cursor = detail::align16(e.offset + e.bytes);
         }
-
-        // ---- 定长读取辅助（全部 memcpy，无对齐假设之外的访问）。----
-        const auto u32_at = [](std::span<const std::byte> seg,
-                               std::size_t                off) -> std::uint32_t
+        if (cursor != bytes.size())
         {
-            std::uint32_t v = 0;
-            std::memcpy(&v, seg.data() + off, sizeof(v));
-            return v;
-        };
-        const auto i32_at = [](std::span<const std::byte> seg,
-                               std::size_t                off) -> std::int32_t
-        {
-            std::int32_t v = 0;
-            std::memcpy(&v, seg.data() + off, sizeof(v));
-            return v;
-        };
-        const auto i64_at = [](std::span<const std::byte> seg,
-                               std::size_t                off) -> std::int64_t
-        {
-            std::int64_t v = 0;
-            std::memcpy(&v, seg.data() + off, sizeof(v));
-            return v;
-        };
-        const auto fid_at = [&i64_at](
-                                std::span<const std::byte> seg,
-                                std::size_t off) -> cg::db::FileId
-        { return static_cast<cg::db::FileId>(i64_at(seg, off)); };
-        const std::span<const std::byte> seg_strings = seg_span(0);
-        const std::span<const std::byte> seg_slots = seg_span(1);
-        const std::span<const std::byte> seg_var = seg_span(2);
-        const std::span<const std::byte> seg_types = seg_span(3);
-        const std::span<const std::byte> seg_init = seg_span(4);
-        const std::span<const std::byte> seg_warm = seg_span(5);
-        const std::span<const std::byte> seg_alias = seg_span(6);
-        const std::span<const std::byte> seg_slotfiles = seg_span(7);
-        const std::span<const std::byte> seg_statics = seg_span(8);
-        const std::span<const std::byte> seg_fps = seg_span(9);
-        const auto str_at = [&](std::uint32_t off,
-                                std::uint32_t len) -> std::string_view
-        {
-            if (static_cast<std::uint64_t>(off) + len > seg_strings.size())
-            {
-                return {};
-            }
-            return {
-                reinterpret_cast<const char*>(seg_strings.data()) + off,
-                len};
-        };
-
-        // ---- 计数一致性（头 vs 段字节量）：段尾有 16 字节对齐填充，等值
-        //      检查不成立——校验"段足以容纳头声明的条目量"即可，条目读取
-        //      逐条走头计数（指纹条目 32 字节/条）。----
-        const auto fits = [](std::uint64_t seg_bytes, std::uint64_t need)
-        { return seg_bytes >= need; };
-        if (!fits(seg_slots.size(), head->slot_count * slot_record_bytes)
-            || !fits(
-                seg_var.size(),
-                static_cast<std::uint64_t>(head->var_count) * 12)
-            || !fits(seg_types.size(), head->type_count * 8)
-            || !fits(seg_init.size(), head->arena_init_count * 4)
-            || !fits(seg_warm.size(), head->arena_warm_count * 4)
-            || !fits(seg_alias.size(), head->row_alias_count * 12)
-            || !fits(seg_fps.size(), head->fingerprint_count * 32))
-        {
-            return fail("counts");
+            return reject(miss_reason, "seg-dir");
         }
-
-        // ---- 指纹比对：键 = (file_id, cmd_digest) 的精确对（有序 map 免
-        //      哈希碰撞误判），对称差即脏文件集。----
+        // 整体哈希：种子取自当前程序的身份串。
+        if (file_hash(bytes, identity) != req.expected_hash)
+        {
+            return reject(miss_reason, "hash");
+        }
+        // 计数与段长：条数乘每条字节数不超过段长。先于一切按条数读记录
+        // 的步骤（下面的指纹基线循环）。
+        if (!detail::holds(
+                entries[1].bytes,
+                head->slot_count * slot_record_bytes)
+            || !detail::holds(entries[2].bytes, head->arena_count * 4)
+            || !detail::holds(entries[3].bytes, head->statics_count * 4)
+            || !detail::holds(entries[4].bytes, head->files_count * 8)
+            || !detail::holds(
+                entries[5].bytes,
+                head->row_alias_count * sizeof(RowAliasRec))
+            || !detail::holds(
+                entries[6].bytes,
+                head->fp_count * sizeof(FingerprintRec))
+            || entries[0].bytes != head->text_bytes)
+        {
+            return reject(miss_reason, "counts");
+        }
+        // 指纹对称差 → 补充脏文件集。
         struct FpVal
         {
             std::int64_t mtime_ns;
@@ -795,22 +751,23 @@ export namespace cg::analysis::snap
                 FpKey{fp.file_id, fp.cmd_digest},
                 FpVal{fp.mtime_ns, fp.size});
         }
-        RestoreResult          result;
+        const std::span<const std::byte> text_bytes = image.segment(0);
+        const std::string_view           text{
+            reinterpret_cast<const char*>(text_bytes.data()),
+            text_bytes.size()};
+        image.text_ = text;
+        const auto* fp_recs =
+            reinterpret_cast<const FingerprintRec*>(image.segment(6).data());
         std::map<FpKey, FpVal> fp_base;
-        for (std::size_t i = 0; i < head->fingerprint_count; ++i)
+        for (std::size_t i = 0; i < head->fp_count; ++i)
         {
-            const std::size_t off = i * 32;
-            const FpKey       key{
-                fid_at(seg_fps, off),
-                std::string{str_at(
-                    u32_at(seg_fps, off + 24),
-                    u32_at(seg_fps, off + 28))}};
-            const FpVal val{
-                i64_at(seg_fps, off + 8),
-                i64_at(seg_fps, off + 16)};
-            if (!fp_base.emplace(key, val).second)
+            const FingerprintRec& rec = fp_recs[i];
+            const FpKey           key{
+                rec.file_id,
+                std::string{text.substr(rec.digest_off, rec.digest_len)}};
+            if (!fp_base.emplace(key, FpVal{rec.mtime_ns, rec.size}).second)
             {
-                return fail("fp-dup");
+                return reject(miss_reason, "fp-dup");
             }
         }
         for (const auto& [key, val] : fp_base)
@@ -819,7 +776,7 @@ export namespace cg::analysis::snap
             if (it == fp_now.end() || it->second.mtime_ns != val.mtime_ns
                 || it->second.size != val.size)
             {
-                result.dirty_files.insert(key.first);
+                image.dirty_files_.insert(key.first);
             }
         }
         for (const auto& [key, val] : fp_now)
@@ -827,198 +784,25 @@ export namespace cg::analysis::snap
             (void)val;
             if (!fp_base.contains(key))
             {
-                result.dirty_files.insert(key.first);
+                image.dirty_files_.insert(key.first);
             }
         }
-
-        // ---- 平面数据物化。----
-        SnapshotData& data = result.data;
-        data.snapshot_seq = head->snapshot_seq;
-        data.slots_ver = head->slots_ver;
-        data.schema_version = head->schema_version;
-        data.next_var_id = static_cast<std::int32_t>(head->next_var_id);
-
-        data.arena_init.resize(
-            static_cast<std::size_t>(head->arena_init_count));
-        for (std::size_t i = 0; i < data.arena_init.size(); ++i)
-        {
-            data.arena_init[i] = i32_at(seg_init, i * 4);
-        }
-        data.arena_warm.resize(
-            static_cast<std::size_t>(head->arena_warm_count));
-        for (std::size_t i = 0; i < data.arena_warm.size(); ++i)
-        {
-            data.arena_warm[i] = i32_at(seg_warm, i * 4);
-        }
-        const auto arena_has = [](const std::vector<std::int32_t>& buf,
-                                  std::uint32_t                    off,
-                                  std::uint32_t                    len)
-        { return static_cast<std::uint64_t>(off) + len <= buf.size(); };
-
-        data.type_of_id.reserve(static_cast<std::size_t>(head->type_count));
-        for (std::size_t i = 0; i < head->type_count; ++i)
-        {
-            data.type_of_id.emplace_back(
-                str_at(u32_at(seg_types, i * 8), u32_at(seg_types, i * 8 + 4)));
-        }
-        for (std::size_t i = 1; i < data.type_of_id.size(); ++i)
-        {
-            if (!(data.type_of_id[i - 1] < data.type_of_id[i]))
-            {
-                return fail("type-order");
-            }
-        }
-
-        data.var_domain.reserve(head->var_count);
-        // 空串名是合法域条目（匿名槽会 intern 空串），洞的判定必须用独立
-        // 的已写标记而非串内容。
-        std::vector<std::string> var_names(
-            static_cast<std::size_t>(head->next_var_id));
-        std::vector<char> var_written(var_names.size(), 0);
-        for (std::size_t i = 0; i < head->var_count; ++i)
-        {
-            const std::size_t off = i * 12;
-            std::string_view  name =
-                str_at(u32_at(seg_var, off), u32_at(seg_var, off + 4));
-            const std::int32_t id = i32_at(seg_var, off + 8);
-            if (id < 0 || static_cast<std::size_t>(id) >= var_written.size()
-                || var_written[static_cast<std::size_t>(id)] != 0)
-            {
-                return fail("var-domain");
-            }
-            var_written[static_cast<std::size_t>(id)] = 1;
-            var_names[static_cast<std::size_t>(id)].assign(name);
-            data.var_domain.emplace_back(std::string{name}, id);
-        }
-        for (const char written : var_written)
-        {
-            if (written == 0)
-            {
-                return fail("var-gap");
-            }
-        }
-
-        data.slots.reserve(static_cast<std::size_t>(head->slot_count));
-        // 布局单源：槽记录字段偏移一律取自写侧 SlotPod（sizeof 已由
-        // static_assert 钉为 slot_record_bytes），增删/挪动字段时读侧自动
-        // 跟随，不再手抄魔法偏移。
-        using detail::SlotPod;
-        for (std::size_t i = 0; i < head->slot_count; ++i)
-        {
-            const std::size_t off = i * slot_record_bytes;
-            SlotRec           s;
-            s.owner_key = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, owner_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, owner_len)));
-            s.var_name = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, var_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, var_len)));
-            s.init_off = u32_at(seg_slots, off + offsetof(SlotPod, init_off));
-            s.init_len = u32_at(seg_slots, off + offsetof(SlotPod, init_len));
-            s.confidence =
-                i32_at(seg_slots, off + offsetof(SlotPod, confidence));
-            s.source = i32_at(seg_slots, off + offsetof(SlotPod, source));
-            s.reason = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, reason_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, reason_len)));
-            s.related_var = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, relvar_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, relvar_len)));
-            s.related_key = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, relkey_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, relkey_len)));
-            s.param_index =
-                i32_at(seg_slots, off + offsetof(SlotPod, param_index));
-            s.warm_off = u32_at(seg_slots, off + offsetof(SlotPod, warm_off));
-            s.warm_len = u32_at(seg_slots, off + offsetof(SlotPod, warm_len));
-            s.warm_confidence =
-                i32_at(seg_slots, off + offsetof(SlotPod, warm_confidence));
-            s.warm_source =
-                i32_at(seg_slots, off + offsetof(SlotPod, warm_source));
-            s.warm_reason = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, wreason_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, wreason_len)));
-            s.alias_src = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, alias_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, alias_len)));
-            s.ret_src = str_at(
-                u32_at(seg_slots, off + offsetof(SlotPod, ret_off)),
-                u32_at(seg_slots, off + offsetof(SlotPod, ret_len)));
-            const std::uint32_t statics_off =
-                u32_at(seg_slots, off + offsetof(SlotPod, statics_off));
-            const std::uint32_t files_off =
-                u32_at(seg_slots, off + offsetof(SlotPod, files_off));
-            s.has_outparam_flow =
-                (u32_at(seg_slots, off + offsetof(SlotPod, flags)) & 1U) != 0;
-            s.derived_seed =
-                (u32_at(seg_slots, off + offsetof(SlotPod, flags)) & 2U) != 0;
-            s.truncated =
-                (u32_at(seg_slots, off + offsetof(SlotPod, tail)) & 0xFFU) != 0;
-            if (s.owner_key.empty())
-            {
-                return fail("slot-owner");
-            }
-            if (!arena_has(data.arena_init, s.init_off, s.init_len)
-                || !arena_has(data.arena_warm, s.warm_off, s.warm_len))
-            {
-                return fail("slot-seg");
-            }
-            if (static_cast<std::uint64_t>(statics_off) + 4
-                > seg_statics.size())
-            {
-                return fail("statics");
-            }
-            const std::uint32_t n_statics = u32_at(seg_statics, statics_off);
-            if (static_cast<std::uint64_t>(statics_off) + 4
-                    + static_cast<std::uint64_t>(n_statics) * 8
-                > seg_statics.size())
-            {
-                return fail("statics");
-            }
-            s.static_types.reserve(n_statics);
-            for (std::uint32_t k = 0; k < n_statics; ++k)
-            {
-                const std::size_t soff = statics_off + 4 + k * 8;
-                s.static_types.emplace_back(str_at(
-                    u32_at(seg_statics, soff),
-                    u32_at(seg_statics, soff + 4)));
-            }
-            if (static_cast<std::uint64_t>(files_off) + 4
-                > seg_slotfiles.size())
-            {
-                return fail("slotfiles");
-            }
-            const std::uint32_t n_files = u32_at(seg_slotfiles, files_off);
-            if (static_cast<std::uint64_t>(files_off) + 4
-                    + static_cast<std::uint64_t>(n_files) * 8
-                > seg_slotfiles.size())
-            {
-                return fail("slotfiles");
-            }
-            s.files.reserve(n_files);
-            for (std::uint32_t k = 0; k < n_files; ++k)
-            {
-                s.files.push_back(fid_at(seg_slotfiles, files_off + 4 + k * 8));
-            }
-            data.slots.push_back(std::move(s));
-        }
-
-        data.row_alias.reserve(static_cast<std::size_t>(head->row_alias_count));
-        for (std::size_t i = 0; i < head->row_alias_count; ++i)
-        {
-            const std::size_t   off = i * 12;
-            const std::uint32_t slot = u32_at(seg_alias, off);
-            if (slot >= data.slots.size())
-            {
-                return fail("alias-slot");
-            }
-            data.row_alias.emplace_back(
-                slot,
-                std::string{str_at(
-                    u32_at(seg_alias, off + 4),
-                    u32_at(seg_alias, off + 8))});
-        }
-        return result;
+        image.slots_ = {
+            reinterpret_cast<const SlotRec*>(image.segment(1).data()),
+            static_cast<std::size_t>(head->slot_count)};
+        image.arena_ = {
+            reinterpret_cast<const std::int32_t*>(image.segment(2).data()),
+            static_cast<std::size_t>(head->arena_count)};
+        image.statics_ = {
+            reinterpret_cast<const std::int32_t*>(image.segment(3).data()),
+            static_cast<std::size_t>(head->statics_count)};
+        image.files_ = {
+            reinterpret_cast<const std::int64_t*>(image.segment(4).data()),
+            static_cast<std::size_t>(head->files_count)};
+        image.row_alias_ = {
+            reinterpret_cast<const RowAliasRec*>(image.segment(5).data()),
+            static_cast<std::size_t>(head->row_alias_count)};
+        return image;
     }
 
     /**
@@ -1032,6 +816,41 @@ export namespace cg::analysis::snap
         std::filesystem::path p{db_path};
         p += ".snap";
         return p;
+    }
+
+    /**
+     * @brief 清扫快照旁边遗留的临时文件：提交之后、改名之前崩溃留下的
+     *        `<快照路径>.<十二位十六进制>.tmp`。
+     *
+     * @internal 只删修改时间早于一小时的那个形态，正在写的临时文件不
+     *           会这么老；目录打不开、单个文件删不掉都静默（清扫只是
+     *           收残，不是正确性的一部分）。
+     */
+    inline void sweep_temp_files(const std::filesystem::path& snap_path)
+    {
+        namespace fs = std::filesystem;
+        std::error_code          ec;
+        const fs::path           dir = snap_path.parent_path();
+        const std::string        stem = snap_path.filename().string() + ".";
+        const fs::file_time_type cutoff =
+            fs::file_time_type::clock::now() - std::chrono::hours(1);
+        fs::directory_iterator it{
+            dir,
+            fs::directory_options::skip_permission_denied,
+            ec};
+        for (fs::directory_iterator end; !ec && it != end; it.increment(ec))
+        {
+            const std::string name = it->path().filename().string();
+            if (!name.starts_with(stem) || !name.ends_with(".tmp"))
+            {
+                continue;
+            }
+            std::error_code ec2;
+            if (it->last_write_time(ec2) < cutoff)
+            {
+                (void)fs::remove(it->path(), ec2);
+            }
+        }
     }
 
 } // namespace cg::analysis::snap

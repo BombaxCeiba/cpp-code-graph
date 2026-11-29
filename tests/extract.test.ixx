@@ -128,10 +128,9 @@ namespace
 
     // 按符号名读取边端点的查找表。
     [[nodiscard]]
-    auto key_names(const Merged& m)
-        -> std::unordered_map<std::string, std::string>
+    auto key_names(const Merged& m) -> cg::util::StringMap<std::string>
     {
-        std::unordered_map<std::string, std::string> out;
+        cg::util::StringMap<std::string> out;
         for (const ex::SymbolRec& s : m.symbols)
         {
             out[s.unique_key] = s.name;

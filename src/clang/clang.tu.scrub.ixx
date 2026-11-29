@@ -60,7 +60,7 @@ export namespace cg::clang
             {
                 return; // 无 FixIt：零动作（绝不发明插入点）
             }
-            std::unordered_map<std::string, std::vector<const FixIt*>> by_file;
+            cg::util::StringMap<std::vector<const FixIt*>> by_file;
             for (const FixIt* f : edits)
             {
                 by_file[f->file].push_back(f);

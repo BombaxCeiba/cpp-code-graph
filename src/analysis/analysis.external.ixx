@@ -172,7 +172,7 @@ export namespace cg::analysis
             }
             if (!api_sites.empty())
             {
-                std::unordered_map<std::string, std::int64_t> id_of_key;
+                cg::util::StringMap<std::int64_t> id_of_key;
                 id_of_key.reserve(rows.size());
                 for (const cg::db::IndexRow& row : rows)
                 {
@@ -228,24 +228,37 @@ export namespace cg::analysis
             return 0;
         }
 
-        // I_all = 全部非 Declared 行 type_set 的 key 并集。
-        std::unordered_set<std::string> instantiated;
+        // I_all = 全部非 Declared 行 type_set 的 key 并集。行里的类型集是
+        // 类型编号，编号就是唯一键的字符串表编号：后代闭包里的符号经投
+        // 影拿到唯一键编号，直接查集合。
+        std::unordered_set<std::int64_t> instantiated;
         for (const cg::db::TypeHintRow& row : store.all_type_hints())
         {
             if (row.source == static_cast<int>(HintSource::Declared))
             {
                 continue;
             }
-            for (const std::string& key : parse_string_array(row.type_set))
+            for (const cg::db::TypeId type_id : row.type_ids)
             {
-                instantiated.insert(key);
+                instantiated.insert(type_id);
             }
         }
 
         // R(I) = extends 后代闭包（含自身）∩ I_all；封顶只少不多。
-        std::int64_t written = 0;
-        for (const auto& [iface, reason] : reason_of)
+        // 行按接口编号升序写入：哈希表的遍历顺序随哈希实现变，自增的行号
+        // 不跟着漂。
+        std::vector<std::int64_t> ifaces;
+        ifaces.reserve(reason_of.size());
+        for (const auto& entry : reason_of)
         {
+            ifaces.push_back(entry.first);
+        }
+        std::ranges::sort(ifaces);
+
+        std::int64_t written = 0;
+        for (const std::int64_t iface : ifaces)
+        {
+            const std::string_view           reason = reason_of.at(iface);
             std::vector<std::string>         reach;
             std::unordered_set<std::int64_t> seen{iface};
             std::vector<std::int64_t>        frontier{iface};
@@ -253,7 +266,7 @@ export namespace cg::analysis
             {
                 const auto it = by_id.find(id);
                 if (it != by_id.end()
-                    && instantiated.contains(it->second->unique_key))
+                    && instantiated.contains(it->second->key_id))
                 {
                     reach.push_back(it->second->unique_key);
                 }
@@ -291,7 +304,7 @@ export namespace cg::analysis
                  .file_id = sym->file_id,
                  .line = sym->line,
                  .col = sym->col,
-                 .type_set = json_string_array(reach),
+                 .type_keys = reach,
                  .source = static_cast<int>(HintSource::External),
                  // 站点级置信严禁：行级 confidence 只作记录，恒 Low(2)。
                  .confidence = static_cast<int>(Confidence::Low),

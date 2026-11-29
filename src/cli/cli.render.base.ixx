@@ -406,15 +406,21 @@ export namespace cg::cli::render
         {
             return std::nullopt;
         }
+        // 线索行的槽名在库里是字符串表编号：先换成编号再比。编号不存在
+        // 说明从来没有哪个槽叫这个名字，直接无行。
+        const auto external_id = store.find_str(cg::analysis::external_slot);
+        if (!external_id.has_value())
+        {
+            return std::nullopt;
+        }
         for (const cg::db::TypeHintRow& row :
              store.type_hints_of_owner(target.id))
         {
-            if (row.owner_id == target.id
-                && row.var_name == cg::analysis::external_slot)
+            if (row.owner_id == target.id && row.var_id == *external_id)
             {
                 return std::pair<std::string, std::size_t>{
                     row.fallback_reason,
-                    cg::analysis::parse_string_array(row.type_set).size()};
+                    row.type_ids.size()};
             }
         }
         return std::nullopt;
@@ -434,7 +440,7 @@ export namespace cg::cli::render
     /**
      * @brief 参数类型的逗号连接后缀（限定名后括号内；非函数/未记录为空）。
      *
-     * @internal symbols.param_types 存 JSON 字符串数组文本，与 type_set 共用
+     * @internal symbols.param_types 存 JSON 字符串数组文本，经
      * cg::analysis::parse_string_array 解析；无参函数的合法形态是 "()"。
      */
     [[nodiscard]]

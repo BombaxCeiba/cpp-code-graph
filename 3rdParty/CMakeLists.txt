@@ -57,7 +57,7 @@ function(_cpm_add_yyjson)
     # 第二个：`yyjson` 目标已存在时，cpp_yyjson 的
     # find_and_link() 直接链它，cpp_yyjson 内部的 FetchContent
     # 兜底（从 raw github.com 钉 0.12.0）变成空操作——同名
-    # FetchContent NAME 已填充，我们钉的 1f934d2 获胜。
+    # FetchContent NAME 已填充，我们钉的 0.13.0 获胜。
     # 静态 C 库，无需随包发 DLL。
     CPMAddPackage(NAME yyjson
         GIT_REPOSITORY "${GITHUB_MIRROR_URL}/ibireme/yyjson.git"
@@ -214,6 +214,37 @@ function(_cpm_add_pcre2)
     add_library(cg::pcre2 ALIAS pcre2-8-static)
 endfunction()
 
+function(_cpm_add_xxhash)
+    # xxHash 正式版 v0.8.4：查表哈希 xxh3 的来源（签名哈希、字符串键
+    # 哈希表的哈希器与几处组合键哈希都经门面 cg.util.xxhash 调它；
+    # 种子恒为零）。上游把构建清单放在 build/cmake 下，仓库根目录没
+    # 有，内容包管理器不能把它当子工程配置，所以与上面 tree-sitter
+    # 两条同法：只下载、不配置，这里把 xxhash.c 编成静态库。上游清单
+    # 的静态库目标也只是编这一个文件、不带任何编译定义（导出宏只在
+    # 编动态库时定义）。源码目录作为公开头文件路径；静态 C 库，无需
+    # 随包发 DLL。源码不入仓。
+    CPMAddPackage(NAME xxhash
+        GIT_REPOSITORY "${GITHUB_MIRROR_URL}/Cyan4973/xxHash.git"
+        GIT_TAG v0.8.4
+        GIT_SHALLOW TRUE
+        SYSTEM YES
+        EXCLUDE_FROM_ALL YES
+        DOWNLOAD_ONLY YES)
+    if(NOT EXISTS "${xxhash_SOURCE_DIR}/xxhash.c")
+        message(FATAL_ERROR
+            "ccg: xxhash fetch incomplete - "
+            "${xxhash_SOURCE_DIR}/xxhash.c missing")
+    endif()
+    add_library(cg_xxhash STATIC "${xxhash_SOURCE_DIR}/xxhash.c")
+    add_library(cg::xxhash ALIAS cg_xxhash)
+    set_target_properties(cg_xxhash PROPERTIES
+        C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_include_directories(cg_xxhash PUBLIC "${xxhash_SOURCE_DIR}")
+    if(MSVC)
+        target_compile_options(cg_xxhash PRIVATE /utf-8 /W3)
+    endif()
+endfunction()
+
 # 调用次序有讲究：pfr 必须先于 cpp_yyjson（目标校验所需）。
 _config_sqlite3()
 _config_libclang()
@@ -224,3 +255,4 @@ _cpm_add_sqlpp23()
 _cpm_add_treesitter()
 _cpm_add_treesitter_bash()
 _cpm_add_pcre2()
+_cpm_add_xxhash()

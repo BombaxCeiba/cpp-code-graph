@@ -517,7 +517,7 @@ export namespace cg::clang
         std::size_t removed_entries = 0;
         for (const auto& [engine_dir, targets] : groups)
         {
-            std::unordered_set<std::string> slots;
+            cg::util::StringSet slots;
             for (const Target& target : targets)
             {
                 slots.insert(target.slot);
@@ -539,7 +539,7 @@ export namespace cg::clang
                     if (parsed->entries.size() != before)
                     {
                         // 合并并发写者的新增 slot（被失效的 slot 不复活）。
-                        std::unordered_set<std::string> present;
+                        cg::util::StringSet present;
                         for (const detail::PchEntry& e : parsed->entries)
                         {
                             present.insert(e.slot_key);

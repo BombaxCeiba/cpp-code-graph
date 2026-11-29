@@ -18,7 +18,6 @@ import std;
 import cg.util;
 import cg.db;
 import cg.clang;
-import cg.graph;
 import cg.cli.parse;
 import cg.cli.render;
 import cg.cli.runners;
@@ -126,9 +125,9 @@ export namespace cg::cli
             const std::vector<cg::clang::CompileCommand>& commands)
             -> ConfigSplit
         {
-            ConfigSplit                                            out;
-            std::set<std::string>                                  signatures;
-            std::unordered_map<std::string, std::set<std::string>> sigs_of_file;
+            ConfigSplit                                out;
+            std::set<std::string>                      signatures;
+            cg::util::StringMap<std::set<std::string>> sigs_of_file;
             for (const cg::clang::CompileCommand& c : commands)
             {
                 const std::string sig = cg::clang::db_config_signature(c);

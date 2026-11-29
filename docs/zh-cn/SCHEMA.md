@@ -40,7 +40,7 @@ CREATE TABLE meta (
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 -- Seeded rows:
---   schema_version = <current schema version (19)>  (bumped on incompatible
+--   schema_version = <current schema version (21)>  (bumped on incompatible
 --                                 DDL change OR an extraction change that
 --                                 alters rows for unchanged sources; see
 --                                 section 4)
@@ -178,10 +178,11 @@ CREATE TABLE symbols (
     kind_id       INTEGER NOT NULL REFERENCES symbol_kinds(kind_id),
     name_id       INTEGER NOT NULL REFERENCES str(id),   -- unqualified name
     ns_id         INTEGER NOT NULL REFERENCES str(id),   -- full namespace path ''
-    sig_hash      INTEGER,          -- signed-64 reinterpretation of FNV-1a64 over
-                                    -- the canonical parameter-type list. NULL for
-                                    -- non-function-like kinds. Overload identity
-                                    -- without storing signature text.
+    sig_hash      INTEGER,          -- signed-64 reinterpretation of xxh3 (64-bit,
+                                    -- seed 0) over the canonical parameter-type
+                                    -- list. NULL for non-function-like kinds.
+                                    -- Overload identity without storing signature
+                                    -- text.
     file_id       INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     line          INTEGER NOT NULL, -- 1-based definition location
     col           INTEGER NOT NULL, -- 1-based
@@ -241,22 +242,22 @@ CREATE INDEX edges_type ON edges(type_id);         -- 按类型取行（v19）
 CREATE TABLE type_hints (                 -- L0 fact or L2 param/return slot
     hint_id         INTEGER PRIMARY KEY,
     owner_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
-    var_name        TEXT    NOT NULL DEFAULT '',  -- '#ret' = return slot
+    var_id          INTEGER NOT NULL,   -- str id of the var name ('#ret' = return slot)
     file_id         INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     line            INTEGER NOT NULL,
     col             INTEGER NOT NULL,
-    type_set        TEXT    NOT NULL DEFAULT '[]', -- JSON array of record unique_keys
+    type_set        BLOB    NOT NULL,   -- int32 LE type ids, ascending, deduplicated
     source          INTEGER NOT NULL,   -- HintSource (see cg.analysis.model)
     confidence      INTEGER NOT NULL,   -- 0 high / 1 medium / 2 low / 3 fallback
     fallback_reason TEXT    NOT NULL DEFAULT '',
     param_index     INTEGER NOT NULL DEFAULT -1,
     related_var     TEXT    NOT NULL DEFAULT '', -- LocalCopy source
-    related_key     TEXT    NOT NULL DEFAULT '', -- ReturnFlow callee unique_key
-    UNIQUE(owner_id, file_id, line, col, var_name, source)
+    related_key_id  INTEGER NOT NULL DEFAULT 0, -- str id of the ReturnFlow callee key (0 = none)
+    UNIQUE(owner_id, file_id, line, col, var_id, source)
 );
 CREATE INDEX type_hints_owner ON type_hints(owner_id);
 CREATE INDEX type_hints_file  ON type_hints(file_id);
-CREATE INDEX type_hints_owner_var ON type_hints(owner_id, var_name);
+CREATE INDEX type_hints_owner_var ON type_hints(owner_id, var_id);
 
 CREATE TABLE call_sites (                 -- every project call site
     site_id         INTEGER PRIMARY KEY,
@@ -355,30 +356,49 @@ CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
 
 -- ------------------------------------------------------- analysis_slots ----
 -- schema v12: L2 fixed-point terminal state per propagation slot
--- (owner_sym, var_name) — the warm-start base for incremental analysis
+-- (owner_key_id, var_id) — the warm-start base for incremental analysis
 -- (A/D plan). Written by the analysis commit segment (value-diffed when the
 -- run went incremental, full rewrite when it degraded to the full path);
 -- ver is a code-side constant (analysis_slots_ver): any row with a stale
 -- ver makes the next run discard the whole table and recompute from
--- scratch. owner_sym stores the symbol unique_key TEXT (not the id): ids
--- churn when a dirty file's symbols are purged and re-created, keys don't.
--- alias_src / ret_src persist the L1/L2c propagation source slot keys the
--- last run resolved — the witness that lets the next run detect a vanished
--- or re-targeted source edge (deletion propagation follows the OLD edge
--- by design). Rows for slots whose hint rows vanished are
--- deleted by the reconcile pass on every analysis commit.
+-- scratch. The owner is the str id of the symbol unique_key (v21): symbol
+-- row ids churn when a dirty file's symbols are purged and re-created,
+-- the key id does not; the var name is its str id the same way.
+-- alias_owner_id/alias_var_id and ret_owner_id/ret_var_id persist the
+-- L1/L2c propagation source slots the last run resolved (all four 0 =
+-- none) — the witness that lets the next run detect a vanished or
+-- re-targeted source edge (deletion propagation follows the OLD edge by
+-- design). Rows for slots whose hint rows vanished are deleted by the
+-- reconcile pass on every analysis commit.
+-- Warm-start fast path beside this table: the slot snapshot file
+-- `<db_path>.snap`, a compact full dump of the propagation slot state that
+-- every successful analysis commit writes (temp file + atomic replace,
+-- after the transaction commits). The next run uses it when the seeded
+-- xxh3 of the whole file equals the meta key analysis_snapshot_hash (the
+-- seed derives from the program identity string: app version, snapshot
+-- format version, analysis_slots_ver, schema version, layout digest) and
+-- analysis_snap_bytes equals the file size; otherwise it is discarded and
+-- this table is read instead. The table stays the source of truth: the
+-- snapshot is an accelerator only — delete it and the result is unchanged.
+-- type_set (v20): the type set as a BLOB of 32-bit signed little-endian
+-- type ids — ascending, deduplicated; the empty set is the zero-length
+-- blob. A type id is the str id of the type key text, so one type set has
+-- exactly one byte layout and "did it change" is a byte comparison. The
+-- JSON text form callers see is rebuilt on read (keys sorted by text).
 CREATE TABLE analysis_slots (
-    owner_sym  TEXT    NOT NULL,
-    var_name   TEXT    NOT NULL,
-    type_set   TEXT    NOT NULL DEFAULT '[]', -- JSON array, canonical sorted
-    confidence INTEGER NOT NULL,   -- terminal slot confidence (0..3)
-    source     INTEGER NOT NULL,   -- HintSource of the terminal label
-    reason     TEXT    NOT NULL DEFAULT '',
-    truncated  INTEGER NOT NULL DEFAULT 0,  -- slot-level k_max_types taint
-    ver        INTEGER NOT NULL,
-    alias_src  TEXT    NOT NULL DEFAULT '', -- last-resolved L1 source slot key
-    ret_src    TEXT    NOT NULL DEFAULT '', -- last-resolved L2c source slot key
-    PRIMARY KEY (owner_sym, var_name)
+    owner_key_id   INTEGER NOT NULL,   -- str id of the symbol unique_key
+    var_id         INTEGER NOT NULL,   -- str id of the var name
+    type_set       BLOB    NOT NULL,   -- int32 LE type ids, ascending, deduplicated
+    confidence     INTEGER NOT NULL,   -- terminal slot confidence (0..3)
+    source         INTEGER NOT NULL,   -- HintSource of the terminal label
+    reason         TEXT    NOT NULL DEFAULT '',
+    truncated      INTEGER NOT NULL DEFAULT 0,  -- slot-level k_max_types taint
+    ver            INTEGER NOT NULL,
+    alias_owner_id INTEGER NOT NULL DEFAULT 0, -- last-resolved L1 source slot
+    alias_var_id   INTEGER NOT NULL DEFAULT 0,
+    ret_owner_id   INTEGER NOT NULL DEFAULT 0, -- last-resolved L2c source slot
+    ret_var_id     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner_key_id, var_id)
 ) WITHOUT ROWID;
 
 -- --------------------------------------------------- passthrough_wrappers --
@@ -454,6 +474,39 @@ CREATE TABLE update_claim (
     lease_until INTEGER NOT NULL   -- unix epoch ms; expired = stealable
 );
 
+-- ------------------------------------------------------ contributions ----
+-- Compile-entry mapping (v20). An "entry" is one compile command of one
+-- translation unit; its identity is the (main file, command digest) pair,
+-- the same key fingerprints/failures use. The digest text (64 hex chars)
+-- is stored once here. A row is created the first time the entry casts a
+-- vote; the same pair reuses that row. Rows go away only through the
+-- cascade from files; they are not reclaimed otherwise.
+CREATE TABLE contrib_entries (
+    entry_id   INTEGER PRIMARY KEY,
+    file_id    INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    cmd_digest TEXT    NOT NULL,
+    UNIQUE (file_id, cmd_digest)
+);
+
+-- Symbol contributions (schema v18, row lifecycle by vote accounting):
+-- one row per (symbol, compile entry) vote. A symbol whose vote count
+-- reaches zero is deleted before dispatch loading (the FK cascade takes
+-- its edges, hints and call sites). entry_id points at the mapping table
+-- above (since v20 the digest is no longer copied into every vote). The
+-- PRIMARY KEY starts with sym_id and serves the "does this symbol still
+-- have a vote" prefix probe of the zero-vote arbitration; the secondary
+-- index (entry_id, sym_id) serves the reverse read "which symbols did
+-- this entry vote for" (the input of diff-based retraction). Votes are
+-- inserted in ascending symbol id so both trees fill in order.
+CREATE TABLE symbol_contributions (
+    sym_id   INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    entry_id INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    PRIMARY KEY (sym_id, entry_id)
+) WITHOUT ROWID;
+CREATE INDEX symbol_contributions_entry ON symbol_contributions(
+    entry_id, sym_id);
+
 -- v1 adds nothing else. (No FTS table: search tiers run over str/symbols —
 -- measured fine at our scale; FTS5 is a documented LATER addition.)
 ```
@@ -487,7 +540,7 @@ CREATE TABLE update_claim (
 
 ## 4. 版本管理与迁移
 
-当前版本：**19**。每次打开都会检查 `meta.schema_version`。
+当前版本：**21**。每次打开都会检查 `meta.schema_version`。
 
 - **项目尚未发布期间不维护任何跨版本迁移。** 全新数据库一步以当前
   版本创建；`schema_version` 不匹配的既有数据库——无论偏旧、偏新还是
@@ -526,6 +579,26 @@ CREATE TABLE update_claim (
 --                             incoming/outgoing edges automatically)
 -- batch classify (avoid per-row SELECTs): SELECT unique_key_id FROM symbols
 --                                          WHERE file_id = ?;  -- once per file
+-- hint upsert (v21):        INSERT INTO type_hints(..., var_id, type_set,
+--                                                  related_key_id, ...)
+--                          VALUES(...);   -- var name, related key and every
+--                          -- type key are interned into str first; type_set is
+--                          -- bound as a BLOB of int32 type ids
+--                          ON CONFLICT(owner_id, file_id, line, col, var_id,
+--                                      source) DO NOTHING;
+-- slot upsert (v21):        INSERT INTO analysis_slots(..., type_set, ...)
+--                          VALUES(..., ?, ...);   -- type_set bound as a BLOB
+--                          ON CONFLICT(owner_key_id, var_id) DO NOTHING;
+--                          UPDATE analysis_slots SET ... WHERE owner_key_id = ?
+--                            AND var_id = ?;      -- 0 affected rows = conflict
+-- contrib entry (v20):      INSERT INTO contrib_entries(file_id, cmd_digest)
+--                          VALUES(?, ?)
+--                          ON CONFLICT(file_id, cmd_digest) DO NOTHING;
+--                          SELECT entry_id FROM contrib_entries
+--                            WHERE file_id = ? AND cmd_digest = ?;
+-- vote (v20):               INSERT INTO symbol_contributions(sym_id, entry_id)
+--                          VALUES(?, ?)
+--                          ON CONFLICT(sym_id, entry_id) DO NOTHING;
 ```
 
 预编译语句每个 `GraphStore` 只创建一次并复用；一个 TU 批次的整个导入

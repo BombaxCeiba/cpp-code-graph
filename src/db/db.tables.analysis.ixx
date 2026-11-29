@@ -7,7 +7,8 @@ module;
  * @brief 图数据库表模型四组当中的分析产物组（命名空间 cg::db::tab），经入口模块
  *        cg.db.tables 再导出：传播槽终态（AnalysisSlots）、透传包装
  *        （PassthroughWrappers）、实例桥传入侧（ExternalParamArgs）、实例桥体内
- *        调用侧（ExternalInvokes）与符号贡献登记（SymbolContributions）五张表。
+ *        调用侧（ExternalInvokes）、编译条目映射（ContribEntries）与符号贡献
+ *        登记（SymbolContributions）六张表。
  *
  * 表模型的写法、名字标签为什么上提、全局模块片段为什么只有名字标签宏头，见入口
  * 模块 cg.db.tables 的说明。
@@ -30,13 +31,13 @@ import sqlpp23.core;
 namespace cg::db::tab
 {
 
-    export struct AnalysisSlots_OwnerSym_tag
+    export struct AnalysisSlots_OwnerKeyId_tag
     {
-        SQLPP_NAME_TAG_GUTS(owner_sym, ownerSym);
+        SQLPP_NAME_TAG_GUTS(owner_key_id, ownerKeyId);
     };
-    export struct AnalysisSlots_VarName_tag
+    export struct AnalysisSlots_VarId_tag
     {
-        SQLPP_NAME_TAG_GUTS(var_name, varName);
+        SQLPP_NAME_TAG_GUTS(var_id, varId);
     };
     export struct AnalysisSlots_TypeSet_tag
     {
@@ -62,46 +63,58 @@ namespace cg::db::tab
     {
         SQLPP_NAME_TAG_GUTS(ver, ver);
     };
-    export struct AnalysisSlots_AliasSrc_tag
+    export struct AnalysisSlots_AliasOwnerId_tag
     {
-        SQLPP_NAME_TAG_GUTS(alias_src, aliasSrc);
+        SQLPP_NAME_TAG_GUTS(alias_owner_id, aliasOwnerId);
     };
-    export struct AnalysisSlots_RetSrc_tag
+    export struct AnalysisSlots_AliasVarId_tag
     {
-        SQLPP_NAME_TAG_GUTS(ret_src, retSrc);
+        SQLPP_NAME_TAG_GUTS(alias_var_id, aliasVarId);
+    };
+    export struct AnalysisSlots_RetOwnerId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(ret_owner_id, retOwnerId);
+    };
+    export struct AnalysisSlots_RetVarId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(ret_var_id, retVarId);
     };
 
     /**
-     * @brief 传播槽终态持久化（schema v12）：每个 (owner_sym,
-     * var_name) 传播槽一行，记录最近一次提交段的固定点输出。增量批装载它做
+     * @brief 传播槽终态持久化（schema v12）：每个 (owner_key_id,
+     * var_id) 传播槽一行，记录最近一次提交段的固定点输出。增量批装载它做
      *        warm start，非脏闭包槽直接沿用、闭包槽从初始值重算。
      *
      * @internal 除 type_set/truncated/ver 外，还持久化
      * confidence/source/reason（写回列的 byte 级等价需要槽级终态置信度，
-     * 它们无法从 type_set 复原）与 alias_src/ret_src（上次运行解析出的
-     * 函数内别名/返回值传播源槽键——删除/漂移检测的旧边见证）。
-     * owner_sym 存符号 unique_key 文本而非 id：符号行被 purge 重建后 id
-     * 漂移，键文本才是稳定身份。
+     * 它们无法从 type_set 复原）与四个源槽编号列（上次运行解析出的函数内
+     * 别名/返回值传播源槽——删除/漂移检测的旧边见证）。属主存符号唯一键
+     * 在字符串表里的编号：符号行被 purge 重建后行号漂移，唯一键编号才是
+     * 稳定身份；变量名与两个源槽的变量名同样存字符串表编号，源槽的属主
+     * 存唯一键编号，四个源槽编号列全是 0 表示没有。type_set 是类型编号
+     * 数组的字节块（每个元素 4 字节小端、按编号升序、去重，空集是长度
+     * 为 0 的字节块；编号是类型键文本在字符串表里的编号），不是 JSON
+     * 文本。
      */
     export struct AnalysisSlots_
     {
-        struct OwnerSym
+        struct OwnerKeyId
         {
-            using _sqlpp_name_tag = AnalysisSlots_OwnerSym_tag;
-            using data_type = ::sqlpp::text;
+            using _sqlpp_name_tag = AnalysisSlots_OwnerKeyId_tag;
+            using data_type = ::sqlpp::integral;
             using has_default = std::false_type;
         };
-        struct VarName
+        struct VarId
         {
-            using _sqlpp_name_tag = AnalysisSlots_VarName_tag;
-            using data_type = ::sqlpp::text;
+            using _sqlpp_name_tag = AnalysisSlots_VarId_tag;
+            using data_type = ::sqlpp::integral;
             using has_default = std::false_type;
         };
         struct TypeSet
         {
             using _sqlpp_name_tag = AnalysisSlots_TypeSet_tag;
-            using data_type = ::sqlpp::text;
-            using has_default = std::true_type;
+            using data_type = ::sqlpp::blob;
+            using has_default = std::false_type;
         };
         struct Confidence
         {
@@ -133,35 +146,50 @@ namespace cg::db::tab
             using data_type = ::sqlpp::integral;
             using has_default = std::false_type;
         };
-        struct AliasSrc
+        struct AliasOwnerId
         {
-            using _sqlpp_name_tag = AnalysisSlots_AliasSrc_tag;
-            using data_type = ::sqlpp::text;
+            using _sqlpp_name_tag = AnalysisSlots_AliasOwnerId_tag;
+            using data_type = ::sqlpp::integral;
             using has_default = std::true_type;
         };
-        struct RetSrc
+        struct AliasVarId
         {
-            using _sqlpp_name_tag = AnalysisSlots_RetSrc_tag;
-            using data_type = ::sqlpp::text;
+            using _sqlpp_name_tag = AnalysisSlots_AliasVarId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::true_type;
+        };
+        struct RetOwnerId
+        {
+            using _sqlpp_name_tag = AnalysisSlots_RetOwnerId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::true_type;
+        };
+        struct RetVarId
+        {
+            using _sqlpp_name_tag = AnalysisSlots_RetVarId_tag;
+            using data_type = ::sqlpp::integral;
             using has_default = std::true_type;
         };
         SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(analysis_slots, analysisSlots);
         template <typename T>
         using _table_columns = ::sqlpp::table_columns<
             T,
-            OwnerSym,
-            VarName,
+            OwnerKeyId,
+            VarId,
             TypeSet,
             Confidence,
             Source,
             Reason,
             Truncated,
             Ver,
-            AliasSrc,
-            RetSrc>;
+            AliasOwnerId,
+            AliasVarId,
+            RetOwnerId,
+            RetVarId>;
         using _required_insert_columns = ::sqlpp::detail::type_set<
-            ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, OwnerSym>,
-            ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, VarName>,
+            ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, OwnerKeyId>,
+            ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, VarId>,
+            ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, TypeSet>,
             ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, Confidence>,
             ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, Source>,
             ::sqlpp::column_t<::sqlpp::table_t<AnalysisSlots_>, Ver>>;
@@ -425,29 +453,77 @@ namespace cg::db::tab
     };
     export using ExternalInvokes = ::sqlpp::table_t<ExternalInvokes_>;
 
+    export struct ContribEntries_EntryId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(entry_id, entryId);
+    };
+    export struct ContribEntries_FileId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(file_id, fileId);
+    };
+    export struct ContribEntries_CmdDigest_tag
+    {
+        SQLPP_NAME_TAG_GUTS(cmd_digest, cmdDigest);
+    };
+
+    /**
+     * @brief 编译条目映射表（schema v20）：每个（文件，命令摘要）对一行，
+     *        命令摘要文本只在这里存一份。
+     *
+     * @internal 条目身份与 fingerprints/failures 同款 (file_id,
+     *           cmd_digest) 对。贡献登记表按条目编号引用本表，不再逐票
+     *           复制摘要文本。同一对再出现时复用原有的行；文件行被删时
+     *           映射行随外键级联删除，平时不回收。
+     */
+    export struct ContribEntries_
+    {
+        struct EntryId
+        {
+            using _sqlpp_name_tag = ContribEntries_EntryId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::true_type;
+        };
+        struct FileId
+        {
+            using _sqlpp_name_tag = ContribEntries_FileId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct CmdDigest
+        {
+            using _sqlpp_name_tag = ContribEntries_CmdDigest_tag;
+            using data_type = ::sqlpp::text;
+            using has_default = std::false_type;
+        };
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(contrib_entries, contribEntries);
+        template <typename T>
+        using _table_columns =
+            ::sqlpp::table_columns<T, EntryId, FileId, CmdDigest>;
+        using _required_insert_columns = ::sqlpp::detail::type_set<
+            ::sqlpp::column_t<::sqlpp::table_t<ContribEntries_>, FileId>,
+            ::sqlpp::column_t<::sqlpp::table_t<ContribEntries_>, CmdDigest>>;
+    };
+    export using ContribEntries = ::sqlpp::table_t<ContribEntries_>;
+
     export struct SymbolContributions_SymId_tag
     {
         SQLPP_NAME_TAG_GUTS(sym_id, symId);
     };
-    export struct SymbolContributions_FileId_tag
+    export struct SymbolContributions_EntryId_tag
     {
-        SQLPP_NAME_TAG_GUTS(file_id, fileId);
-    };
-    export struct SymbolContributions_CmdDigest_tag
-    {
-        SQLPP_NAME_TAG_GUTS(cmd_digest, cmdDigest);
+        SQLPP_NAME_TAG_GUTS(entry_id, entryId);
     };
 
     /**
      * @brief 贡献登记表（schema v18，行生老病死记账制）：符号行 ×
      *        编译条目的一票一行。
      *
-     * @internal 条目身份与 fingerprints/failures 同款 (file_id,
-     *           cmd_digest) 对——双编译条目天然两票（同文件两条目各
-     *           一票），条目重解析后按差集撤票/续票，票数归零的符号行
-     *           在 dispatch 装载前删除（FK 级联清边/线索/站点）。PK 以
-     *           sym_id 开头服务归零仲裁的 EXISTS 探测；entry 辅助索引
-     *           服务逐条目的旧票读取（差集撤票的输入）。
+     * @internal 一票是 (sym_id, entry_id) 一行，条目经编号指向编译条目
+     *           映射表——双编译条目天然两票（同文件两条目各一票），条目
+     *           重解析后按差集撤票/续票，票数归零的符号行在 dispatch
+     *           装载前删除（FK 级联清边/线索/站点）。PK 以 sym_id 开头
+     *           服务归零仲裁的 EXISTS 探测；entry 辅助索引服务逐条目的
+     *           旧票读取（差集撤票的输入）。
      */
     export struct SymbolContributions_
     {
@@ -457,29 +533,20 @@ namespace cg::db::tab
             using data_type = ::sqlpp::integral;
             using has_default = std::false_type;
         };
-        struct FileId
+        struct EntryId
         {
-            using _sqlpp_name_tag = SymbolContributions_FileId_tag;
+            using _sqlpp_name_tag = SymbolContributions_EntryId_tag;
             using data_type = ::sqlpp::integral;
-            using has_default = std::false_type;
-        };
-        struct CmdDigest
-        {
-            using _sqlpp_name_tag = SymbolContributions_CmdDigest_tag;
-            using data_type = ::sqlpp::text;
             using has_default = std::false_type;
         };
         SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(
             symbol_contributions,
             symbolContributions);
         template <typename T>
-        using _table_columns =
-            ::sqlpp::table_columns<T, SymId, FileId, CmdDigest>;
+        using _table_columns = ::sqlpp::table_columns<T, SymId, EntryId>;
         using _required_insert_columns = ::sqlpp::detail::type_set<
             ::sqlpp::column_t<::sqlpp::table_t<SymbolContributions_>, SymId>,
-            ::sqlpp::column_t<::sqlpp::table_t<SymbolContributions_>, FileId>,
-            ::sqlpp::
-                column_t<::sqlpp::table_t<SymbolContributions_>, CmdDigest>>;
+            ::sqlpp::column_t<::sqlpp::table_t<SymbolContributions_>, EntryId>>;
     };
     export using SymbolContributions = ::sqlpp::table_t<SymbolContributions_>;
 

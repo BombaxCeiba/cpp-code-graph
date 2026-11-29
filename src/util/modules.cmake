@@ -11,6 +11,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     util.msvcswitch.ixx
     util.pool.ixx
     util.instrdigest.ixx
+    util.xxhash.ixx
     util.treesit.ixx
     util.cshost.ixx
     util.shellscan.ixx

@@ -469,10 +469,10 @@ export namespace cg::graph
             }
 
         private:
-            bool                                                loaded_ = false;
-            std::unordered_set<cg::db::SymId>                   retired_;
-            std::unordered_map<std::string, cg::db::SymId>      by_key_;
-            std::unordered_map<std::string, std::vector<Entry>> by_name_;
+            bool                                    loaded_ = false;
+            std::unordered_set<cg::db::SymId>       retired_;
+            cg::util::StringMap<cg::db::SymId>      by_key_;
+            cg::util::StringMap<std::vector<Entry>> by_name_;
 
             /**
              * @brief 边类别对候选符号类别的过滤。

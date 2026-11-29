@@ -129,7 +129,8 @@ namespace
         for (const cg::db::TypeHintRow& row : store.all_type_hints())
         {
             if (row.source == source
-                && row.type_set.find(needle) != std::string::npos)
+                && store.type_set_text(row.type_ids).find(needle)
+                       != std::string::npos)
             {
                 return true;
             }
@@ -2717,7 +2718,7 @@ namespace
                 h.line,
                 h.col,
                 h.source,
-                h.type_set);
+                store.type_set_text(h.type_ids));
         }
         for (const cg::db::CallSiteRow& s : store.all_call_sites())
         {
@@ -2835,13 +2836,15 @@ namespace
         cg::test::check(
             r,
             reach.has_value()
-                && reach->type_set.find("|ExtImpl|") != std::string::npos
-                && reach->type_set.find("|ExtOther|") == std::string::npos,
+                && store.type_set_text(reach->type_ids).find("|ExtImpl|")
+                       != std::string::npos
+                && store.type_set_text(reach->type_ids).find("|ExtOther|")
+                       == std::string::npos,
             "R(I) keeps the instantiated implementation and drops the rest");
         const auto plain = external_row_of(store, "IPlain");
         cg::test::check(
             r,
-            plain.has_value() && plain->type_set == "[]",
+            plain.has_value() && plain->type_ids.empty(),
             "no library instantiation yields an empty reach set");
 
         // hit==1：候选收缩到唯一命中 + external_rta_narrowed 标注，
@@ -3035,7 +3038,8 @@ namespace
             if (row.var_name == "#elem:sinks"
                 && row.source
                        == static_cast<int>(cg::analysis::HintSource::Declared)
-                && row.type_set.find("|Sink|") != std::string::npos)
+                && store.type_set_text(row.type_ids).find("|Sink|")
+                       != std::string::npos)
             {
                 elem_declared = true;
             }
@@ -3427,38 +3431,124 @@ void slot_target_cap_bounds(R& r)
         "truncate is idempotent");
 }
 
-void slot_mixed_key_roundtrip(R& r)
+/** 按稳定编号在槽行集合里找一行（找不到给空）。 */
+[[nodiscard]]
+auto slot_row_of(
+    const std::vector<cg::db::AnalysisSlotRow>& rows,
+    const cg::db::SlotId& id) -> const cg::db::AnalysisSlotRow*
+{
+    for (const cg::db::AnalysisSlotRow& row : rows)
+    {
+        if (row.id == id)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+/** 槽终态行按编号写进去，反查出来的文本与写入前相同；别名源与返回源
+ *  指向的槽能按编号查到。 */
+void slot_numbered_roundtrip(R& r)
 {
     db::GraphStore store{":memory:"};
     // 混合命名空间目标集（record|/function|/method| 完整 unique_key）：
-    // 落库读回逐字节一致——"能流能存"的验收面（语义解析另测）。
+    // 落库读回的文本形态逐字节一致——"能流能存"的验收面（语义解析另
+    // 测）。库里存的是类型编号数组的字节块，读回的文本形态由编号反查
+    // 字符串表拼出。
     const std::vector<std::string> mixed = {
         "function|ns|handler|a.cc",
         "method|ns|C::run|a.cc",
         "record|ns|Impl|a.h"};
-    const std::string json = cg::analysis::json_string_array(mixed);
+    const std::string           json = cg::analysis::json_string_array(mixed);
+    std::vector<cg::db::TypeId> ids;
+    for (const std::string& key : mixed)
+    {
+        ids.push_back(store.type_id_of(key));
+    }
+    const cg::db::TypeSetBytes bytes = cg::db::encode_type_set(ids);
+    cg::test::check(
+        r,
+        !bytes.empty() && bytes.size() == mixed.size() * 4,
+        "type keys encode to a 4-byte-per-key blob");
+    const cg::db::SlotId probe{
+        store.intern("function|ns|probe|a.cc"),
+        store.intern("slot1")};
+    const cg::db::SlotId alias{
+        store.intern("function|ns|src|a.cc"),
+        store.intern("a")};
+    const cg::db::SlotId ret{
+        store.intern("function|ns|make|a.cc"),
+        store.intern("#ret")};
     store.upsert_analysis_slot(
-        {.owner_key = "function|ns|probe|a.cc",
-         .var_name = "slot1",
-         .type_set = json,
+        {.id = probe,
+         .type_ids = ids,
+         .confidence = 2,
          .source = 7,
          .reason = "r1_probe",
-         .ver = 1});
+         .truncated = false,
+         .ver = 1,
+         .alias_src = alias,
+         .ret_src = ret});
+    // 别名源与返回源槽自己也各有一行。
+    store.upsert_analysis_slot(
+        {.id = alias,
+         .type_ids = {},
+         .confidence = 3,
+         .source = 0,
+         .reason = "",
+         .truncated = false,
+         .ver = 1,
+         .alias_src = {},
+         .ret_src = {}});
+    store.upsert_analysis_slot(
+        {.id = ret,
+         .type_ids = {},
+         .confidence = 3,
+         .source = 0,
+         .reason = "",
+         .truncated = false,
+         .ver = 1,
+         .alias_src = {},
+         .ret_src = {}});
     const std::vector<cg::db::AnalysisSlotRow> rows =
         store.all_analysis_slots();
-    cg::test::check(r, rows.size() == 1, "one slot row round-trips");
-    if (rows.size() == 1)
-    {
-        cg::test::check(
-            r,
-            rows.front().type_set == json,
-            "mixed-namespace type_set byte-identical");
-        cg::test::check(
-            r,
-            rows.front().type_set.find("function|ns|handler|a.cc")
-                != std::string::npos,
-            "function key survives storage");
-    }
+    cg::test::check(r, rows.size() == 3, "three slot rows round-trip");
+    const cg::db::AnalysisSlotRow* probe_row = slot_row_of(rows, probe);
+    cg::test::check(
+        r,
+        probe_row != nullptr
+            && store.str_of(probe_row->id.owner) == "function|ns|probe|a.cc"
+            && store.str_of(probe_row->id.var) == "slot1",
+        "the numbered key reads back as the original texts");
+    cg::test::check(
+        r,
+        probe_row != nullptr
+            && store.type_set_text(probe_row->type_ids) == json,
+        "mixed-namespace type_set byte-identical");
+    cg::test::check(
+        r,
+        probe_row != nullptr
+            && store.type_set_text(probe_row->type_ids)
+                       .find("function|ns|handler|a.cc")
+                   != std::string::npos,
+        "function key survives storage");
+    cg::test::check(
+        r,
+        probe_row != nullptr
+            && cg::db::encode_type_set(probe_row->type_ids) == bytes,
+        "stored blob comes back byte-identical");
+    cg::test::check(
+        r,
+        probe_row != nullptr
+            && slot_row_of(rows, probe_row->alias_src) != nullptr
+            && slot_row_of(rows, probe_row->ret_src) != nullptr,
+        "alias and return sources resolve to stored slot rows");
+    store.erase_analysis_slot(alias);
+    cg::test::check(
+        r,
+        store.all_analysis_slots().size() == 2,
+        "a slot row is erased by its stable id");
 }
 
 const cg::test::Registrar reg_passthrough_registry{
@@ -4234,9 +4324,9 @@ const cg::test::Registrar reg_external_field_slot{
 const cg::test::Registrar reg_slot_target_cap{
     "analysis.slot.target_cap",
     &slot_target_cap_bounds};
-const cg::test::Registrar reg_slot_mixed_roundtrip{
-    "analysis.slot.mixed_key_roundtrip",
-    &slot_mixed_key_roundtrip};
+const cg::test::Registrar reg_slot_numbered_roundtrip{
+    "analysis.slot.numbered_roundtrip",
+    &slot_numbered_roundtrip};
 
 // NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
 // main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
@@ -5283,10 +5373,11 @@ auto slot_has_impl_type(
 {
     for (const cg::db::AnalysisSlotRow& row : store.all_analysis_slots())
     {
-        if (row.owner_key.find(domain) != std::string::npos
-            && row.var_name == var)
+        if (store.str_of(row.id.owner).find(domain) != std::string::npos
+            && store.str_of(row.id.var) == var)
         {
-            return row.type_set.find("ImplFoo") != std::string::npos;
+            return store.type_set_text(row.type_ids).find("ImplFoo")
+                   != std::string::npos;
         }
     }
     return false;
@@ -5411,6 +5502,85 @@ auto hints_equal_in_order(
     return {};
 }
 
+/** 符号行编号对应的唯一键（找不到给空串）。 */
+[[nodiscard]]
+auto symbol_key_of(
+    const std::vector<cg::db::IndexRow>& symbols,
+    std::int64_t                         id) -> std::string
+{
+    for (const cg::db::IndexRow& row : symbols)
+    {
+        if (row.id == id)
+        {
+            return row.unique_key;
+        }
+    }
+    return {};
+}
+
+/** 一段文件字节在给定身份串下的整体哈希（与库里的记法一致）。 */
+[[nodiscard]]
+auto snapshot_hash_of(std::string_view bytes, std::string_view identity)
+    -> std::uint64_t
+{
+    return cg::analysis::snap::file_hash(
+        std::as_bytes(std::span{bytes}),
+        identity);
+}
+
+/** @brief 写成临时文件的快照：路径、文件字节与配对的恢复请求。 */
+struct SnapshotFormatFile
+{
+    std::filesystem::path              path;
+    std::string                        bytes;
+    cg::analysis::snap::RestoreRequest req;
+    bool                               written = false;
+};
+
+/**
+ * @brief 把一份快照序列化并写成临时文件；恢复请求带的哈希与字节数与库
+ *        里的记法一致（与提交段的写法一致：指纹基线由调用方先填进
+ *        dump）。序列化失败或写文件失败时 written 为假。
+ */
+[[nodiscard]]
+auto write_snapshot_format_file(
+    std::string_view                        prefix,
+    const cg::analysis::snap::SnapshotData& data) -> SnapshotFormatFile
+{
+    namespace snap = cg::analysis::snap;
+    const std::string identity = snap::program_identity(
+        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver));
+    SnapshotFormatFile out;
+    out.bytes = snap::serialize(data, identity);
+    if (out.bytes.empty())
+    {
+        return out;
+    }
+    out.path = cg::util::platform::unique_temp_path(
+        std::filesystem::temp_directory_path() / std::string{prefix});
+    out.written = cg::util::platform::atomic_write_file(out.path, out.bytes);
+    out.req.path = out.path;
+    out.req.expected_bytes = out.bytes.size();
+    out.req.expected_hash = snapshot_hash_of(out.bytes, identity);
+    return out;
+}
+
+/**
+ * @brief 把一份合成好的快照写成文件，返回文件路径与带哈希、字节数的恢
+ *        复请求。
+ *
+ * @internal 序列化失败时请求的字节数为零，调用方据此早退。
+ */
+[[nodiscard]]
+auto write_snapshot_file(
+    std::string_view                        prefix,
+    const cg::analysis::snap::SnapshotData& dump)
+    -> std::pair<std::filesystem::path, cg::analysis::snap::RestoreRequest>
+{
+    const SnapshotFormatFile file = write_snapshot_format_file(prefix, dump);
+    return {file.path, file.req};
+}
+
 void snapshot_roundtrip_equivalence(R& r)
 {
     db::GraphStore                store{":memory:"};
@@ -5425,8 +5595,8 @@ void snapshot_roundtrip_equivalence(R& r)
     }
     const cg::analysis::StubTypeOracle oracle;
 
-    // 基准：全表装载 + 快照装配（模拟 dispatch_commit 的写侧语义，
-    // seq=1、指纹基线=提交后的全表终态）。
+    // 基准：全表装载 + 快照合成（模拟 dispatch_commit 的写侧语义：指纹
+    // 基线 = 提交后的全表指纹，哈希与字节数按库里的记法）。
     std::unordered_set<cg::db::FileId> no_dirty;
     cg::analysis::IncrementalPlan      plan_a;
     plan_a.active = true;
@@ -5439,30 +5609,27 @@ void snapshot_roundtrip_equivalence(R& r)
         r,
         state_a.incremental && !plan_a.degraded,
         "baseline incremental run converges");
-    dump.snapshot_seq = 1;
     dump.fingerprints = cg::db::all_fingerprints(store);
-    const std::string bytes = cg::analysis::snap::serialize(dump);
-    cg::test::check(r, !bytes.empty(), "snapshot serializes");
-    if (bytes.empty())
+    const SnapshotFormatFile file_a =
+        write_snapshot_format_file("ccg-snap-roundtrip.snap", dump);
+    const auto& snap_path = file_a.path;
+    const auto& req = file_a.req;
+    cg::test::check(
+        r,
+        req.expected_bytes != 0,
+        "snapshot serializes and is written");
+    if (req.expected_bytes == 0)
     {
         return;
     }
-    const std::filesystem::path snap_path =
-        cg::util::platform::unique_temp_path(
-            std::filesystem::temp_directory_path() / "ccg-snap-roundtrip.snap");
-    cg::test::check(
-        r,
-        cg::util::platform::atomic_write_file(snap_path, bytes),
-        "snapshot file written atomically");
-    cg::analysis::snap::RestoreRequest req;
-    req.path = snap_path;
-    req.snapshot_seq = 1;
 
-    // 路径一：无脏恢复（零脏集全快照）。
-    cg::analysis::IncrementalPlan plan_b;
+    // 路径一：无脏恢复（零脏集全快照），同时让热启动这一轮合成新快照。
+    cg::analysis::snap::SnapshotData dump_b;
+    cg::analysis::IncrementalPlan    plan_b;
     plan_b.active = true;
     plan_b.dirty_files = &no_dirty;
     plan_b.snap_request = &req;
+    plan_b.snap_dump = &dump_b;
     const cg::analysis::PropagationState state_b =
         cg::analysis::run(store, oracle, nullptr, &plan_b);
     cg::test::check(
@@ -5472,7 +5639,7 @@ void snapshot_roundtrip_equivalence(R& r)
     cg::test::check(
         r,
         plan_b.warm_from_snap,
-        "restored warm carries segment form");
+        "restored warm comes from the snapshot records");
     cg::test::check(
         r,
         state_b.incremental && !plan_b.degraded,
@@ -5498,6 +5665,53 @@ void snapshot_roundtrip_equivalence(R& r)
             "work: table={} restored={}",
             state_a.work_items,
             state_b.work_items));
+    // 热启动这一轮合成的新快照：再恢复一轮，与热启动那一轮逐槽同序；
+    // 合成后的区段没有死区（每个整数都被某条记录的初始集或终态集引用）。
+    dump_b.fingerprints = cg::db::all_fingerprints(store);
+    const SnapshotFormatFile file_b =
+        write_snapshot_format_file("ccg-snap-roundtrip-2.snap", dump_b);
+    const auto& snap_path_b = file_b.path;
+    const auto& req_b = file_b.req;
+    cg::test::check(
+        r,
+        req_b.expected_bytes != 0,
+        "the warm round composes a new snapshot");
+    cg::test::check(
+        r,
+        file_b.bytes == file_a.bytes,
+        "the clean warm round writes the same snapshot bytes "
+        "as the table-scan round");
+    {
+        std::vector<char> referenced(dump_b.arena.size(), 0);
+        for (const cg::analysis::snap::SlotRec& rec : dump_b.slots)
+        {
+            std::fill_n(referenced.begin() + rec.init_off, rec.init_len, 1);
+            std::fill_n(referenced.begin() + rec.warm_off, rec.warm_len, 1);
+        }
+        cg::test::check(
+            r,
+            std::ranges::all_of(referenced, [](char c) { return c != 0; }),
+            "the composed arena has no dead segment");
+    }
+    if (req_b.expected_bytes != 0)
+    {
+        cg::analysis::IncrementalPlan plan_bb;
+        plan_bb.active = true;
+        plan_bb.dirty_files = &no_dirty;
+        plan_bb.snap_request = &req_b;
+        const cg::analysis::PropagationState state_bb =
+            cg::analysis::run(store, oracle, nullptr, &plan_bb);
+        cg::test::check(
+            r,
+            plan_bb.snap_hit && !plan_bb.degraded,
+            "the second-round restore hits and converges");
+        cg::test::check(
+            r,
+            hints_equal_in_order(state_b, state_bb).has_value(),
+            "two warm rounds equal the cold round slot by slot");
+        std::error_code ec2;
+        std::filesystem::remove(snap_path_b, ec2);
+    }
 
     // 路径二：指纹脏批（改一条指纹 mtime → 该文件槽整槽重建；行内容
     // 未变，终态仍与基准逐项相等）。
@@ -5515,10 +5729,12 @@ void snapshot_roundtrip_equivalence(R& r)
         }
     }
     cg::test::check(r, fp_touched, "touched one fingerprint row");
-    cg::analysis::IncrementalPlan plan_c;
+    cg::analysis::snap::SnapshotData dump_c;
+    cg::analysis::IncrementalPlan    plan_c;
     plan_c.active = true;
     plan_c.dirty_files = &no_dirty;
     plan_c.snap_request = &req;
+    plan_c.snap_dump = &dump_c;
     const cg::analysis::PropagationState state_c =
         cg::analysis::run(store, oracle, nullptr, &plan_c);
     cg::test::check(r, plan_c.snap_hit, "delta restore hits");
@@ -5538,11 +5754,49 @@ void snapshot_roundtrip_equivalence(R& r)
         r,
         hints_equal_by_key(state_a, state_c),
         "delta restored run matches the table-scan path");
+    // 带改动的热启动这一轮也写一份快照：记录按线索表的读出次序排，不带
+    // 着内存里"保留槽在前、重建槽在后"的次序，所以与冷启动写出的逐字节
+    // 相同；读回来之后，槽的次序与冷启动逐槽相同。
+    dump_c.fingerprints = cg::db::all_fingerprints(store);
+    dump.fingerprints = cg::db::all_fingerprints(store);
+    const SnapshotFormatFile file_c =
+        write_snapshot_format_file("ccg-snap-roundtrip-3.snap", dump_c);
+    const SnapshotFormatFile file_a_now =
+        write_snapshot_format_file("ccg-snap-roundtrip-a.snap", dump);
+    cg::test::check(
+        r,
+        file_c.written && file_a_now.written,
+        "the dirty warm round composes a new snapshot");
+    cg::test::check(
+        r,
+        file_c.bytes == file_a_now.bytes,
+        "the dirty warm round writes the same snapshot bytes "
+        "as the table-scan round");
+    if (file_c.written)
+    {
+        cg::analysis::IncrementalPlan plan_f;
+        plan_f.active = true;
+        plan_f.dirty_files = &no_dirty;
+        plan_f.snap_request = &file_c.req;
+        const cg::analysis::PropagationState state_f =
+            cg::analysis::run(store, oracle, nullptr, &plan_f);
+        cg::test::check(
+            r,
+            plan_f.snap_hit && !plan_f.degraded,
+            "the snapshot written after a dirty round restores and converges");
+        cg::test::check(
+            r,
+            hints_equal_in_order(state_a, state_f).has_value(),
+            "a restore of that snapshot is slot-ordered like the cold round");
+    }
+    std::error_code ec_c;
+    std::filesystem::remove(file_c.path, ec_c);
+    std::filesystem::remove(file_a_now.path, ec_c);
 
-    // 负例：seq 失配 → 弃快照走全表，行为零分叉（终态仍与基准相等）。
-    cg::analysis::snap::RestoreRequest stale_req;
-    stale_req.path = snap_path;
-    stale_req.snapshot_seq = 2; // 库侧 seq 已前进
+    // 负例一：哈希失配（库里记的哈希对不上文件）→ 弃快照走全表，行为
+    // 零分叉（终态仍与基准相等）。
+    cg::analysis::snap::RestoreRequest stale_req = req;
+    stale_req.expected_hash ^= 1;
     cg::analysis::IncrementalPlan plan_d;
     plan_d.active = true;
     plan_d.dirty_files = &no_dirty;
@@ -5551,19 +5805,203 @@ void snapshot_roundtrip_equivalence(R& r)
         cg::analysis::run(store, oracle, nullptr, &plan_d);
     cg::test::check(
         r,
-        !plan_d.snap_hit && plan_d.snap_miss_reason == "seq",
-        "stale seq rejects the snapshot");
+        !plan_d.snap_hit && plan_d.snap_miss_reason == "hash",
+        "a hash mismatch rejects the snapshot");
     cg::test::check(
         r,
         hints_equal_in_order(state_a, state_d).has_value(),
         "rejected snapshot falls back to the table-scan path");
+
+    // 负例二：快照文件被删（快照只是加速器，随时可丢）→ 开文件失败，走
+    // 全表，终态仍与基准相等。
     std::error_code ec;
     std::filesystem::remove(snap_path, ec);
+    cg::analysis::IncrementalPlan plan_e;
+    plan_e.active = true;
+    plan_e.dirty_files = &no_dirty;
+    plan_e.snap_request = &req;
+    const cg::analysis::PropagationState state_e =
+        cg::analysis::run(store, oracle, nullptr, &plan_e);
+    cg::test::check(
+        r,
+        !plan_e.snap_hit && plan_e.snap_miss_reason == "open",
+        "a deleted snapshot is reported as an open miss");
+    cg::test::check(
+        r,
+        hints_equal_by_key(state_a, state_e),
+        "a deleted snapshot leaves the result unchanged");
 }
 
 const cg::test::Registrar reg_snapshot_roundtrip{
     "analysis.snapshot_roundtrip_equivalence",
     &snapshot_roundtrip_equivalence};
+
+/**
+ * @brief 快照路径的重建脏文件集必须并入调用方的脏文件集。
+ *
+ * @internal 复现缺口：某文件的线索行被重写而指纹没变（被连累重新解析的
+ *           文件就是这种形态——改了模块接口单元，导入方跟着重解析，主
+ *           文件没动）。做法：基准轮写出快照后，直接在库里删掉线索行最
+ *           多的那个文件的全部线索行，指纹不动。只把这个文件放进调用
+ *           方的脏文件集去恢复：只看指纹差时该文件的槽沿用快照旧初始
+ *           态、被删行对应的槽仍在终态里；并入后该文件的槽全部剔除重
+ *           建、消失的槽不再出现。对照组：调用方脏文件集为空时指纹差
+ *           报不出这个文件，旧行为原样复现（零重建、槽仍在）。
+ */
+void snapshot_dirty_set_rebuild(R& r)
+{
+    db::GraphStore                store{":memory:"};
+    const cg::graph::IndexSummary sum =
+        index_fixture(store, "dispatch-evidence");
+    cg::test::check(r, sum.failed == 0, "dispatch-evidence indexes cleanly");
+
+    // 基准：全表装载并写出快照（与回环用例同一套写侧语义）。
+    std::unordered_set<cg::db::FileId> no_dirty;
+    cg::analysis::IncrementalPlan      plan_a;
+    plan_a.active = true;
+    plan_a.dirty_files = &no_dirty;
+    cg::analysis::snap::SnapshotData dump;
+    plan_a.snap_dump = &dump;
+    const cg::analysis::StubTypeOracle   oracle;
+    const cg::analysis::PropagationState state_a =
+        cg::analysis::run(store, oracle, nullptr, &plan_a);
+    cg::test::check(
+        r,
+        state_a.incremental && !plan_a.degraded,
+        "baseline incremental run converges");
+    dump.fingerprints = cg::db::all_fingerprints(store);
+    const auto [snap_path, req] =
+        write_snapshot_file("ccg-snap-dirty.snap", dump);
+    cg::test::check(
+        r,
+        req.expected_bytes != 0,
+        "snapshot serializes and is written");
+    if (req.expected_bytes == 0)
+    {
+        return;
+    }
+
+    // 挑线索行最多的文件，记下它的（属主键，变量名）对，然后删光它的行。
+    const std::vector<cg::db::IndexRow> symbols =
+        cg::db::all_symbol_index_rows(store);
+    const std::vector<cg::db::TypeHintRow> hints_before =
+        store.load_type_hints_analysis();
+    std::unordered_map<cg::db::FileId, std::size_t> rows_of_file;
+    for (const cg::db::TypeHintRow& row : hints_before)
+    {
+        ++rows_of_file[row.file_id];
+    }
+    const cg::db::FileId victim =
+        std::max_element(
+            rows_of_file.begin(),
+            rows_of_file.end(),
+            [](const auto& a, const auto& b) { return a.second < b.second; })
+            ->first;
+    const std::size_t victim_rows = rows_of_file[victim];
+    std::vector<std::pair<std::string, std::string>> victim_pairs;
+    for (const cg::db::TypeHintRow& row : hints_before)
+    {
+        if (row.file_id == victim)
+        {
+            victim_pairs.emplace_back(
+                symbol_key_of(symbols, row.owner_id),
+                row.var_name);
+        }
+    }
+    cg::test::check(r, victim_rows > 0, "victim file has hint rows");
+    store.exec(std::format("DELETE FROM type_hints WHERE file_id={}", victim));
+    // 消失的槽对：删行前在该文件、删行后全库都没有。
+    const std::vector<cg::db::TypeHintRow> hints_after =
+        store.load_type_hints_analysis();
+    std::vector<std::pair<std::string, std::string>> vanished;
+    for (const auto& [owner, var] : victim_pairs)
+    {
+        bool still_there = false;
+        for (const cg::db::TypeHintRow& row : hints_after)
+        {
+            if (row.var_name == var
+                && symbol_key_of(symbols, row.owner_id) == owner)
+            {
+                still_there = true;
+                break;
+            }
+        }
+        if (!still_there)
+        {
+            vanished.emplace_back(owner, var);
+        }
+    }
+    cg::test::check(r, !vanished.empty(), "victim file owned slots vanish");
+
+    // 对照组：调用方脏文件集为空，指纹没变——只看指纹差复现旧行为。
+    cg::analysis::IncrementalPlan plan_ctl;
+    plan_ctl.active = true;
+    plan_ctl.dirty_files = &no_dirty;
+    plan_ctl.snap_request = &req;
+    const cg::analysis::PropagationState state_ctl =
+        cg::analysis::run(store, oracle, nullptr, &plan_ctl);
+    cg::test::check(r, plan_ctl.snap_hit, "control restore hits");
+    cg::test::check(
+        r,
+        plan_ctl.snap_dirty_files == 0 && plan_ctl.snap_rebuilt_slots == 0,
+        "control: fingerprint delta alone rebuilds nothing");
+    cg::test::check(
+        r,
+        propagated_hint_of(
+            state_ctl,
+            vanished.front().first,
+            vanished.front().second)
+            != nullptr,
+        "control: the vanished slot survives a fingerprint-only restore");
+
+    // 修复组：该文件在调用方脏文件集里。
+    std::unordered_set<cg::db::FileId> dirty{victim};
+    cg::analysis::IncrementalPlan      plan_fix;
+    plan_fix.active = true;
+    plan_fix.dirty_files = &dirty;
+    plan_fix.snap_request = &req;
+    const cg::analysis::PropagationState state_fix =
+        cg::analysis::run(store, oracle, nullptr, &plan_fix);
+    cg::test::check(r, plan_fix.snap_hit, "dirty-set restore hits");
+    cg::test::check(
+        r,
+        plan_fix.snap_dirty_files == 0,
+        "fingerprint delta stays at zero (observability unchanged)");
+    cg::test::check(
+        r,
+        plan_fix.snap_rebuilt_slots > 0,
+        "caller dirty set drops the file's snapshot slots for rebuild");
+    for (const auto& [owner, var] : vanished)
+    {
+        cg::test::check(
+            r,
+            propagated_hint_of(state_fix, owner, var) == nullptr,
+            "rebuilt run drops the vanished slot " + var);
+    }
+    // 该文件仍然存在的槽与基准轮逐项相等（行没变，终态不变）。
+    for (const cg::db::TypeHintRow& row : store.load_type_hints_analysis())
+    {
+        if (row.file_id != victim)
+        {
+            continue;
+        }
+        const std::string owner = symbol_key_of(symbols, row.owner_id);
+        const cg::analysis::PropagatedHint* a =
+            propagated_hint_of(state_a, owner, row.var_name);
+        const cg::analysis::PropagatedHint* b =
+            propagated_hint_of(state_fix, owner, row.var_name);
+        cg::test::check(
+            r,
+            a != nullptr && b != nullptr && propagated_hint_equal(*a, *b),
+            "surviving slot unchanged: " + row.var_name);
+    }
+    std::error_code ec;
+    std::filesystem::remove(snap_path, ec);
+}
+
+const cg::test::Registrar reg_snapshot_dirty_set{
+    "analysis.snapshot_dirty_set_rebuild",
+    &snapshot_dirty_set_rebuild};
 
 /**
  * @brief 跨 TU 声称链的增量等价：干净 TU 里的转型声称槽被脏上游卷入
@@ -5625,19 +6063,14 @@ void cast_claim_incremental_equivalence(R& r)
         r,
         state_a.incremental && !plan_a.degraded,
         "baseline incremental run converges");
-    dump.snapshot_seq = 1;
     dump.fingerprints = cg::db::all_fingerprints(store);
-    const std::string           bytes = cg::analysis::snap::serialize(dump);
-    const std::filesystem::path snap_path =
-        cg::util::platform::unique_temp_path(
-            std::filesystem::temp_directory_path()
-            / "ccg-snap-claim-chain.snap");
+    const auto [snap_path, req] =
+        write_snapshot_file("ccg-snap-claim-chain.snap", dump);
     cg::test::check(
         r,
-        !bytes.empty()
-            && cg::util::platform::atomic_write_file(snap_path, bytes),
+        req.expected_bytes != 0,
         "claim-chain snapshot serializes and lands");
-    if (bytes.empty())
+    if (req.expected_bytes == 0)
     {
         return;
     }
@@ -5657,10 +6090,7 @@ void cast_claim_incremental_equivalence(R& r)
     }
     cg::test::check(r, upstream_touched, "upstream fingerprint row touched");
     std::unordered_set<cg::db::FileId> upstream_dirty{*upstream_tu};
-    cg::analysis::snap::RestoreRequest req;
-    req.path = snap_path;
-    req.snapshot_seq = 1;
-    cg::analysis::IncrementalPlan plan_b;
+    cg::analysis::IncrementalPlan      plan_b;
     plan_b.active = true;
     plan_b.dirty_files = &upstream_dirty;
     plan_b.snap_request = &req;
@@ -5720,173 +6150,393 @@ const cg::test::Registrar reg_cast_claim_incremental{
     "analysis.cast.claim_incremental_equivalence",
     &cast_claim_incremental_equivalence};
 
-/**
- * @brief 快照格式层的往返与失效：序列化字段逐项还原、指纹对称差正确、
- *        坏头/坏段弃快照。
- */
-void snapshot_format_roundtrip(R& r)
+/** @brief 格式层用例共用的样例快照：一条槽记录与它的区段、文本、指纹基线。 */
+[[nodiscard]]
+auto snapshot_format_sample() -> cg::analysis::snap::SnapshotData
 {
-    cg::analysis::snap::SnapshotData data;
-    data.snapshot_seq = 7;
-    data.slots_ver =
-        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
-    data.schema_version = static_cast<std::uint32_t>(cg::db::schema_version);
-    data.type_of_id = {"", "A", "B", "method|X"};
-    data.arena_init = {0, 1, 2, 1, 3};
-    data.arena_warm = {2, 3};
-    data.var_domain = {{"#ret", 0}, {"x", 1}, {"p", 2}};
-    data.next_var_id = 3;
-    cg::analysis::snap::SlotRec slot;
-    slot.owner_key = "function|f";
-    slot.var_name = "x";
+    namespace snap = cg::analysis::snap;
+    snap::SnapshotData data;
+    // 区段的元素是字符串表编号：不连续、不从 1 起才是要钉的形态。
+    data.arena = {0, 10, 20, 10, 30, 20, 30};
+    data.text = "param_flow@fld|C|fparam_flow_multiple";
+    data.statics = {7};
+    data.files = {3, 5};
+    snap::SlotRec slot;
+    slot.owner_id = 40;
+    slot.var_id = 43;
     slot.init_off = 1;
     slot.init_len = 2;
-    slot.confidence = 1;
-    slot.source = 8;
-    slot.reason = "param_flow";
-    slot.related_var = "@fld|C|f";
-    slot.related_key = "";
+    slot.init_conf = 1;
+    slot.init_src = 8;
+    slot.reason_off = 0;
+    slot.reason_len = 10;
+    slot.relvar_off = 10;
+    slot.relvar_len = 8;
+    slot.relkey_off = 0;
+    slot.relkey_len = 0;
     slot.param_index = -1;
-    slot.has_outparam_flow = true;
-    slot.derived_seed = true;
-    slot.warm_off = 0;
+    slot.init_flags =
+        snap::init_flags::has_outparam_flow | snap::init_flags::derived_seed;
+    slot.statics_off = 0;
+    slot.statics_len = 1;
+    slot.files_off = 0;
+    slot.files_len = 2;
+    slot.warm_off = 5;
     slot.warm_len = 2;
-    slot.warm_confidence = 2;
-    slot.warm_source = 9;
-    slot.warm_reason = "param_flow_multiple";
-    slot.alias_src = "function|g\x1fp";
-    slot.ret_src = "";
-    slot.truncated = false;
-    slot.static_types = {"A"};
-    slot.files = {3, 5};
+    slot.warm_conf = 2;
+    slot.warm_src = 9;
+    slot.wreason_off = 18;
+    slot.wreason_len = 19;
+    slot.warm_flags = 0;
+    slot.reserved = 0;
+    slot.alias_owner = 41;
+    slot.alias_var = 42;
+    slot.ret_owner = 0;
+    slot.ret_var = 0;
     data.slots = {slot};
-    data.row_alias = {{0, "@fld|C|f"}};
+    data.row_alias = {{.slot = 0, .rel_off = 10, .rel_len = 8}};
     data.fingerprints = {
         {.file_id = 3, .mtime_ns = 11, .size = 5, .cmd_digest = "d1"},
         {.file_id = 5, .mtime_ns = 22, .size = 6, .cmd_digest = ""}};
-    const std::string bytes = cg::analysis::snap::serialize(data);
-    cg::test::check(r, !bytes.empty(), "format case serializes");
-    if (bytes.empty())
+    return data;
+}
+
+/**
+ * @brief 快照格式层的往返与写侧自检：第三版格式的记录原样映射，写侧
+ *        对不合法的数据拒绝序列化。
+ *
+ * @internal 身份串与哈希按库里记的写法造：哈希 = 带种子 xxh3（种子取自
+ *           当前程序身份串），字节数 = 文件长度。
+ */
+void snapshot_format_roundtrip(R& r)
+{
+    namespace snap = cg::analysis::snap;
+    const snap::SnapshotData data = snapshot_format_sample();
+    const snap::SlotRec      slot = data.slots.front();
+    const SnapshotFormatFile file =
+        write_snapshot_format_file("ccg-snap-format.snap", data);
+    cg::test::check(r, !file.bytes.empty(), "format case serializes");
+    if (file.bytes.empty())
     {
         return;
     }
-    const std::filesystem::path path = cg::util::platform::unique_temp_path(
-        std::filesystem::temp_directory_path() / "ccg-snap-format.snap");
-    cg::test::check(
-        r,
-        cg::util::platform::atomic_write_file(path, bytes),
-        "format case file written");
+    cg::test::check(r, file.written, "format case file written");
+    if (!file.written)
+    {
+        return;
+    }
 
-    std::string miss;
-    auto        restored = cg::analysis::snap::restore(
-        {.path = path, .snapshot_seq = data.snapshot_seq},
-        data.slots_ver,
-        data.schema_version,
-        data.fingerprints,
-        miss);
+    std::string         miss;
+    const std::uint32_t slots_ver =
+        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
+    auto restored =
+        snap::SnapshotImage::open(file.req, slots_ver, data.fingerprints, miss);
     cg::test::check(
         r,
         restored.has_value() && miss.empty(),
         "format case restores cleanly");
     if (restored.has_value())
     {
-        const cg::analysis::snap::SnapshotData& d = restored->data;
-        bool ok = d.snapshot_seq == 7 && d.next_var_id == 3
-                  && d.var_domain.size() == 3 && d.type_of_id == data.type_of_id
-                  && d.arena_init == data.arena_init
-                  && d.arena_warm == data.arena_warm && d.slots.size() == 1
-                  && d.row_alias == data.row_alias;
-        const cg::analysis::snap::SlotRec& s = d.slots.front();
-        ok = ok && s.owner_key == slot.owner_key && s.var_name == "x"
-             && s.init_off == 1 && s.init_len == 2 && s.confidence == 1
-             && s.reason == "param_flow" && s.related_var == "@fld|C|f"
-             && s.has_outparam_flow && s.derived_seed && s.warm_off == 0
-             && s.warm_len == 2 && s.warm_confidence == 2
-             && s.warm_reason == "param_flow_multiple"
-             && s.alias_src == slot.alias_src
-             && s.static_types == slot.static_types && s.files == slot.files;
-        ok = ok && restored->dirty_files.empty();
-        cg::test::check(r, ok, "format roundtrip preserves every field");
-        // 指纹对称差：改动一条/新增一条/删除一条。
-        std::vector<cg::db::FingerprintRow> mutated = data.fingerprints;
-        mutated[0].mtime_ns += 1;
-        auto r2 = cg::analysis::snap::restore(
-            {.path = path, .snapshot_seq = data.snapshot_seq},
-            data.slots_ver,
-            data.schema_version,
-            mutated,
-            miss);
-        cg::test::check(
-            r,
-            r2.has_value() && r2->dirty_files.size() == 1
-                && r2->dirty_files.contains(3),
-            "changed fingerprint marks its file dirty");
-        mutated.push_back(
-            {.file_id = 9, .mtime_ns = 1, .size = 1, .cmd_digest = "d9"});
-        auto r3 = cg::analysis::snap::restore(
-            {.path = path, .snapshot_seq = data.snapshot_seq},
-            data.slots_ver,
-            data.schema_version,
-            mutated,
-            miss);
-        cg::test::check(
-            r,
-            r3.has_value() && r3->dirty_files.size() == 2
-                && r3->dirty_files.contains(3) && r3->dirty_files.contains(9),
-            "changed+added fingerprints mark both files dirty");
-        std::vector<cg::db::FingerprintRow> shrunk{data.fingerprints.back()};
-        auto                                r4 = cg::analysis::snap::restore(
-            {.path = path, .snapshot_seq = data.snapshot_seq},
-            data.slots_ver,
-            data.schema_version,
-            shrunk,
-            miss);
-        cg::test::check(
-            r,
-            r4.has_value() && r4->dirty_files.size() == 1
-                && r4->dirty_files.contains(3),
-            "removed fingerprint marks its file dirty");
+        bool ok = restored->slots().size() == 1
+                  && std::memcmp(
+                         &restored->slots().front(),
+                         &slot,
+                         sizeof(snap::SlotRec))
+                         == 0
+                  && std::ranges::equal(restored->arena(), data.arena)
+                  && std::ranges::equal(restored->statics(), data.statics)
+                  && std::ranges::equal(restored->files(), data.files)
+                  // 指纹的命令摘要接在文本段尾。
+                  && restored->text() == data.text + "d1"
+                  && restored->row_alias().size() == 1
+                  && restored->row_alias().front().slot == 0
+                  && restored->row_alias().front().rel_off == 10
+                  && restored->row_alias().front().rel_len == 8;
+        ok = ok && restored->dirty_files().empty();
+        cg::test::check(r, ok, "format roundtrip maps every field in place");
     }
-    // 坏头（翻转 magic）→ 弃。
+    // 写侧自检：编号非正、源槽编号只填一半、类型编号为负、静态类型引用越
+    // 界、身份串过长，都让快照不可写。
     {
-        std::string corrupt = bytes;
-        corrupt[0] = 'X';
-        const auto bad = cg::util::platform::unique_temp_path(
-            std::filesystem::temp_directory_path() / "ccg-snap-corrupt.snap");
-        (void)cg::util::platform::atomic_write_file(bad, corrupt);
-        auto r5 = cg::analysis::snap::restore(
-            {.path = bad, .snapshot_seq = data.snapshot_seq},
-            data.slots_ver,
-            data.schema_version,
+        const std::string  identity = snap::program_identity(slots_ver);
+        snap::SnapshotData broken = data;
+        broken.slots.front().owner_id = 0;
+        cg::test::check(
+            r,
+            snap::serialize(broken, identity).empty(),
+            "a slot without a stable owner id is unwritable");
+        broken = data;
+        broken.slots.front().alias_owner = 0;
+        cg::test::check(
+            r,
+            snap::serialize(broken, identity).empty(),
+            "a half-filled source slot id is unwritable");
+        broken = data;
+        broken.arena = {-1};
+        cg::test::check(
+            r,
+            snap::serialize(broken, identity).empty(),
+            "a negative type id makes the snapshot unwritable");
+        broken = data;
+        broken.statics = {-1};
+        cg::test::check(
+            r,
+            snap::serialize(broken, identity).empty(),
+            "a negative static type id makes the snapshot unwritable");
+        broken = data;
+        broken.slots.front().statics_len = 2;
+        cg::test::check(
+            r,
+            snap::serialize(broken, identity).empty(),
+            "an out-of-range static ref makes the snapshot unwritable");
+        cg::test::check(
+            r,
+            snap::serialize(data, std::string(snap::identity_bytes + 1, 'x'))
+                .empty(),
+            "an overlong identity makes the snapshot unwritable");
+    }
+    std::error_code ec;
+    std::filesystem::remove(file.path, ec);
+}
+
+const cg::test::Registrar reg_snapshot_format{
+    "analysis.snapshot_format_roundtrip",
+    &snapshot_format_roundtrip};
+
+/**
+ * @brief 快照格式层的指纹对称差与命令摘要去重：改动、新增、删除一条指
+ *        纹各把对应文件报成脏；同一段命令摘要出现多次，文本段里只拼一
+ *        次。
+ */
+void snapshot_format_fingerprints(R& r)
+{
+    namespace snap = cg::analysis::snap;
+    const snap::SnapshotData data = snapshot_format_sample();
+    const SnapshotFormatFile file =
+        write_snapshot_format_file("ccg-snap-format-fp.snap", data);
+    cg::test::check(r, file.written, "fingerprint case file written");
+    if (!file.written)
+    {
+        return;
+    }
+    const snap::RestoreRequest& req = file.req;
+    std::string                 miss;
+    const std::uint32_t         slots_ver =
+        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
+    // 指纹对称差：改动一条/新增一条/删除一条。
+    std::vector<cg::db::FingerprintRow> mutated = data.fingerprints;
+    mutated[0].mtime_ns += 1;
+    auto r2 = snap::SnapshotImage::open(req, slots_ver, mutated, miss);
+    cg::test::check(
+        r,
+        r2.has_value() && r2->dirty_files().size() == 1
+            && r2->dirty_files().contains(3),
+        "changed fingerprint marks its file dirty");
+    mutated.push_back(
+        {.file_id = 9, .mtime_ns = 1, .size = 1, .cmd_digest = "d9"});
+    auto r3 = snap::SnapshotImage::open(req, slots_ver, mutated, miss);
+    cg::test::check(
+        r,
+        r3.has_value() && r3->dirty_files().size() == 2
+            && r3->dirty_files().contains(3) && r3->dirty_files().contains(9),
+        "changed+added fingerprints mark both files dirty");
+    std::vector<cg::db::FingerprintRow> shrunk{data.fingerprints.back()};
+    auto r4 = snap::SnapshotImage::open(req, slots_ver, shrunk, miss);
+    cg::test::check(
+        r,
+        r4.has_value() && r4->dirty_files().size() == 1
+            && r4->dirty_files().contains(3),
+        "removed fingerprint marks its file dirty");
+    // 指纹命令摘要的去重：同一段摘要出现多次，文本段里只拼一次。摘要用
+    // 64 个字符（超出小串优化的长度，临时串落在堆上）且轮着重复出现，
+    // 悬空的查重键在这里必然露馅。
+    {
+        snap::SnapshotData                dup = data;
+        constexpr int                     distinct = 10;
+        constexpr int                     rows = 120;
+        std::array<std::string, distinct> digests;
+        for (int k = 0; k < distinct; ++k)
+        {
+            digests[static_cast<std::size_t>(k)].assign(
+                64,
+                static_cast<char>('a' + k));
+        }
+        for (int k = 0; k < rows; ++k)
+        {
+            const std::size_t which = static_cast<std::size_t>(k % distinct);
+            dup.fingerprints.push_back(
+                {.file_id = 100 + k,
+                 .mtime_ns = k,
+                 .size = k,
+                 .cmd_digest = digests[which]});
+        }
+        // 期望值按另一种做法算：有序集合记已见摘要，按首次出现顺序拼接。
+        std::string           expected = data.text;
+        std::set<std::string> seen;
+        for (const cg::db::FingerprintRow& fp : dup.fingerprints)
+        {
+            if (!fp.cmd_digest.empty() && seen.insert(fp.cmd_digest).second)
+            {
+                expected += fp.cmd_digest;
+            }
+        }
+        const snap::RestoreRequest dup_req =
+            write_snapshot_file("ccg-snap-format-dup.snap", dup).second;
+        auto again = snap::SnapshotImage::open(
+            dup_req,
+            slots_ver,
+            dup.fingerprints,
+            miss);
+        cg::test::check(
+            r,
+            again.has_value() && again->text() == expected,
+            "a command digest repeated across fingerprints is stored once");
+    }
+    std::error_code ec;
+    std::filesystem::remove(file.path, ec);
+}
+
+const cg::test::Registrar reg_snapshot_format_fingerprints{
+    "analysis.snapshot_format_fingerprints",
+    &snapshot_format_fingerprints};
+
+/**
+ * @brief 把一份改坏的文件字节写成临时文件，拿它与好文件配对的恢复请求
+ *        去打开，核对被拒的原因。
+ *
+ * @internal 请求里只有路径换成坏文件，哈希与字节数仍是库里的记法；写完
+ *           的临时文件用完即删。
+ */
+void expect_snapshot_rejected(
+    R&                                        r,
+    std::string_view                          prefix,
+    const std::string&                        bytes,
+    const cg::analysis::snap::RestoreRequest& req,
+    std::uint32_t                             slots_ver,
+    const cg::analysis::snap::SnapshotData&   data,
+    std::string_view                          reason,
+    std::string_view                          label)
+{
+    namespace snap = cg::analysis::snap;
+    const auto bad = cg::util::platform::unique_temp_path(
+        std::filesystem::temp_directory_path() / std::string{prefix});
+    (void)cg::util::platform::atomic_write_file(bad, bytes);
+    snap::RestoreRequest ask = req;
+    ask.path = bad;
+    std::string miss;
+    const auto  opened =
+        snap::SnapshotImage::open(ask, slots_ver, data.fingerprints, miss);
+    cg::test::check(r, !opened.has_value() && miss == reason, label);
+    std::error_code ec;
+    std::filesystem::remove(bad, ec);
+}
+
+/**
+ * @brief 快照格式层的拒绝路径：改一字节（哈希失配）、截断（字节数不
+ *        等）、身份串不同、库里没有哈希、坏魔数、段目录回绕，各被对应
+ *        的那道检查拒绝。
+ *
+ * @internal 身份串不同用换一个槽行版本号来造；段目录回绕有两种形态。
+ *           浅查（魔数、段目录、身份串）先于哈希，各自的拒绝必须发生在
+ *           拿越界范围去读之前。
+ */
+void snapshot_format_rejects(R& r)
+{
+    namespace snap = cg::analysis::snap;
+    const snap::SnapshotData data = snapshot_format_sample();
+    const SnapshotFormatFile file =
+        write_snapshot_format_file("ccg-snap-format-reject.snap", data);
+    cg::test::check(r, file.written, "reject case file written");
+    if (!file.written)
+    {
+        return;
+    }
+    const std::string&  bytes = file.bytes;
+    const std::uint32_t slots_ver =
+        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
+    std::string miss;
+    // 哈希失配：区段里改一个字节，库里的哈希没变。
+    {
+        std::string tampered = bytes;
+        tampered.back() = static_cast<char>(tampered.back() ^ 0x55);
+        expect_snapshot_rejected(
+            r,
+            "ccg-snap-tamper.snap",
+            tampered,
+            file.req,
+            slots_ver,
+            data,
+            "hash",
+            "a tampered byte rejects the snapshot by hash");
+    }
+    // 截断：字节数与库里记的不等。
+    expect_snapshot_rejected(
+        r,
+        "ccg-snap-trunc.snap",
+        bytes.substr(0, bytes.size() - 8),
+        file.req,
+        slots_ver,
+        data,
+        "size",
+        "a truncated file is rejected by its size");
+    // 身份串不同（槽行版本号换一个）：快速否决，不开哈希计算。
+    {
+        const auto other = snap::SnapshotImage::open(
+            file.req,
+            slots_ver + 1,
             data.fingerprints,
             miss);
         cg::test::check(
             r,
-            !r5.has_value() && miss == "magic",
+            !other.has_value() && miss == "identity",
+            "a different program identity is rejected before hashing");
+    }
+    // 哈希键为空（库里没有）：调用方不装配请求，这里只钉"空哈希对不上"。
+    expect_snapshot_rejected(
+        r,
+        "ccg-snap-zero-hash.snap",
+        bytes,
+        snap::RestoreRequest{
+            .path = file.path,
+            .expected_hash = 0,
+            .expected_bytes = file.req.expected_bytes},
+        slots_ver,
+        data,
+        "hash",
+        "a zero hash never matches a seeded digest");
+    // 坏头（翻转 magic）→ 弃。
+    {
+        std::string corrupt = bytes;
+        corrupt[0] = 'X';
+        expect_snapshot_rejected(
+            r,
+            "ccg-snap-corrupt.snap",
+            corrupt,
+            file.req,
+            slots_ver,
+            data,
+            "magic",
             "corrupt magic rejects the snapshot");
-        std::error_code ec;
-        std::filesystem::remove(bad, ec);
     }
     // 坏段目录：无符号回绕绕过"和上界"检查（offset/bytes 均 64 位无符
-    // 号）。目录区不受 header_crc/data_crc 任何一方覆盖，这道边界检查
-    // 是唯一防线，两种回绕形态都必须在此被拒（seg-dir），而不是放行后
-    // 拿越界 span 去算 CRC（野指针读，硬件故障）。布局常量与 restore 一
-    // 致：头部 96 字节，段目录条目 32 字节（kind/reserved 各 4 字节后是
-    // offset、bytes），目录共 10 条。
+    // 号）。目录在哈希之前核对，这道边界检查必须先于哈希把两种回绕形态
+    // 拒掉（seg-dir），而不是放行后拿越界范围去读。布局常量与 open 一
+    // 致：头部 80 字节、身份串 96 字节，段目录从 176 起、条目 24 字节
+    // （kind/reserved 各 4 字节后是 offset、bytes），目录共 8 条，数据从
+    // 368 起。
     for (int form = 0; form < 2; ++form)
     {
         std::string       corrupt = bytes;
-        const std::size_t offset_field = 96 + 8;
+        const std::size_t offset_field = 176 + 8;
         const std::size_t bytes_field = offset_field + 8;
-        // 形态零：offset 接近 2^64（16 对齐、不低于数据区起点），和回绕
-        // 为小值；形态一：offset 取合法的数据区起点 416（=96+10*32），
-        // bytes 巨大使和回绕为 32（不低于 tail_offset 的检查被骗过）。
+        // 形态零：offset 接近 2^64，和回绕为小值；形态一：offset 取合法
+        // 的数据区起点 368，bytes 巨大使和回绕为 32。
         std::uint64_t bad_offset = 0xFFFFFFFFFFFFFF00ULL;
         std::uint64_t bad_bytes = 0x100ULL;
         if (form == 1)
         {
-            bad_offset = 416;
-            bad_bytes = 0ULL - 416ULL + 32ULL;
+            bad_offset = 368;
+            bad_bytes = 0ULL - 368ULL + 32ULL;
         }
         std::memcpy(
             corrupt.data() + offset_field,
@@ -5896,29 +6546,310 @@ void snapshot_format_roundtrip(R& r)
             corrupt.data() + bytes_field,
             &bad_bytes,
             sizeof(bad_bytes));
-        const auto bad = cg::util::platform::unique_temp_path(
-            std::filesystem::temp_directory_path() / "ccg-snap-wrap.snap");
-        (void)cg::util::platform::atomic_write_file(bad, corrupt);
-        auto wrapped = cg::analysis::snap::restore(
-            {.path = bad, .snapshot_seq = data.snapshot_seq},
-            data.slots_ver,
-            data.schema_version,
-            data.fingerprints,
-            miss);
-        cg::test::check(
+        expect_snapshot_rejected(
             r,
-            !wrapped.has_value() && miss == "seg-dir",
+            "ccg-snap-wrap.snap",
+            corrupt,
+            file.req,
+            slots_ver,
+            data,
+            "seg-dir",
             "a wraparound segment entry is rejected");
-        std::error_code ec2;
-        std::filesystem::remove(bad, ec2);
     }
     std::error_code ec;
-    std::filesystem::remove(path, ec);
+    std::filesystem::remove(file.path, ec);
 }
 
-const cg::test::Registrar reg_snapshot_format{
-    "analysis.snapshot_format_roundtrip",
-    &snapshot_format_roundtrip};
+const cg::test::Registrar reg_snapshot_format_rejects{
+    "analysis.snapshot_format_rejects",
+    &snapshot_format_rejects};
+
+/** @brief 库里记着的快照键：整体哈希、字节数与最近一次的恢复状态。 */
+struct SnapshotKeys
+{
+    std::optional<std::string> hash;
+    std::optional<std::string> bytes;
+    std::string                state;
+};
+
+/** @brief 另开连接读库里记着的快照键（提交之后的事实以此为准）。 */
+[[nodiscard]]
+auto snapshot_keys_of(const std::string& db_path) -> SnapshotKeys
+{
+    cg::db::GraphStore store{db_path};
+    return SnapshotKeys{
+        .hash = store.meta("analysis_snapshot_hash"),
+        .bytes = store.meta("analysis_snap_bytes"),
+        .state = store.meta("analysis_snap_state").value_or("")};
+}
+
+/**
+ * @brief 提交段对快照哈希键的记账：序列化成功时哈希与字节数在同一事
+ *        务里进库，序列化失败时在同一事务里清除，回滚的事务不动上一
+ *        代的键；落盘在提交之后，写出的文件与库里的键成对可用；快照
+ *        旁边的旧临时文件在装载时被清扫。
+ *
+ * @internal 被测的是提交段真正调用的两个函数与装载时的清扫。快照不可
+ *           写时库里不能留下哈希键：只跳过不写等于把上一代的文件当成
+ *           这一代的结果接受。
+ */
+void snapshot_hash_in_tx(R& r)
+{
+    namespace snap = cg::analysis::snap;
+    namespace commit = cg::graph::detail;
+    using cg::test::check;
+
+    const cg::test::ScratchDir scratch{
+        std::filesystem::path{"ccg-analysis-scratch"} / "snap-hash-tx"};
+    const std::string           db_path = (scratch.base / "tx.db").string();
+    const std::filesystem::path snap_file = snap::snapshot_path(db_path);
+    const std::uint32_t         slots_ver =
+        static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
+    const std::string identity = snap::program_identity(slots_ver);
+
+    snap::SnapshotData good;
+    snap::SlotRec      slot;
+    slot.owner_id = 7;
+    slot.var_id = 11;
+    good.slots = {slot};
+    snap::SnapshotData broken = good;
+    broken.slots.front().owner_id = 0;
+    snap::RestoreRequest req;
+    req.path = snap_file;
+
+    // 一、成功的一轮：哈希与字节数在事务里写进库，提交后还在；哈希等于
+    // 用当前程序的身份串对序列化字节算出的值。
+    std::string first_bytes;
+    std::string first_hash;
+    {
+        cg::db::GraphStore            store{db_path};
+        cg::analysis::IncrementalPlan plan;
+        plan.snap_miss_reason = "open";
+        cg::db::GraphStore::Tx          tx{store};
+        const commit::DispatchCommitOut out =
+            commit::serialize_dispatch_snapshot(store, plan, good, req, true);
+        check(r, !out.snapshot_bytes.empty(), "a healthy dump serializes");
+        check(
+            r,
+            out.snapshot_path == snap_file,
+            "the output names the snapshot path");
+        first_bytes = out.snapshot_bytes;
+        first_hash = std::to_string(snapshot_hash_of(first_bytes, identity));
+        check(
+            r,
+            store.meta("analysis_snapshot_hash").value_or("") == first_hash,
+            "the hash key is written inside the transaction");
+        check(
+            r,
+            store.meta("analysis_snap_bytes").value_or("")
+                == std::to_string(first_bytes.size()),
+            "the byte count key is written inside the transaction");
+        tx.commit();
+    }
+    {
+        const SnapshotKeys keys = snapshot_keys_of(db_path);
+        check(
+            r,
+            keys.hash == first_hash
+                && keys.bytes == std::to_string(first_bytes.size())
+                && keys.state == "miss:open",
+            "the keys survive the commit");
+    }
+
+    // 二、回滚的事务：失败路径在事务里已经把键清掉，回滚后上一代的键原
+    // 样还在（事务没提交就崩掉等于旧值配旧文件，下一轮照常命中）。
+    {
+        cg::db::GraphStore            store{db_path};
+        cg::analysis::IncrementalPlan plan;
+        plan.snap_hit = true;
+        cg::db::GraphStore::Tx          tx{store};
+        const commit::DispatchCommitOut out =
+            commit::serialize_dispatch_snapshot(store, plan, broken, req, true);
+        const bool erased_in_tx =
+            !store.meta("analysis_snapshot_hash").has_value()
+            && !store.meta("analysis_snap_bytes").has_value();
+        check(
+            r,
+            out.snapshot_bytes.empty(),
+            "a broken dump does not serialize");
+        check(
+            r,
+            erased_in_tx,
+            "the keys are erased inside the failing transaction");
+        check(
+            r,
+            store.meta("analysis_snap_state").value_or("")
+                == "serialize-failed",
+            "the state key reports the failure over a hit");
+        tx.rollback();
+    }
+    {
+        const SnapshotKeys keys = snapshot_keys_of(db_path);
+        check(
+            r,
+            keys.hash == first_hash && keys.state == "miss:open",
+            "a rolled-back transaction leaves the previous keys alone");
+    }
+
+    // 三、提交的失败事务：键随提交消失（盘上的旧文件从此没人认）。
+    {
+        cg::db::GraphStore            store{db_path};
+        cg::analysis::IncrementalPlan plan;
+        cg::db::GraphStore::Tx        tx{store};
+        (void)
+            commit::serialize_dispatch_snapshot(store, plan, broken, req, true);
+        tx.commit();
+    }
+    {
+        const SnapshotKeys keys = snapshot_keys_of(db_path);
+        check(
+            r,
+            !keys.hash.has_value() && !keys.bytes.has_value()
+                && keys.state == "serialize-failed",
+            "a committed failing transaction leaves no hash key");
+    }
+
+    // 四、落盘：提交之后才写文件；写出的文件与库里的键成对，当前程序接
+    // 受这一对。
+    commit::DispatchCommitOut healed;
+    {
+        cg::db::GraphStore            store{db_path};
+        cg::analysis::IncrementalPlan plan;
+        cg::db::GraphStore::Tx        tx{store};
+        healed =
+            commit::serialize_dispatch_snapshot(store, plan, good, req, true);
+        tx.commit();
+        std::error_code ec;
+        check(
+            r,
+            !std::filesystem::exists(snap_file, ec),
+            "nothing is on disk before the persist step");
+        commit::persist_dispatch_snapshot(store, healed);
+        check(
+            r,
+            store.meta("analysis_snap_write_state").value_or("") == "ok",
+            "the write state key reports ok");
+    }
+    check(
+        r,
+        healed.snapshot_bytes == first_bytes,
+        "the same dump serializes to the same bytes");
+    {
+        const SnapshotKeys              keys = snapshot_keys_of(db_path);
+        cg::util::platform::ReadOnlyMap map{snap_file};
+        check(r, map.valid(), "the persisted file exists and maps");
+        if (map.valid())
+        {
+            const std::span<const std::byte> expected = std::as_bytes(
+                std::span<const char>{
+                    healed.snapshot_bytes.data(),
+                    healed.snapshot_bytes.size()});
+            check(
+                r,
+                std::ranges::equal(map.bytes(), expected),
+                "the persisted file equals the serialized bytes");
+            const std::uint64_t on_disk =
+                snap::file_hash(map.bytes(), identity);
+            check(
+                r,
+                keys.hash == std::to_string(on_disk)
+                    && keys.bytes == std::to_string(map.bytes().size()),
+                "the stored keys describe the file on disk");
+            snap::RestoreRequest from_store;
+            from_store.path = snap_file;
+            from_store.expected_hash = on_disk;
+            from_store.expected_bytes = map.bytes().size();
+            std::string miss;
+            const auto  image =
+                snap::SnapshotImage::open(from_store, slots_ver, {}, miss);
+            check(
+                r,
+                image.has_value() && miss.empty() && image->slots().size() == 1
+                    && image->slots().front().owner_id == 7,
+                "the stored keys admit the persisted file"
+                    + (miss.empty() ? std::string{} : " (miss:" + miss + ")"));
+        }
+    }
+
+    // 五、没有字节可写（内存库、装配失败、序列化失败）：不落盘、不记落
+    // 盘结果。
+    {
+        std::error_code ec;
+        (void)std::filesystem::remove(snap_file, ec);
+        cg::db::GraphStore        store{db_path};
+        commit::DispatchCommitOut none;
+        none.snapshot_path = snap_file;
+        commit::persist_dispatch_snapshot(store, none);
+        check(
+            r,
+            !std::filesystem::exists(snap_file, ec),
+            "an empty output writes nothing");
+        check(
+            r,
+            store.meta("analysis_snap_write_state").value_or("") == "ok",
+            "an empty output leaves the write state alone");
+    }
+
+    // 六、落盘失败（目录不存在）：只丢加速，记 write-failed，不抛异常；
+    // 库里的哈希键不动，下一轮对不上号走冷启动。
+    {
+        cg::db::GraphStore        store{db_path};
+        commit::DispatchCommitOut out = healed;
+        out.snapshot_path = scratch.base / "no-such-dir" / "x.snap";
+        bool threw = false;
+        try
+        {
+            commit::persist_dispatch_snapshot(store, out);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        check(r, !threw, "a failed persist does not throw");
+        check(
+            r,
+            store.meta("analysis_snap_write_state").value_or("")
+                == "write-failed",
+            "the write state key reports the failure");
+        const SnapshotKeys keys = snapshot_keys_of(db_path);
+        check(
+            r,
+            keys.hash == first_hash,
+            "a failed persist leaves the hash key alone");
+    }
+
+    // 七、清扫：快照旁边上一轮崩溃留下的临时文件（修改时间早于一小
+    // 时）在装载时顺手删掉；刚写的临时文件与不相干的文件不动。
+    {
+        namespace fs = std::filesystem;
+        const std::string prefix = snap_file.string() + ".";
+        const fs::path    stale = prefix + "000000000001.tmp";
+        const fs::path    fresh = prefix + "000000000002.tmp";
+        const fs::path    unrelated = scratch.base / "tx.db.tmp";
+        const fs::path    other_snap =
+            scratch.base / "other.snap.000000000003.tmp";
+        scratch.put(stale, "x");
+        scratch.put(fresh, "x");
+        scratch.put(unrelated, "x");
+        scratch.put(other_snap, "x");
+        std::error_code ec;
+        fs::last_write_time(
+            stale,
+            fs::file_time_type::clock::now() - std::chrono::hours(2),
+            ec);
+        snap::sweep_temp_files(snap_file);
+        const bool swept = !fs::exists(stale) && fs::exists(fresh)
+                           && fs::exists(unrelated) && fs::exists(other_snap);
+        check(
+            r,
+            swept,
+            "only the stale temp file beside the snapshot is swept");
+    }
+}
+
+const cg::test::Registrar reg_snapshot_in_tx{
+    "analysis.snapshot_hash_in_tx",
+    &snapshot_hash_in_tx};
 
 /**
  * @brief decode_method_ref 对畸形 related_key 的宽容契约。
@@ -6105,7 +7036,8 @@ void lambda_shadow_cross_domain_gate(R& r)
             {
                 cg::test::check(
                     r,
-                    row.type_set.find(cs.shadow_type) == std::string::npos,
+                    store.type_set_text(row.type_ids).find(cs.shadow_type)
+                        == std::string::npos,
                     "outer ctx slot never receives shadow-local evidence");
             }
         }
@@ -6206,7 +7138,7 @@ void ctorinit_plain_field_arm(R& r)
                 "slot itself");
             cg::test::check(
                 r,
-                row.type_set.empty() || row.type_set == "[]",
+                row.type_ids.empty(),
                 "pure alias row keeps the type channel empty");
         }
         cg::test::check(r, hit, cs.label);
@@ -6261,7 +7193,8 @@ void ctorinit_plain_field_arm(R& r)
                 "argument");
             cg::test::check(
                 r,
-                row.type_set.find("PairVal") != std::string::npos,
+                store.type_set_text(row.type_ids).find("PairVal")
+                    != std::string::npos,
                 "whole-RHS type evidence survives");
         }
     }
@@ -6420,37 +7353,40 @@ void handlerflow_deref_penetration(R& r)
     bool sinkval_slot = false;
     for (const cg::db::AnalysisSlotRow& row : store.all_analysis_slots())
     {
-        if (row.owner_key.find("|HandleSvc|") != std::string::npos
-            && row.var_name == "ctx")
+        // 槽行里只有编号：属主键、变量名、类型集的文本经字符串表反查。
+        const std::string owner_key = store.str_of(row.id.owner);
+        const std::string var_name = store.str_of(row.id.var);
+        const std::string type_set = store.type_set_text(row.type_ids);
+        if (owner_key.find("|HandleSvc|") != std::string::npos
+            && var_name == "ctx")
         {
             handle_slot = true;
             cg::test::check(
                 r,
-                row.type_set.find("FakeSvc") != std::string::npos
-                    && row.type_set.find("OtherSvc") != std::string::npos,
+                type_set.find("FakeSvc") != std::string::npos
+                    && type_set.find("OtherSvc") != std::string::npos,
                 "handler ctx slot unions both fakes");
             cg::test::check(
                 r,
-                row.type_set.find("IService") == std::string::npos,
+                type_set.find("IService") == std::string::npos,
                 "interface type never enters the slot");
         }
-        if (row.owner_key.find("|SinkRef2|") != std::string::npos
-            && row.var_name == "s")
+        if (owner_key.find("|SinkRef2|") != std::string::npos
+            && var_name == "s")
         {
             sinkref2_slot = true;
             cg::test::check(
                 r,
-                row.type_set.find("FakeSvc") != std::string::npos
-                    && row.type_set.find("OtherSvc") != std::string::npos,
+                type_set.find("FakeSvc") != std::string::npos
+                    && type_set.find("OtherSvc") != std::string::npos,
                 "second sink slot unions both fakes");
         }
-        if (row.owner_key.find("|SinkVal|") != std::string::npos
-            && row.var_name == "b")
+        if (owner_key.find("|SinkVal|") != std::string::npos && var_name == "b")
         {
             sinkval_slot = true;
             cg::test::check(
                 r,
-                row.type_set.find("SinkDerived") == std::string::npos,
+                type_set.find("SinkDerived") == std::string::npos,
                 "value-slice gate keeps the derived type out");
         }
     }
@@ -6997,7 +7933,8 @@ void return_shell_passthrough(R& r)
             && row.var_name == "s"
             && row.source
                    != static_cast<int>(cg::analysis::HintSource::Declared)
-            && row.type_set.find("AcmeHandle") != std::string::npos)
+            && store.type_set_text(row.type_ids).find("AcmeHandle")
+                   != std::string::npos)
         {
             brace_shell_type = true;
         }
@@ -7082,7 +8019,8 @@ void out_param_write_back(R& r)
             && row.source
                    == static_cast<int>(cg::analysis::HintSource::OutParamFlow)
             && row.fallback_reason == "out_param_tool"
-            && row.type_set.find("AcmeSvc") != std::string::npos)
+            && store.type_set_text(row.type_ids).find("AcmeSvc")
+                   != std::string::npos)
         {
             tool_row = true;
         }
@@ -7739,8 +8677,9 @@ const cg::test::Registrar reg_family_closure_gap_gates{
  *           发生时静态优先守卫压回，断言统一钉在"终态 = 静态直连正
  *           确目标 + reason=static_final_unique"；守卫对真污染路径的
  *           咬合由 DAS 重索引复验背书（真站唯一可复刻环境）。对照
- *           臂：批部分面内（含声明类型）时动态带保持多候选披露，静
- *           态直连不抢班。
+ *           臂：批部分面内（含声明类型）时裁剪只留面内部分，面外类型
+ *           不得因在批里排在前面而漏进槽——槽内动态证据与声明面收敛
+ *           到同一目标，站点走最近收敛档，绝不被静态直连替换。
  */
 void static_face_priority(R& r)
 {
@@ -7774,15 +8713,15 @@ void static_face_priority(R& r)
                    == std::string::npos,
         "the off-face union no longer feeds the resolution");
 
-    // 对照臂：部分面内批（含声明类型）——守卫不抢班，站点留在动态
-    // 带（多候选 0.4 披露 + 生命周期可达收窄，候选含声明类型），绝不
-    // 被静态直连替换。
+    // 对照臂：部分面内批（含声明类型）——只留面内的声明类型，槽内动态
+    // 证据与声明面收敛（最近收敛档 0.7，候选原因带 out_param_family）；
+    // 面外的 AcmeAltSvc 在类型集里排在声明类型前面，也不得漏进槽。
     const DEdge* conv =
         find_edge(edges, "disconnect_mix_face", "AcmeSessionObj::Release");
     cg::test::check(
         r,
-        conv != nullptr && conv->confidence == 0.4,
-        "an in-face dynamic band keeps its disclosed channel (0.4)");
+        conv != nullptr && conv->confidence == 0.7,
+        "the clipped in-face part converges with the declared face (0.7)");
     const auto mix_site =
         site_for(store, "disconnect_mix_face", "Release", true);
     cg::test::check(
@@ -7792,7 +8731,14 @@ void static_face_priority(R& r)
                    == std::string::npos
             && mix_site->candidates.find("out_param_family")
                    != std::string::npos,
-        "the partially in-face site stays on the dynamic band");
+        "the in-face site stays on the family channel");
+    cg::test::check(
+        r,
+        mix_site.has_value()
+            && mix_site->receiver_types.find("AcmeAltSvc") == std::string::npos
+            && mix_site->receiver_types.find("AcmeSessionObj")
+                   != std::string::npos,
+        "the off-face member never leaks into the declared-face slot");
 }
 
 const cg::test::Registrar reg_static_face_priority{
@@ -7849,3 +8795,177 @@ void qualified_call_ast_criterion(R& r)
 const cg::test::Registrar reg_qualified_call_ast{
     "analysis.call_site.qualified_ast_criterion",
     &qualified_call_ast_criterion};
+
+/**
+ * @brief 本轮类型表的名次：类型键的入库顺序与字典序相反时名次照样正
+ *        确；按名次截断留下的是字典序最小的那几个，交回时按编号升序；
+ *        空类型串名次最小、照旧占名额。
+ */
+void typeorder_rank(R& r)
+{
+    namespace typeorder = cg::analysis::typeorder;
+    typeorder::TypeOrder order;
+    // 编号大小与文本字典序无关：7 是字典序最小的键（大写在前），5 是
+    // 最大的键。
+    order.add(5, "record|zeta");
+    order.add(3, "record|mu");
+    order.add(9, "record|alpha");
+    order.add(7, "record|Zeta");
+    order.seal();
+    cg::test::check(
+        r,
+        order.rank_of(0) == 0 && order.rank_of(7) == 1 && order.rank_of(9) == 2
+            && order.rank_of(3) == 3 && order.rank_of(5) == 4,
+        "ranks follow the text order, not the id order");
+    // 空类型串只占一个名额：上一条断言里最大的名次是 4，说明表里恰好五
+    // 个类型（登记的四个加空类型串），不需要另设访问器去数个数。
+    cg::test::check(
+        r,
+        order.rank_of(42) == typeorder::unranked,
+        "an unknown id is unranked");
+    cg::test::check(
+        r,
+        order.text_of(5) == "record|zeta" && order.text_of(0).empty()
+            && order.id_of("record|alpha") == std::optional{cg::db::TypeId{9}}
+            && !order.id_of("record|nowhere").has_value() && order.has(3)
+            && !order.has(42),
+        "ids and texts look each other up both ways");
+    const std::vector<cg::db::TypeId> all{3, 5, 7, 9};
+    cg::test::check(
+        r,
+        typeorder::truncate_by_rank(order, all, 2)
+            == std::vector<cg::db::TypeId>({7, 9}),
+        "truncation keeps the two lexicographically smallest ids ascending");
+    const std::vector<cg::db::TypeId> with_empty{0, 3, 5, 9};
+    cg::test::check(
+        r,
+        typeorder::truncate_by_rank(order, with_empty, 3)
+            == std::vector<cg::db::TypeId>({0, 3, 9}),
+        "the empty type takes a slot first");
+    const std::vector<cg::db::TypeId> small{5, 3};
+    cg::test::check(
+        r,
+        typeorder::truncate_by_rank(order, small, 32) == small,
+        "a set within the limit comes back unchanged");
+    const std::vector<cg::db::TypeId> stray{3, 5, 9, 100};
+    cg::test::check(
+        r,
+        typeorder::truncate_by_rank(order, stray, 3)
+            == std::vector<cg::db::TypeId>({3, 5, 9}),
+        "an unranked id is the first to be dropped");
+    cg::test::check(
+        r,
+        order.texts_sorted(all)
+            == std::vector<std::string>(
+                {"record|Zeta", "record|alpha", "record|mu", "record|zeta"}),
+        "the text form is sorted by text (upper case before lower case)");
+}
+
+const cg::test::Registrar reg_typeorder_rank{
+    "analysis.typeorder.rank",
+    &typeorder_rank};
+
+/**
+ * @brief 按名次截断对照参考算法：随机生成两百批类型集，每批都与"按文
+ *        本排序取前若干个"的参考做法比集合，必须相同。
+ */
+void typeorder_reference(R& r)
+{
+    namespace typeorder = cg::analysis::typeorder;
+    constexpr std::size_t universe = 90;
+    constexpr std::size_t limit = 32;
+    // 键宇宙：六十个字典序各不相同的键（两位序号保证字典序与序号一
+    // 致）；编号是打乱的稀疏正整数，与字典序无关。
+    std::vector<std::string> keys;
+    for (std::size_t i = 0; i < universe; ++i)
+    {
+        keys.push_back(std::format("record|k{:02d}|f.h", i));
+    }
+    std::vector<cg::db::TypeId> ids(universe);
+    for (std::size_t i = 0; i < universe; ++i)
+    {
+        ids[i] = static_cast<cg::db::TypeId>(7 * i + 3);
+    }
+    std::mt19937_64 rng{0x5EED5EED5EED5EEDULL};
+    std::ranges::shuffle(ids, rng);
+    typeorder::TypeOrder order;
+    for (std::size_t i = 0; i < universe; ++i)
+    {
+        order.add(ids[i], keys[i]);
+    }
+    order.seal();
+
+    std::uniform_int_distribution<std::size_t> size_pick{0, universe + 10};
+    std::uniform_int_distribution<std::size_t> pick{0, universe - 1};
+    std::uniform_int_distribution<int>         with_empty{0, 3};
+    std::size_t                                mismatches = 0;
+    std::size_t                                over_limit = 0;
+    for (int batch = 0; batch < 200; ++batch)
+    {
+        std::vector<cg::db::TypeId> set;
+        const std::size_t           n = size_pick(rng);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            set.push_back(ids[pick(rng)]);
+        }
+        if (with_empty(rng) == 0)
+        {
+            set.push_back(cg::db::empty_type_id);
+        }
+        std::ranges::sort(set);
+        set.erase(std::unique(set.begin(), set.end()), set.end());
+        // 参考做法：取文本，按文本排序，留前 limit 个，再换成编号集合。
+        std::vector<std::string> texts;
+        for (const cg::db::TypeId id : set)
+        {
+            texts.push_back(std::string{order.text_of(id)});
+        }
+        std::ranges::sort(texts);
+        texts.resize(std::min(texts.size(), limit));
+        const std::vector<cg::db::TypeId> kept =
+            typeorder::truncate_by_rank(order, set, limit);
+        std::vector<std::string> kept_texts;
+        for (const cg::db::TypeId id : kept)
+        {
+            kept_texts.push_back(std::string{order.text_of(id)});
+        }
+        const bool sorted = std::ranges::is_sorted(kept);
+        std::ranges::sort(kept_texts);
+        if (kept_texts != texts || !sorted || kept.size() != texts.size())
+        {
+            ++mismatches;
+        }
+        if (set.size() > limit)
+        {
+            ++over_limit;
+        }
+        // 文本形态：升序编号的文本排好后就是字典序。
+        const std::vector<std::string> form = order.texts_sorted(set);
+        std::vector<std::string>       want;
+        for (const cg::db::TypeId id : set)
+        {
+            want.push_back(std::string{order.text_of(id)});
+        }
+        std::ranges::sort(want);
+        if (form != want)
+        {
+            ++mismatches;
+        }
+    }
+    cg::test::check(
+        r,
+        mismatches == 0,
+        std::format(
+            "truncation matches the text-sorted reference ({} mismatches)",
+            mismatches));
+    cg::test::check(
+        r,
+        over_limit > 50,
+        std::format(
+            "the random batches exercise truncation ({} over the limit)",
+            over_limit));
+}
+
+const cg::test::Registrar reg_typeorder_reference{
+    "analysis.typeorder.reference",
+    &typeorder_reference};

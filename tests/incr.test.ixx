@@ -30,6 +30,7 @@ import std;
 import cg.util;
 import cg.clang;
 import cg.db;
+import cg.analysis;
 import cg.graph;
 import cg.cli;
 import cg.test.harness;
@@ -3791,15 +3792,17 @@ namespace
         }
         for (const db::AnalysisSlotRow& row : store.all_analysis_slots())
         {
-            std::string key = strip_tree(row.owner_key, strip);
+            // 槽行里只有稳定编号；两个库各自的编号体系不同，投影一律经
+            // 各自的字符串表反查成文本再比。
+            std::string key = strip_tree(store.str_of(row.id.owner), strip);
             key.push_back('\x1f');
-            key += row.var_name;
+            key += store.str_of(row.id.var);
             out.slots.emplace(
                 key,
                 std::format(
                     "{} | conf={} src={} reason={} "
                     "trunc={}",
-                    strip_tree(row.type_set, strip),
+                    strip_tree(store.type_set_text(row.type_ids), strip),
                     row.confidence,
                     row.source,
                     strip_tree(row.reason, strip),
@@ -4057,6 +4060,356 @@ namespace
     const cg::test::Registrar reg_warm{
         "incr.equiv.analysis_warmstart",
         &equiv_analysis_warmstart};
+
+    // ------------------------------------------------ 快照有效性门 ----------
+    //
+    // 快照只是加速器，有效性由库里的整体哈希判定：启动时读库里的哈希与
+    // 字节数，把文件算一遍，对上才用。下面在真实的索引路径上（文件库、
+    // 提交段里序列化并记键、提交后落盘、下一轮启动时核对）逐个构造被
+    // 拒的状态，断言状态键报出对应原因、分析结果与命中的一轮逐项相同、
+    // 被拒之后的那一轮照常写出能与库里的键配对的新快照。
+
+    /** @brief 另开连接读一个元数据键（缺键为空）。 */
+    [[nodiscard]]
+    auto meta_value(const fs::path& db_file, std::string_view key)
+        -> std::optional<std::string>
+    {
+        db::GraphStore store{db_file.string()};
+        return store.meta(key);
+    }
+
+    /** @brief 另开连接写一个元数据键。 */
+    void put_meta_value(
+        const fs::path&  db_file,
+        std::string_view key,
+        std::string_view value)
+    {
+        db::GraphStore store{db_file.string()};
+        store.set_meta(key, value);
+    }
+
+    /** @brief 另开连接删一个元数据键。 */
+    void drop_meta_value(const fs::path& db_file, std::string_view key)
+    {
+        db::GraphStore store{db_file.string()};
+        store.erase_meta(key);
+    }
+
+    /** @brief 库对应的快照文件路径（与提交段的约定一致）。 */
+    [[nodiscard]]
+    auto snapshot_of(const fs::path& db_file) -> fs::path
+    {
+        return cg::analysis::snap::snapshot_path(db_file.string());
+    }
+
+    /** @brief 当前程序的身份串（文件头里的那一份与哈希种子都取自它）。 */
+    [[nodiscard]]
+    auto program_identity() -> std::string
+    {
+        return cg::analysis::snap::program_identity(
+            static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver));
+    }
+
+    /** @brief 文件字节在给定身份串下的整体哈希（与库里的记法一致）。 */
+    [[nodiscard]]
+    auto snapshot_file_hash(std::string_view bytes, std::string_view identity)
+        -> std::uint64_t
+    {
+        return cg::analysis::snap::file_hash(
+            std::as_bytes(std::span{bytes}),
+            identity);
+    }
+
+    /** @brief 文件在给定偏移处的一个字节按位取反。 */
+    void flip_byte(const fs::path& file, std::size_t at)
+    {
+        std::string text = read_file(file);
+        text[at] =
+            static_cast<char>(static_cast<unsigned char>(text[at]) ^ 0x55U);
+        write_file(file, text);
+    }
+
+    /** @brief 把文件从给定偏移起的一段字节换成新内容（等长）。 */
+    void patch_bytes(
+        const fs::path&  file,
+        std::size_t      at,
+        std::string_view patch)
+    {
+        std::string text = read_file(file);
+        std::copy(
+            patch.begin(),
+            patch.end(),
+            text.begin() + static_cast<std::ptrdiff_t>(at));
+        write_file(file, text);
+    }
+
+    /** @brief 截掉文件末尾的若干字节。 */
+    void cut_tail(const fs::path& file, std::size_t count)
+    {
+        std::string text = read_file(file);
+        text.resize(text.size() - count);
+        write_file(file, text);
+    }
+
+    /**
+     * @brief 快照某一段的数据起点，按文件布局硬读：头部 80 字节、身份
+     *        串 96 字节，段目录从 176 起、每条 24 字节，偏移字段在条目
+     *        开头 8 字节之后。
+     */
+    [[nodiscard]]
+    auto snapshot_segment_offset(const std::string& bytes, std::size_t segment)
+        -> std::size_t
+    {
+        constexpr std::size_t directory_at = 176;
+        constexpr std::size_t entry_bytes = 24;
+        constexpr std::size_t offset_field = 8;
+        std::uint64_t         offset = 0;
+        std::memcpy(
+            &offset,
+            bytes.data() + directory_at + segment * entry_bytes + offset_field,
+            sizeof(offset));
+        return static_cast<std::size_t>(offset);
+    }
+
+    /**
+     * @brief 一轮索引之后跨轮比对的分析面：槽终态、调用点派发列与规模
+     *        计数。
+     */
+    struct AnalysisFacts
+    {
+        AnalysisProjection analysis;
+        std::int64_t       type_hints = 0;
+        std::int64_t       edges = 0;
+        std::int64_t       call_sites = 0;
+    };
+
+    /** @brief 读出库里当前的分析面（路径按树根归一）。 */
+    [[nodiscard]]
+    auto analysis_facts(const fs::path& db_file, const std::string& strip)
+        -> AnalysisFacts
+    {
+        AnalysisFacts out;
+        out.analysis = analysis_projection(db_file, strip);
+        db::GraphStore  store{db_file.string()};
+        const db::Stats st = db::stats(store);
+        out.type_hints = st.type_hints;
+        out.edges = st.edges;
+        out.call_sites = st.call_sites;
+        return out;
+    }
+
+    /** @brief 两份分析面是否逐项相同。 */
+    [[nodiscard]]
+    auto same_facts(const AnalysisFacts& a, const AnalysisFacts& b) -> bool
+    {
+        return a.type_hints == b.type_hints && a.edges == b.edges
+               && a.call_sites == b.call_sites
+               && a.analysis.slots == b.analysis.slots
+               && a.analysis.sites == b.analysis.sites;
+    }
+
+    /**
+     * @brief 跑一轮无改动的索引，核对快照状态键、落盘结果、分析面，以
+     *        及库里的键与盘上的文件是否成对。
+     */
+    void expect_snapshot_run(
+        R&                   r,
+        const fs::path&      tree,
+        const fs::path&      db_file,
+        std::string_view     label,
+        std::string_view     want_state,
+        const AnalysisFacts& want)
+    {
+        const cg::graph::IndexSummary sum = index_tree(tree, db_file);
+        cg::test::check(
+            r,
+            sum.failed == 0 && sum.stale == 0,
+            std::format("[{}] the run is clean", label));
+        const std::string got_state =
+            meta_value(db_file, "analysis_snap_state").value_or("?");
+        cg::test::check(
+            r,
+            got_state == want_state,
+            std::format(
+                "[{}] snapshot state is {} (got {})",
+                label,
+                want_state,
+                got_state));
+        cg::test::check(
+            r,
+            meta_value(db_file, "analysis_snap_write_state").value_or("")
+                == "ok",
+            std::format(
+                "[{}] the snapshot is persisted after the commit",
+                label));
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        cg::test::check(
+            r,
+            same_facts(analysis_facts(db_file, strip), want),
+            std::format("[{}] the analysis result is unchanged", label));
+        const auto        hash = meta_value(db_file, "analysis_snapshot_hash");
+        const auto        bytes = meta_value(db_file, "analysis_snap_bytes");
+        const std::string on_disk = read_file(snapshot_of(db_file));
+        const bool        paired =
+            hash.has_value() && bytes.has_value()
+            && std::stoull(*bytes) == on_disk.size()
+            && std::stoull(*hash)
+                   == snapshot_file_hash(on_disk, program_identity());
+        cg::test::check(
+            r,
+            paired,
+            std::format(
+                "[{}] the stored keys describe the file on disk",
+                label));
+    }
+
+    /**
+     * @brief 快照有效性门在真实索引路径上的行为：命中、被篡改、被截
+     *        断、旧格式、另一个程序版本写的、文件不在、库里没有键、
+     *        库里的哈希键被改或不是数字。
+     *
+     * @internal 每个场景之后库与文件都回到成对状态（被拒的一轮按冷启动
+     *           重算并写出新快照），下一个场景在这个基础上再破坏。
+     */
+    void snapshot_verdict_gate(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "snapshot-gate"};
+        const fs::path& base = scratch.base;
+        std::error_code ec;
+        const fs::path  tree = base / "tree";
+        copy_tree(fs::path{std::string_view{fixture_dir}}, tree);
+        const fs::path    db_inc = base / "inc.db";
+        const fs::path    snap_file = snapshot_of(db_inc);
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+
+        // 首轮全量：启动时库里没有哈希键，不开文件；提交后库里记上哈
+        // 希与字节数，文件在提交之后落盘。
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "snapshot-gate baseline indexes full and clean");
+        const AnalysisFacts facts = analysis_facts(db_inc, strip);
+        {
+            const std::string on_disk = read_file(snap_file);
+            const auto hash = meta_value(db_inc, "analysis_snapshot_hash");
+            const auto bytes = meta_value(db_inc, "analysis_snap_bytes");
+            const bool described =
+                hash.has_value() && bytes.has_value()
+                && std::stoull(*bytes) == on_disk.size()
+                && std::stoull(*hash)
+                       == snapshot_file_hash(on_disk, program_identity());
+            cg::test::check(
+                r,
+                !on_disk.empty() && !facts.analysis.slots.empty() && described,
+                "the baseline keys describe the snapshot on disk");
+            cg::test::check(
+                r,
+                meta_value(db_inc, "analysis_snap_state").value_or("?")
+                    == "miss:off",
+                "the baseline starts without a hash key");
+        }
+        expect_snapshot_run(r, tree, db_inc, "hit", "hit", facts);
+
+        // 槽记录段里改一个字节：浅查全过，整体哈希对不上。
+        {
+            const std::string bytes = read_file(snap_file);
+            flip_byte(snap_file, snapshot_segment_offset(bytes, 1) + 16);
+        }
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "tampered byte",
+            "miss:hash",
+            facts);
+
+        // 截掉末尾 8 个字节：字节数与库里的不等。
+        cut_tail(snap_file, 8);
+        expect_snapshot_run(r, tree, db_inc, "truncated", "miss:size", facts);
+
+        // 旧格式的文件（魔数 CCGSNAP1），字节数相同：按版本不符拒。
+        patch_bytes(snap_file, 0, "CCGSNAP1");
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "old format",
+            "miss:fmt-ver",
+            facts);
+
+        // 另一个版本的程序写出来的一对：文件头里的身份串不同，库里的哈
+        // 希键也是按那个身份串算出来的（自洽的一对）。当前程序只按自
+        // 己的身份串核对，身份串这一步就否决。
+        {
+            constexpr std::size_t identity_at = 80;
+            patch_bytes(snap_file, identity_at, "9");
+            const std::string forged = "9" + program_identity().substr(1);
+            put_meta_value(
+                db_inc,
+                "analysis_snapshot_hash",
+                std::to_string(
+                    snapshot_file_hash(read_file(snap_file), forged)));
+        }
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "foreign pair",
+            "miss:identity",
+            facts);
+
+        // 文件被删：打开失败，走冷启动。
+        (void)fs::remove(snap_file, ec);
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "missing file",
+            "miss:open",
+            facts);
+
+        // 库里没有哈希键（上一轮序列化失败的库，或更早的程序写的
+        // 库）：不装配恢复请求，文件都不开。
+        drop_meta_value(db_inc, "analysis_snapshot_hash");
+        drop_meta_value(db_inc, "analysis_snap_bytes");
+        expect_snapshot_run(r, tree, db_inc, "no keys", "miss:off", facts);
+
+        // 库里的哈希键被改：文件是好的也对不上。
+        {
+            const std::uint64_t current =
+                std::stoull(*meta_value(db_inc, "analysis_snapshot_hash"));
+            put_meta_value(
+                db_inc,
+                "analysis_snapshot_hash",
+                std::to_string(current + 1));
+        }
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "altered hash key",
+            "miss:hash",
+            facts);
+
+        // 库里的哈希键不是数字：按零处理，对不上，提交段不抛异常。
+        put_meta_value(db_inc, "analysis_snapshot_hash", "abc");
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "non-numeric hash key",
+            "miss:hash",
+            facts);
+
+        // 被拒的每一轮都重写了快照：最后一轮命中。
+        expect_snapshot_run(r, tree, db_inc, "healed", "hit", facts);
+    }
+
+    const cg::test::Registrar reg_snapshot_gate{
+        "incr.snapshot.verdict_gate",
+        &snapshot_verdict_gate};
 
     // ------------------------------------------------ 扇入延迟/收敛
     // ------------ 扇入等价回归（修复的固化）：生成共享头扇入语料

@@ -189,10 +189,8 @@ export namespace cg::graph
                 return cg::util::ascii_lower(s);
             }
 
-            std::unordered_map<std::string, std::vector<cg::db::FileId>>
-                by_path_;
-            std::unordered_map<std::string, std::vector<cg::db::FileId>>
-                by_suffix_;
+            cg::util::StringMap<std::vector<cg::db::FileId>> by_path_;
+            cg::util::StringMap<std::vector<cg::db::FileId>> by_suffix_;
         };
 
     } // namespace detail

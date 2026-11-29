@@ -1078,7 +1078,7 @@ namespace
         cc::BmiManifest fresh_target;
         fresh_target.entries.push_back(
             make_bmi_entry("a", "cmd-a2", "cfga/a.pcm"));
-        const std::unordered_set<std::string> dropped{
+        const cg::util::StringSet dropped{
             cc::detail::bmi_entry_key("b", "cmd-b")};
         const std::size_t again =
             cc::detail::merge_manifest_entries(fresh_target, disk, dropped);
@@ -7606,7 +7606,7 @@ namespace
 
     void umbrella_requires_std_gate(R& r)
     {
-        std::unordered_map<std::string, cc::detail::BmiNode> nodes;
+        cg::util::StringMap<cc::detail::BmiNode> nodes;
         nodes.emplace("std", cc::detail::BmiNode{.name = "std"});
         nodes.emplace(
             "uses_std",
@@ -7617,7 +7617,7 @@ namespace
         nodes.emplace(
             "chain",
             cc::detail::BmiNode{.name = "chain", .direct = {"text_only"}});
-        std::unordered_map<std::string, std::vector<std::string>> memo;
+        cg::util::StringMap<std::vector<std::string>> memo;
         cg::test::check(
             r,
             cc::detail::requires_std({require_of("std")}, nodes, memo),
@@ -8127,10 +8127,10 @@ namespace
 
     /// 向节点表加一个 BMI 节点（默认接口单元形态）。
     void add_bmi_node(
-        std::unordered_map<std::string, cc::detail::BmiNode>& nodes,
-        std::string                                           name,
-        std::vector<std::string>                              direct,
-        bool                                                  interface = true)
+        cg::util::StringMap<cc::detail::BmiNode>& nodes,
+        std::string                               name,
+        std::vector<std::string>                  direct,
+        bool                                      interface = true)
     {
         cc::detail::BmiNode n;
         n.name = name;
@@ -8145,7 +8145,7 @@ namespace
     // 无引擎、无文件系统。
     void bmi_topo_layers(R& r)
     {
-        std::unordered_map<std::string, cc::detail::BmiNode> nodes;
+        cg::util::StringMap<cc::detail::BmiNode> nodes;
         // 宽深混合 DAG：L0{a,b,c,s}（s 只依赖 std 伪节点，度数为零）；
         // L1{d,e}（d←a,b；e←b,c）；L2{f}（f←d,e）；环 g↔h 落选。
         add_bmi_node(nodes, "a", {});
@@ -8183,7 +8183,7 @@ namespace
                 "layer 1 holds d/e in name order");
             cg::test::check(r, layers[2] == want2, "layer 2 holds f alone");
         }
-        std::unordered_set<std::string> flat;
+        cg::util::StringSet flat;
         for (const std::vector<std::string>& layer : layers)
         {
             flat.insert(layer.begin(), layer.end());
@@ -8201,8 +8201,8 @@ namespace
 
         // 深链形态：层数=链长、每层恰一节点（层宽 1 是并行收益封顶的
         // 结构性形态，分层不得把链上节点并进同层）。
-        std::unordered_map<std::string, cc::detail::BmiNode> chain;
-        cc::detail::BmiNode                                  c0;
+        cg::util::StringMap<cc::detail::BmiNode> chain;
+        cc::detail::BmiNode                      c0;
         c0.name = "c0";
         c0.source = "c0.ixx";
         c0.interface = true;

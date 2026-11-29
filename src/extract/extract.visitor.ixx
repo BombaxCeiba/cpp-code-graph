@@ -849,8 +849,8 @@ export namespace cg::extract
             const ExtractOptions&    opt;
             cg::util::PathCaseCache& case_cache; // 调用方持有，每工人一个
             TuExtract                out;
-            std::unordered_set<std::string> keys_seen;
-            std::unordered_set<std::string> dependent_sites_seen;
+            cg::util::StringSet      keys_seen;
+            cg::util::StringSet      dependent_sites_seen;
 
             /**
              * @brief 头缓存查询桥（nullptr = 缓存关闭，逐字节走旧路径）。
@@ -875,7 +875,7 @@ export namespace cg::extract
                 std::string   normed;
                 unsigned char state = 0;
             };
-            std::unordered_map<std::string, FileState> file_skip_;
+            cg::util::StringMap<FileState> file_skip_;
             /** @internal 当前发射区（最近一次 visit 解析的游标文件）。 */
             std::string cur_region_;
 
@@ -1009,7 +1009,7 @@ export namespace cg::extract
                 unsigned    col = 0;
                 std::size_t edge = 0;
             };
-            std::unordered_map<std::string, SiteSight> call_sites;
+            cg::util::StringMap<SiteSight> call_sites;
 
             explicit Walker(
                 const ExtractOptions&    o,
@@ -1038,7 +1038,7 @@ export namespace cg::extract
                 return normed;
             }
 
-            std::unordered_map<std::string, std::string> path_cache_;
+            cg::util::StringMap<std::string> path_cache_;
 
             /**
              * @brief 只下潜 `c` 的直接子游标；clang 从不自动递归（回调处理后

@@ -509,8 +509,8 @@ export namespace cg::graph::headcache
         /// nullptr（该文件的产物不进任何分区）。
         [[nodiscard]]
         inline auto partition_of(
-            const std::unordered_map<std::string, std::size_t>& index,
-            std::vector<cg::extract::HeadPartition>&            parts,
+            const cg::util::StringMap<std::size_t>&  index,
+            std::vector<cg::extract::HeadPartition>& parts,
             const std::string& f) -> cg::extract::HeadPartition*
         {
             const auto it = index.find(f);
@@ -536,8 +536,8 @@ export namespace cg::graph::headcache
          * @param closure_of 归属文件路径 → 闭包摘要（运行期只读快照）。
          */
         HeadCache(
-            std::string                                         epoch,
-            const std::unordered_map<std::string, std::string>* closure_of)
+            std::string                             epoch,
+            const cg::util::StringMap<std::string>* closure_of)
             : epoch_{std::move(epoch)}, closure_of_{closure_of},
               row_ver_{row_ver_of(epoch_)}
         {
@@ -680,8 +680,8 @@ export namespace cg::graph::headcache
                 return; // 主文件锚不完整：整批不记录（宁漏）
             }
             // 按 visited_files 建分区骨架（零产出文件也要有空分区可命中）
-            std::unordered_map<std::string, std::size_t> index;
-            std::vector<cg::extract::HeadPartition>      parts;
+            cg::util::StringMap<std::size_t>        index;
+            std::vector<cg::extract::HeadPartition> parts;
             for (const std::string& f : ex.visited_files)
             {
                 if (f == ex.main_file)
@@ -973,13 +973,13 @@ export namespace cg::graph::headcache
         };
         struct VariantEntry
         {
-            std::string                            closure;
-            std::unordered_map<std::string, Entry> by_main;
+            std::string                closure;
+            cg::util::StringMap<Entry> by_main;
         };
         struct FileEntry
         {
-            std::unordered_map<std::string, VariantEntry> by_variant;
-            bool                                          capped = false;
+            cg::util::StringMap<VariantEntry> by_variant;
+            bool                              capped = false;
             bool persist_paths = false; // 本运行动过（需要落盘判定）
         };
 
@@ -1015,20 +1015,19 @@ export namespace cg::graph::headcache
             return n;
         }
 
-        std::string                                         epoch_;
-        std::int64_t                                        row_ver_ = 0;
-        const std::unordered_map<std::string, std::string>* closure_of_ =
-            nullptr;
-        mutable std::shared_mutex                  mx_;
-        std::unordered_map<std::string, FileEntry> files_;
-        mutable std::atomic<std::int64_t>          a_lookups_{0};
-        mutable std::atomic<std::int64_t>          a_hits_{0};
-        mutable std::atomic<std::int64_t>          a_misses_{0};
-        mutable std::atomic<std::int64_t>          a_records_{0};
-        mutable std::atomic<std::int64_t>          a_capped_files_{0};
-        mutable std::atomic<std::int64_t>          a_loaded_rows_{0};
-        mutable std::atomic<std::int64_t>          a_stored_rows_{0};
-        mutable std::atomic<std::int64_t>          payload_bytes_{0};
+        std::string                             epoch_;
+        std::int64_t                            row_ver_ = 0;
+        const cg::util::StringMap<std::string>* closure_of_ = nullptr;
+        mutable std::shared_mutex               mx_;
+        cg::util::StringMap<FileEntry>          files_;
+        mutable std::atomic<std::int64_t>       a_lookups_{0};
+        mutable std::atomic<std::int64_t>       a_hits_{0};
+        mutable std::atomic<std::int64_t>       a_misses_{0};
+        mutable std::atomic<std::int64_t>       a_records_{0};
+        mutable std::atomic<std::int64_t>       a_capped_files_{0};
+        mutable std::atomic<std::int64_t>       a_loaded_rows_{0};
+        mutable std::atomic<std::int64_t>       a_stored_rows_{0};
+        mutable std::atomic<std::int64_t>       payload_bytes_{0};
     };
 
 } // namespace cg::graph::headcache

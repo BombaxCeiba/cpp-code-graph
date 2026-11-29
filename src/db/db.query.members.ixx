@@ -7,7 +7,6 @@
 export module cg.db.query.members;
 
 import std;
-import cg.util;
 import sqlpp23.core;
 import sqlpp23.sqlite3;
 import cg.db.schema;
@@ -107,18 +106,18 @@ namespace cg::db
      * 契约（簇 1 生产、本查询消费；字段口径在集成阶段对齐）：`&Class::m`
      * 或 `&f` 取址在 type_hints 落一行，source = 6（HintSource::
      * AddressOfObject 的整数值；db 层不导入 cg.analysis，按整数比对）、
-     * related_key = 被取址符号的 unique_key 文本，行自带站点坐标
-     * (file_id, line)；owner_id 是取址发生处的函数（消费方仅作展示）。
+     * related_key_id = 被取址符号 unique_key 的字符串表编号，行自带站点
+     * 坐标 (file_id, line)；owner_id 是取址发生处的函数（消费方仅作展示）。
      *
      * @internal
      * soundness 边界：证据行只证明"取址出现过"，绝不推出调用关系——经
      * 函数/成员指针的间接调用对 callers/impact 天然不可见，这正是标注要
-     * 说的话，不是要补的边；related_key 按 unique_key 精确文本匹配，不做
-     * 家族展开——&Base::m 的证据只挂在 Base::m 名下，派生 override 查不
-     * 到（宁可少提示也不误归属；调用方自带 family 键集并集查询）。
-     * fallback 清单：无 source=6 且 related_key 命中的行（簇 1 未落地或
-     * 该符号从未被取址）→ 空，调用方不输出标注；既有 &obj 对象取址行
-     * （related_key 为空）天然不命中。
+     * 说的话，不是要补的边；关联键按唯一键编号精确匹配，不做家族展开
+     * ——&Base::m 的证据只挂在 Base::m 名下，派生 override 查不到（宁可
+     * 少提示也不误归属；调用方自带 family 键集并集查询）。
+     * fallback 清单：无 source=6 且关联键命中的行（簇 1 未落地或该符号
+     * 从未被取址）→ 空，调用方不输出标注；既有 &obj 对象取址行（关联键
+     * 编号为 0）天然不命中。
      */
     export auto address_taken_hints(
         GraphStore&                       store,
@@ -126,7 +125,6 @@ namespace cg::db
         -> std::vector<TypeHintRow>
     {
         std::vector<TypeHintRow> out;
-        const tab::TypeHints     th{};
         // source 的 6 = HintSource::AddressOfObject（analysis.model.ixx）。
         constexpr int ADDRESS_OF_SOURCE = 6;
         for (const std::string_view key : unique_keys)
@@ -135,15 +133,16 @@ namespace cg::db
             {
                 continue;
             }
-            auto rows = store.conn()(sqlpp::select(sqlpp::all_of(th))
-                                         .from(th)
-                                         .where(
-                                             th.source == ADDRESS_OF_SOURCE
-                                             and th.relatedKey == key));
-            for (const auto& row : rows)
+            // 关联键在库里是唯一键的字符串表编号：键文本不在字符串表里
+            // 就不可能有命中行。
+            const auto key_id = store.find_str(key);
+            if (!key_id.has_value())
             {
-                TypeHintRow r = to_type_hint_row(row);
-                r.id = static_cast<std::int64_t>(row.hintId);
+                continue;
+            }
+            for (cg::db::TypeHintRow& r :
+                 store.type_hints_with_related(ADDRESS_OF_SOURCE, *key_id))
+            {
                 out.push_back(std::move(r));
             }
         }

@@ -19,8 +19,9 @@ export module cg.test.schemamirror;
 // 5. edge_attrs 围栏两侧：共享子集逐位值相等；
 // 6. unique_key 公式：extract::make_unique_key 对照
 //    analysis::make_record_key/make_function_key 的分段拼法；
-// 7. sig_hash 已知值对照：util 单点（extract/analysis 转发）对照裸
-//    fnv1a64 直算——该值进 unique_key 与库列，逐位不变是红线；
+// 7. sig_hash 已知值对照：util 单点（extract/analysis 转发）对照哈希库
+//    自己对拼接拼写给出的 xxh3 值——该值进 unique_key 与库列，逐位不变
+//    是红线；
 // 8. 槽判据链：@fld/@fnv/@gvar 编解码往返与边界拒绝（空段拒收），
 //    加 classify_site 五桶判据链的逐桶断言（propagate/dispatch 共用
 //    单点后此处是判据的钉子）。
@@ -140,6 +141,7 @@ namespace
 
         using cg::db::tab::AnalysisSlots_;
         using cg::db::tab::CallSites_;
+        using cg::db::tab::ContribEntries_;
         using cg::db::tab::Edges_;
         using cg::db::tab::EdgeTypes_;
         using cg::db::tab::ExternalInvokes_;
@@ -153,6 +155,7 @@ namespace
         using cg::db::tab::PassthroughWrappers_;
         using cg::db::tab::PendingUpdates_;
         using cg::db::tab::Str_;
+        using cg::db::tab::SymbolContributions_;
         using cg::db::tab::SymbolKinds_;
         using cg::db::tab::Symbols_;
         using cg::db::tab::TypeHints_;
@@ -186,6 +189,10 @@ namespace
              to_vector(model_column_names<ExternalParamArgs_>())},
             {"external_invokes",
              to_vector(model_column_names<ExternalInvokes_>())},
+            {"contrib_entries",
+             to_vector(model_column_names<ContribEntries_>())},
+            {"symbol_contributions",
+             to_vector(model_column_names<SymbolContributions_>())},
             {"update_claim", to_vector(model_column_names<UpdateClaim_>())},
         };
 
@@ -478,14 +485,23 @@ namespace
 
     void sig_hash_known_value(R& r)
     {
-        // 已知值对照（该值进 unique_key 与库列，逐位不变）。
+        // 已知值对照（该值进 unique_key 与库列，逐位不变）。参考值是哈希
+        // 库自己对拼接后的拼写给出的 xxh3 结果（种子为零），按有符号 64
+        // 位重解释；与门面对同样的字节算出的值交叉核对。
         const std::vector<std::string> params = {"int", "char const*"};
         const std::int64_t             raw =
-            static_cast<std::int64_t>(cg::util::fnv1a64("int,char const*"));
+            static_cast<std::int64_t>(0xB62A414D1F699F77ULL);
         cg::test::check(
             r,
             cg::util::sig_hash_of(params) == raw,
-            "util sig_hash_of is fnv1a64 of the joined spelling");
+            "util sig_hash_of is xxh3 of the joined spelling");
+        const std::string_view joined = "int,char const*";
+        cg::test::check(
+            r,
+            static_cast<std::int64_t>(
+                cg::util::xxhash::hash64(std::as_bytes(std::span{joined})))
+                == raw,
+            "the hashing facade gives the pinned value for the same bytes");
         cg::test::check(
             r,
             cg::extract::sig_hash_of(params) == raw,
@@ -498,7 +514,7 @@ namespace
         cg::test::check(
             r,
             cg::util::sig_hash_of(empty)
-                == static_cast<std::int64_t>(cg::util::fnv1a64("")),
+                == static_cast<std::int64_t>(0x2D06800538D394C2ULL),
             "empty parameter list hashes the empty spelling");
     }
 

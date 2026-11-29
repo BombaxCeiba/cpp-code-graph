@@ -11,6 +11,7 @@ export module cg.db.schema;
 import std;
 import cg.util;
 import cg.util.platform;
+import cg.db.typeset;
 
 export namespace cg::db
 {
@@ -24,7 +25,7 @@ export namespace cg::db
      * 当前值不符的已存库在打开时直接拒绝，由 `ccg index --force` 重建
      * 文件；全新库由 ddl_statements 一步建成当前版本形态。
      */
-    inline constexpr int schema_version = 19;
+    inline constexpr int schema_version = 21;
 
     /** @brief 每次打开数据库时执行的 PRAGMA 清单。 */
     inline constexpr std::string_view open_pragmas[] = {
@@ -157,22 +158,22 @@ export namespace cg::db
         R"(CREATE TABLE type_hints (
     hint_id         INTEGER PRIMARY KEY,
     owner_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
-    var_name        TEXT    NOT NULL DEFAULT '',
+    var_id          INTEGER NOT NULL,
     file_id         INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     line            INTEGER NOT NULL,
     col             INTEGER NOT NULL,
-    type_set        TEXT    NOT NULL DEFAULT '[]',
+    type_set        BLOB    NOT NULL,
     source          INTEGER NOT NULL,
     confidence      INTEGER NOT NULL,
     fallback_reason TEXT    NOT NULL DEFAULT '',
     param_index     INTEGER NOT NULL DEFAULT -1,
     related_var     TEXT    NOT NULL DEFAULT '',
-    related_key     TEXT    NOT NULL DEFAULT '',
-    UNIQUE(owner_id, file_id, line, col, var_name, source)
+    related_key_id  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(owner_id, file_id, line, col, var_id, source)
 ))",
         "CREATE INDEX type_hints_owner ON type_hints(owner_id)",
         "CREATE INDEX type_hints_file ON type_hints(file_id)",
-        "CREATE INDEX type_hints_owner_var ON type_hints(owner_id, var_name)",
+        "CREATE INDEX type_hints_owner_var ON type_hints(owner_id, var_id)",
 
         R"(CREATE TABLE call_sites (
     site_id         INTEGER PRIMARY KEY,
@@ -265,17 +266,19 @@ export namespace cg::db
         "CREATE INDEX imports_module ON imports(module_id)",
 
         R"(CREATE TABLE analysis_slots (
-    owner_sym  TEXT    NOT NULL,
-    var_name   TEXT    NOT NULL,
-    type_set   TEXT    NOT NULL DEFAULT '[]',
-    confidence INTEGER NOT NULL,
-    source     INTEGER NOT NULL,
-    reason     TEXT    NOT NULL DEFAULT '',
-    truncated  INTEGER NOT NULL DEFAULT 0,
-    ver        INTEGER NOT NULL,
-    alias_src  TEXT    NOT NULL DEFAULT '',
-    ret_src    TEXT    NOT NULL DEFAULT '',
-    PRIMARY KEY (owner_sym, var_name)
+    owner_key_id   INTEGER NOT NULL,
+    var_id         INTEGER NOT NULL,
+    type_set       BLOB    NOT NULL,
+    confidence     INTEGER NOT NULL,
+    source         INTEGER NOT NULL,
+    reason         TEXT    NOT NULL DEFAULT '',
+    truncated      INTEGER NOT NULL DEFAULT 0,
+    ver            INTEGER NOT NULL,
+    alias_owner_id INTEGER NOT NULL DEFAULT 0,
+    alias_var_id   INTEGER NOT NULL DEFAULT 0,
+    ret_owner_id   INTEGER NOT NULL DEFAULT 0,
+    ret_var_id     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (owner_key_id, var_id)
 ) WITHOUT ROWID)",
 
         R"(CREATE TABLE pending_updates (
@@ -323,14 +326,21 @@ export namespace cg::db
     lease_until INTEGER NOT NULL
 ))",
 
-        R"(CREATE TABLE symbol_contributions (
-    sym_id     INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+        R"(CREATE TABLE contrib_entries (
+    entry_id   INTEGER PRIMARY KEY,
     file_id    INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     cmd_digest TEXT    NOT NULL,
-    PRIMARY KEY (sym_id, file_id, cmd_digest)
+    UNIQUE (file_id, cmd_digest)
+))",
+
+        R"(CREATE TABLE symbol_contributions (
+    sym_id   INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    entry_id INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    PRIMARY KEY (sym_id, entry_id)
 ) WITHOUT ROWID)",
         "CREATE INDEX symbol_contributions_entry ON symbol_contributions("
-        "file_id, cmd_digest)",
+        "entry_id, sym_id)",
     };
 
     /**
@@ -937,49 +947,60 @@ export namespace cg::db
      * @brief 一条类型线索行（schema v10）：某符号内某个变量/形参/返回槽的
      *        动态类型候选集（项目 record unique_key，排序）。
      *
-     * @internal source 与 confidence 是枚举整数；type_set 是 JSON 字符串
-     * 数组。owner_id 级联：符号被清除时线索随之消失。
+     * @internal source 与 confidence 是枚举整数。库里存的是编号：变量名
+     *           var_id 与关联键 related_key_id 是字符串表里的编号（关联键
+     *           0 表示没有），type_ids 是类型编号数组（升序、去重）。读出
+     *           的行同时带着变量名与关联键的文本形态（读取时连接字符串表
+     *           取出，两列恒填）；类型键的文本由消费方按需经
+     *           GraphStore::type_set_text 反查。owner_id 级联：符号被清除
+     *           时线索随之消失。
      */
     struct TypeHintRow
     {
-        std::int64_t id = 0;
-        SymId        owner_id = 0;
-        std::string  var_name; // "" = 匿名；"#ret" 返回槽；形参存其名字
-        FileId       file_id = 0;
-        int          line = 0;
-        int          col = 0;
-        std::string  type_set; // JSON 数组文本
-        int          source = 0;
-        int          confidence = 3;
-        std::string  fallback_reason;
-        int          param_index = -1;
-        std::string  related_var;
-        std::string  related_key;
+        std::int64_t        id = 0;
+        SymId               owner_id = 0;
+        StrId               var_id = 0;
+        std::string         var_name; // "" = 匿名；"#ret" 返回槽；形参存其名字
+        FileId              file_id = 0;
+        int                 line = 0;
+        int                 col = 0;
+        std::vector<TypeId> type_ids;
+        int                 source = 0;
+        int                 confidence = 3;
+        std::string         fallback_reason;
+        int                 param_index = -1;
+        std::string         related_var;
+        StrId               related_key_id = 0;
+        std::string         related_key;
     };
 
     /**
      * @brief TypeHints 查询行 -> TypeHintRow 的统一解包。
      *
-     * @internal hintId 只在含该列的查询里补填（装载路径不取 id，id 保持
-     * 默认 0）；列名相同而 select 集不同，故模板只做行类型推导。
+     * @internal 全部读取函数用同一份投影：线索表的全部列，外加连接字符串
+     *           表取出的变量名文本与关联键文本（两个结果列的别名是
+     *           hint_var_text 与 hint_rel_text）。模板只做行类型推导。
      */
     template <typename Row>
     [[nodiscard]]
     auto to_type_hint_row(const Row& row) -> TypeHintRow
     {
         TypeHintRow r;
+        r.id = static_cast<std::int64_t>(row.hintId);
         r.owner_id = static_cast<SymId>(row.ownerId);
-        r.var_name = std::string{row.varName};
+        r.var_id = static_cast<StrId>(row.varId);
+        r.var_name = row.hint_var_text.value_or(std::string_view{});
         r.file_id = static_cast<FileId>(row.fileId);
         r.line = static_cast<int>(row.line);
         r.col = static_cast<int>(row.col);
-        r.type_set = std::string{row.typeSet};
+        r.type_ids = decode_type_set({row.typeSet.data(), row.typeSet.size()});
         r.source = static_cast<int>(row.source);
         r.confidence = static_cast<int>(row.confidence);
         r.fallback_reason = std::string{row.fallbackReason};
         r.param_index = static_cast<int>(row.paramIndex);
         r.related_var = std::string{row.relatedVar};
-        r.related_key = std::string{row.relatedKey};
+        r.related_key_id = static_cast<StrId>(row.relatedKeyId);
+        r.related_key = row.hint_rel_text.value_or(std::string_view{});
         return r;
     }
 
@@ -1084,50 +1105,109 @@ export namespace cg::db
     }
 
     /**
+     * @brief 槽的稳定编号：属主的唯一键编号与变量名编号，两者都是字符串
+     *        表里的编号。
+     *
+     * @internal 属主编号直接取符号表里唯一键的编号（符号行被清除重建后
+     *           不变）；变量名编号在线索写入时驻留。全 0 表示"没有"（别名
+     *           源、返回源两列用它表示无源）。
+     */
+    struct SlotId
+    {
+        StrId owner = 0;
+        StrId var = 0;
+        bool  operator==(const SlotId& other) const = default;
+        auto  operator<=>(const SlotId& other) const = default;
+    };
+
+    /**
+     * @brief SlotId 的哈希：属主编号与变量名编号经 pair_hash 混合（两个
+     *        小整数只混合一次不够，见 pair_hash 的说明）。
+     *
+     * 调用运算符在 GCC 编译器下不承诺不抛出，原因见
+     * cg::util::is_gcc。
+     */
+    struct SlotIdHash
+    {
+        [[nodiscard]]
+        auto operator()(const SlotId& key) const noexcept(!cg::util::is_gcc)
+            -> std::size_t
+        {
+            return cg::util::pair_hash(
+                static_cast<std::size_t>(key.owner),
+                static_cast<std::size_t>(key.var));
+        }
+    };
+
+    /**
      * @brief analysis_slots 一行（schema v12）：全局传播固定点在槽
-     *        (owner_key, var_name) 上的终态。type_set 是排序 JSON 数组文本，
-     *        与 PropagatedHint.types 的物化形态逐字节一致。
+     *        （属主，变量名）上的终态。
+     *
+     * @internal id 是槽的稳定编号；type_ids 是类型编号数组（升序、去重）；
+     *           alias_src 与 ret_src 是上次运行解析出的别名源槽与返回值
+     *           传播源槽的编号（全 0 表示没有），下一轮增量据此检测源槽
+     *           的删除与漂移。
      */
     struct AnalysisSlotRow
     {
-        std::string owner_key;
-        std::string var_name;
-        std::string type_set;
-        int         confidence = 0;
-        int         source = 0;
-        std::string reason;
-        bool        truncated = false;
-        int         ver = 0;
-        std::string alias_src; // 上次运行解析的函数内别名源槽键（"" = 无）
-        std::string ret_src;   // 上次运行解析的返回值传播源槽键（"" = 无）
-        /**
-         * @brief 快照恢复形态的类型集区段（int32 arena 的 (off,len)）。
-         *
-         * @internal 仅快照恢复路径填充：type_set 保持空串、type_seg 有效，
-         *           语义与 JSON 文本形态恒等（同一类型域、id 序 == 字符串
-         *           序，区段 == 排序去重 id 集 == JSON 物化的串集）。SQL
-         *           读路径与写回载荷永不填充；需要 JSON 文本的消费点先经
-         *           type_seg 物化（闭包内重算槽的比对，量级极小）。
-         */
-        std::optional<std::pair<std::uint32_t, std::uint32_t>> type_seg;
+        SlotId              id;
+        std::vector<TypeId> type_ids;
+        int                 confidence = 0;
+        int                 source = 0;
+        std::string         reason;
+        bool                truncated = false;
+        int                 ver = 0;
+        SlotId              alias_src;
+        SlotId              ret_src;
     };
 
-    /** @brief analysis_slots 写载荷（string_view 在匹配 upsert
-     * 返回前保持有效）。
+    /**
+     * @brief analysis_slots 写载荷（编号数组视图在匹配 upsert 返回前保持
+     *        有效）。
+     *
+     * @internal type_ids 是类型编号数组，存储层编码成字节块再绑定。
      */
     struct AnalysisSlotWrite
     {
-        std::string_view owner_key;
-        std::string_view var_name;
-        std::string_view type_set;
-        int              confidence = 0;
-        int              source = 0;
-        std::string_view reason;
-        bool             truncated = false;
-        int              ver = 0;
-        std::string_view alias_src;
-        std::string_view ret_src;
+        SlotId                  id;
+        std::span<const TypeId> type_ids;
+        int                     confidence = 0;
+        int                     source = 0;
+        std::string_view        reason;
+        bool                    truncated = false;
+        int                     ver = 0;
+        SlotId                  alias_src;
+        SlotId                  ret_src;
     };
+
+    /**
+     * @brief 上一轮槽终态行按槽的稳定编号索引的映射：增量计划交进来的驻
+     *        留行集与装载出来的行集、跨提交驻留的行集用的都是这一种形态。
+     */
+    using SlotRowMap = std::unordered_map<SlotId, AnalysisSlotRow, SlotIdHash>;
+
+    /**
+     * @brief 写载荷对应的行：驻留行与整表读出来的行同形。
+     *
+     * @internal 类型集是载荷里编号数组的一份拷贝；快照区段不填（只有快
+     *           照恢复路径填它，写回载荷永远不带）。
+     */
+    [[nodiscard]]
+    inline auto to_analysis_slot_row(const AnalysisSlotWrite& w)
+        -> AnalysisSlotRow
+    {
+        AnalysisSlotRow r;
+        r.id = w.id;
+        r.type_ids.assign(w.type_ids.begin(), w.type_ids.end());
+        r.confidence = w.confidence;
+        r.source = w.source;
+        r.reason = w.reason;
+        r.truncated = w.truncated;
+        r.ver = w.ver;
+        r.alias_src = w.alias_src;
+        r.ret_src = w.ret_src;
+        return r;
+    }
 
     /**
      * @brief passthrough_wrappers 一行（schema v13，槽位基础设施）：透传包装
@@ -1219,38 +1299,44 @@ export namespace cg::db
      *        边见证）：该文件即将被 purge/erase 的行里，增量种子构造还需要
      *        的旧信息。
      *
-     * @internal slots = 该文件 type_hints 行涉及的全部 (owner_key, var_name)
-     *           槽键（行删除即槽输入变化，槽可能属于干净文件——字段槽的
-     *           行按使用点落在使用方文件里）；callee_keys = 该文件
-     *           call_sites 行上次解析出的被调用者键（站点删除使"实参→
-     *           形参"边失效，形参槽可能属于干净符号）；doomed_keys = 该
-     *           文件即将删除的符号 unique_key（外部干净站点按 callee_key
-     *           文本回指它们的扇入判定）。
+     * @internal slots = 该文件 type_hints 行涉及的全部槽的稳定编号（行
+     *           删除即槽输入变化，槽可能属于干净文件——字段槽的行按使用
+     *           点落在使用方文件里）；callee_keys = 该文件 call_sites 行
+     *           上次解析出的被调用者键（站点删除使"实参→形参"边失效，
+     *           形参槽可能属于干净符号）；doomed_keys = 该文件即将删除
+     *           的符号 unique_key（外部干净站点按 callee_key 文本回指
+     *           它们的扇入判定）。
      */
     struct PurgeCapture
     {
-        std::vector<std::pair<std::string, std::string>> slots;
-        std::vector<std::string>                         callee_keys;
-        std::vector<std::string>                         doomed_keys;
+        std::vector<SlotId>      slots;
+        std::vector<std::string> callee_keys;
+        std::vector<std::string> doomed_keys;
         /** @brief 即将删除符号的非限定名（`fn` 消费者的保守匹配面）。 */
         std::vector<std::string> doomed_names;
     };
 
-    /** @brief type_hints 写载荷。 */
+    /**
+     * @brief type_hints 写载荷。
+     *
+     * @internal 变量名与关联键仍是文本，由存储层驻留成编号（关联键为空
+     *           时记 0）；type_keys 是类型键文本，存储层逐个驻留成编号并
+     *           编码成字节块（先后无关：编码前会按编号升序排好并去重）。
+     */
     struct TypeHintWrite
     {
-        SymId            owner_id = 0;
-        std::string_view var_name;
-        FileId           file_id = 0;
-        int              line = 0;
-        int              col = 0;
-        std::string_view type_set;
-        int              source = 0;
-        int              confidence = 3;
-        std::string_view fallback_reason;
-        int              param_index = -1;
-        std::string_view related_var;
-        std::string_view related_key;
+        SymId                        owner_id = 0;
+        std::string_view             var_name;
+        FileId                       file_id = 0;
+        int                          line = 0;
+        int                          col = 0;
+        std::span<const std::string> type_keys;
+        int                          source = 0;
+        int                          confidence = 3;
+        std::string_view             fallback_reason;
+        int                          param_index = -1;
+        std::string_view             related_var;
+        std::string_view             related_key;
     };
 
     /** @brief call_sites 写载荷（插入时未解析；resolution 由分析回填）。 */

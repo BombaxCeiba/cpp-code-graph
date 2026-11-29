@@ -257,7 +257,7 @@ export namespace cg::extract
          * 缓存需要按文件份额回放/记录，两侧计数才能在缓存开关下一致。
          * 键为规范化文件路径，值为 (external, operator)。
          */
-        std::unordered_map<std::string, std::pair<std::int64_t, std::int64_t>>
+        cg::util::StringMap<std::pair<std::int64_t, std::int64_t>>
             dropped_by_file;
         /**
          * @brief 与 symbols 平行的「发射区」标注（仅头缓存开启时填充）。
@@ -285,15 +285,15 @@ export namespace cg::extract
      */
     struct HeadPartition
     {
-        std::string                file; // 归属文件（规范化路径）
-        std::vector<SymbolRec>     symbols;
+        std::string            file; // 归属文件（规范化路径）
+        std::vector<SymbolRec> symbols;
         /** @brief 与 symbols 平行的发射区标注（TuExtract.symbol_regions
          *         的分区切片；缓存回放后再记录时保持原发射区）。 */
-        std::vector<std::string>   symbol_regions;
-        std::vector<EdgeRec>       edges;
-        std::vector<IncludeRec>    includes;
-        std::int64_t               external_dropped = 0;
-        std::int64_t               operator_dropped = 0;
+        std::vector<std::string> symbol_regions;
+        std::vector<EdgeRec>     edges;
+        std::vector<IncludeRec>  includes;
+        std::int64_t             external_dropped = 0;
+        std::int64_t             operator_dropped = 0;
     };
 
     /**
@@ -320,8 +320,8 @@ export namespace cg::extract
     };
 
     /**
-     * @brief 签名哈希：对规范参数列表（拼写以 ',' 连接）做 FNV-1a64 后的
-     *        有符号 64 位重解释。
+     * @brief 签名哈希：对规范参数列表（拼写以 ',' 连接）做 xxh3（64 位，
+     *        种子为零）后的有符号 64 位重解释。
      *
      * 实现已收编至 cg::util::sig_hash_of（该值进 unique_key 与库列，全仓
      * 单一实现逐位不变）；本名是 extract 层的既有导出面，转发保持调用点

@@ -12,11 +12,15 @@
  * 截断另有槽级 truncated_here 观测并随拷贝路径传染（定义与边界见
  * propagate_detail::HintSlot）。
  *
- * 求值形态（semi-naive）：类型集 intern 成按字典序赋号的小整数
- * （整数序 == 字符串序，排序/去重/截断与字符串形态逐字节等价），
- * 轮内四阶段（函数内别名 / 实参→形参 / 出参写回 / 返回值→调用点）
- * 保持全扫版的阶段与扫描顺序，用脏
- * 队列只处理"自上次处理后输入有变化"的槽/站点；被跳过的访问是可
+ * 求值形态（semi-naive）：类型集是类型编号数组——编号是类型键文本在
+ * 字符串表里的编号（按入库先后分配，稳定不变），数组按编号升序；排序、
+ * 去重与集合并集都在编号上进行。"留字典序名次靠前的"截断规则与对外
+ * 的文本输出顺序靠每轮在内存里排出来的名次（见 cg.analysis.typeorder），
+ * 名次不进数据库也不进任何缓存。槽的稳定身份是属主唯一键的编号加变量
+ * 名的编号（cg::db::SlotId）：写库、写快照、查上一轮结果都用它；内存
+ * 里判等仍用符号行号加变量名编号（SlotKey）。轮内四阶段（函数内别名 /
+ * 实参→形参 / 出参写回 / 返回值→调用点）保持全扫版的阶段与扫描顺序，
+ * 用脏队列只处理"自上次处理后输入有变化"的槽/站点；被跳过的访问是可
  * 证明的 no-op，固定点与全扫版一致。
  */
 module;
@@ -32,44 +36,64 @@ import cg.util.platform;
 import cg.analysis.model;
 import cg.analysis.points_to;
 import cg.analysis.snapshot;
+import cg.analysis.typeorder;
 import cg.db;
 
 export namespace cg::analysis
 {
 
-    /** @brief 传播后的一个线索槽。 */
+    /**
+     * @brief 传播后的一个线索槽。
+     *
+     * @internal owner_key、var_name、types 三个文本字段是对外形态（调用
+     *           点表仍是文本，按文本查槽；types 按文本字典序排好）；id 与
+     *           type_ids 是落库形态（稳定编号；type_ids 按编号升序）。
+     */
     struct PropagatedHint
     {
-        std::string              owner_key;
-        std::string              var_name;
+        std::string owner_key;
+        std::string var_name;
+        /** @brief 槽的稳定编号：属主唯一键的编号加变量名的编号。 */
+        cg::db::SlotId           id;
         std::vector<std::string> types;
-        std::vector<std::string> static_types;
-        Confidence               confidence = Confidence::Fallback;
-        HintSource               source = HintSource::Declared;
-        std::string              reason;
+        /** @brief 类型编号数组（升序、去重），槽终态表类型集列的原样。 */
+        std::vector<cg::db::TypeId> type_ids;
+        std::vector<std::string>    static_types;
+        Confidence                  confidence = Confidence::Fallback;
+        HintSource                  source = HintSource::Declared;
+        std::string                 reason;
         /** @brief 槽级截断观测的透出（三要素定义见
          *         propagate_detail::HintSlot::truncated_here）。 */
         bool truncated_here = false;
         /**
-         * @brief 本次运行解析出的函数内别名源槽键（"" = 无别名边）。
-         * @internal 落 analysis_slots.alias_src：下一轮增量据此检测
-         *           "源槽漂移/消失"（删除传播的见证）。
+         * @brief 本次运行解析出的函数内别名源槽（全 0 表示没有别名边）。
+         * @internal 落 analysis_slots 的两个源槽编号列：下一轮增量据此
+         *           检测"源槽漂移/消失"（删除传播的见证）。
          */
-        std::string alias_src;
-        /** @brief 同上，返回值传播源槽键（analysis_slots.ret_src）。 */
-        std::string ret_src;
+        cg::db::SlotId alias_src;
+        /** @brief 同上，返回值传播源槽（analysis_slots 的另两个编号列）。 */
+        cg::db::SlotId ret_src;
         /**
          * @brief 本槽终态是否为增量 warm 原值直通（未进脏闭包重算）。
-         * @internal 写回侧消费契约：true 时 type_set/confidence/source/
-         *           reason/truncated/alias_src/ret_src 八列与 analysis_slots
-         *           既有行恒等，写回可跳过 json 物化与逐列比对直接免写。
-         *           恒等论证：前五列由 warm 回填直拷或经保序 intern 往返
-         *           （warm.type_set 是本管线 json_string_array(排序串集)
-         *           写入的规范形态，parse 后重物化恒等）；alias_src/ret_src
-         *           由增量种子段的漂移检查背书（src 键漂移恒种子进闭包，
-         *           闭包外必与 warm 行相等）。全量路径恒 false，行为不变。
+         * @internal 写回侧消费契约：true 时 type_ids/confidence/source/
+         *           reason/truncated/alias_src/ret_src 各列与 analysis_slots
+         *           既有行恒等，写回可跳过逐列比对直接免写。
+         *           恒等论证：前五列由 warm 回填直拷（type_ids 是上一轮
+         *           落库的编号数组原样，写回时编码出的字节块与库里的
+         *           字节块逐字节相同）；alias_src/ret_src 由增量种子段的
+         *           漂移检查背书（源槽编号漂移恒种子进闭包，闭包外必与
+         *           warm 行相等）。全量路径恒 false，行为不变。
          */
         bool from_warm = false;
+        /**
+         * @brief 本槽终态与上一轮结果逐列相等（写回可跳过逐列比对）。
+         * @internal 比较在收尾做：本轮值的类型集编号数组、置信度、来源、
+         *           原因、截断标记、别名源、返回源与槽记录里的上一轮结果
+         *           逐列比。驻留与整表读两条路径的上一轮结果装载时也进
+         *           了记录，所以三种来源同一处比较。没有上一轮结果的槽
+         *           恒为假。
+         */
+        bool unchanged = false;
     };
 
     /** @brief 传播后的一个调用点。 */
@@ -158,7 +182,7 @@ export namespace cg::analysis
          */
         std::array<std::vector<std::uint32_t>, 5> site_buckets;
         /**
-         * @brief 分段计时（微秒）：装载（表读入+warm+类型 intern）、边静态
+         * @brief 分段计时（微秒）：装载（表读入+warm+类型表）、边静态
          *        预解析、增量闭包/warm 回填、传播四阶段、终态物化。
          * @internal 传播段归因观测面：写入 meta（analysis_prop_*_us），
          *           `ccg stats` 读取；用于校准装载列裁剪/槽键整数化/类型集
@@ -209,11 +233,11 @@ export namespace cg::analysis
          * @brief 装载段细分计时（微秒）：符号投影装载与解析索引构建 /
          *        hints 行装载与槽构建（含 oracle 收敛）/ call_sites 行装载
          *        与站点构建（含文件路径解析）/ 槽索引与别名辅助表构建 /
-         *        增量 warm 行装载 / 类型串 intern 与回填。
+         *        增量 warm 行装载 / 类型表构建与回填。
          * @internal 装载段逐件归因的细粒度观测面（与 load_us 同口径细分，
          *           六段之和 == load_us）：六段分别对应装载列裁剪（sites 行
          *           流与文件路径解析）、槽键整数化（槽构建与索引段）与类型
-         *           集 arena 化（intern 段）各性能件的收益落点，写入 meta
+         *           集 arena 化（intern 计时段）各性能件的收益落点，写入 meta
          *           （analysis_prop_load_symbols_us 等，`ccg stats` 读取）。
          */
         std::int64_t load_symbols_us = 0;
@@ -281,15 +305,21 @@ export namespace cg::analysis
      *           与 face 声明面）——旧库槽终态缺失别名边、补采行与接口
      *           键值，必须整体重算。iid 行的派生闭包展开在真库实测触
      *           发未定位崩溃后整体熔断（见行流段的熔断注释）。
+     *           ver=9：槽终态表的键从文本（属主键、变量名、拼接的源槽
+     *           键）换成字符串表编号，类型集从"本轮字典序名次编号"换成
+     *           字符串表里的稳定编号——旧库槽终态的编号含义不同，必须整
+     *           体重算。
      */
-    inline constexpr int analysis_slots_ver = 8;
+    inline constexpr int analysis_slots_ver = 9;
 
     /**
      * @brief 增量计划：调用方装配的脏集与旧边见证 + 运行后的判定。
      *
      * @internal 调用方（dispatch_commit）填输入侧；run() 填 degraded/closure
-     *           并把装载的 warm 行留在 warm 成员里供槽表 diff 写回。任何
-     *           资格检查失败（ver 失配、warm 缺行、闭包超预算）都只把
+     *           与各观测值。上一轮结果不论来自驻留、快照还是整表读，都落
+     *           进每条槽的记录，写回比较在传播收尾完成；整表读出的行集留
+     *           在 warm 成员里，只给驻留接管与消失槽的删除扫描用。任何资
+     *           格检查失败（ver 失配、warm 缺行、闭包超预算）都只把
      *           degraded 置位——run() 随即按与全量完全相同的路径执行，
      *           语义零分叉（fold_dups → force_all 同范式）。
      */
@@ -301,9 +331,9 @@ export namespace cg::analysis
         const std::unordered_set<cg::db::FileId>* dirty_files = nullptr;
         /** @brief 脏文件被删站点的旧被调用者键（capture_analysis_purge）。 */
         const std::vector<std::string>* prev_callee_keys = nullptr;
-        /** @brief 脏文件被删线索行涉及的旧槽键 (owner_key, var_name)。 */
-        const std::vector<std::pair<std::string, std::string>>* prev_slots =
-            nullptr;
+        /** @brief 脏文件被删线索行涉及的旧槽（槽的稳定编号；由
+         *         capture_analysis_purge 捕获）。 */
+        const std::vector<cg::db::SlotId>* prev_slots = nullptr;
         /** @brief 脏文件已删除符号的 unique_key（外部扇入站点的旧指向）。 */
         const std::vector<std::string>* doomed_keys = nullptr;
         /** @brief 脏文件已删除符号的非限定名（`fn` 消费者的保守匹配面）。 */
@@ -325,55 +355,62 @@ export namespace cg::analysis
          *           租约——claim 快照的持有者变化即弃）。nullptr = 无驻留，
          *           自行全表读（既有路径）。
          */
-        const std::unordered_map<std::string, cg::db::AnalysisSlotRow>*
-            warm_preloaded = nullptr;
+        const cg::db::SlotRowMap* warm_preloaded = nullptr;
         /**
          * @brief 本批 warm 的实际来源视图（run 填）：驻留命中时指向
          *        warm_preloaded，否则指向内部 warm 成员。
-         * @internal 写回 diff 与增量删除消费它（代替直接读 warm 成员——
-         *           两条装载路径下都指向本批权威行集）。
+         * @internal 收尾的驻留接管与消失槽的删除扫描消费它（代替直接读
+         *           warm 成员——两条装载路径下都指向本批权威行集）。
          */
-        const std::unordered_map<std::string, cg::db::AnalysisSlotRow>*
-            warm_loaded = nullptr;
+        const cg::db::SlotRowMap* warm_loaded = nullptr;
         /**
          * @brief 本批 warm 是否来自快照恢复（run 填；写侧消费）。
-         * @internal 快照形态的行带 type_seg 区段引用且 type_set 未物化，
-         *           驻留协议以 SQL 行形态为唯一语汇——写侧据此禁用驻留
-         *           接管（否则跨批 type_seg 引用悬空），跨批由快照路径
-         *           自持。
+         * @internal 快照路径的上一轮结果在每条槽记录里，不物化成 SQL 形
+         *           态的行集（warm_loaded 为空）；驻留协议以 SQL 行形态为
+         *           唯一语汇——写侧据此禁用驻留接管，消失槽的删除改走
+         *           snap_vanished。
          */
         bool warm_from_snap = false;
         /**
-         * @brief 装载成功的 warm 行（键 = owner 0x1F 分隔的 var）；写回 diff
-         * 的基准。
+         * @brief 装载成功的 warm 行（键 = 槽的稳定编号）；供收尾的驻留
+         *        接管与消失槽的删除扫描使用（写回比较在传播收尾做，基准
+         *        是槽记录里的上一轮结果，不读这组行）。
          * @internal 仅无驻留路径填充；有驻留时本成员保持空，消费经
          *           warm_loaded。
          */
-        std::unordered_map<std::string, cg::db::AnalysisSlotRow> warm;
+        cg::db::SlotRowMap warm;
         // ---- 快照恢复（读侧）与快照落盘（写侧）：均由 dispatch_commit
         // 装配；失败/未装配不影响增量资格——快照是装载优化，资格判定
         // （ver/warm-empty/闭包预算）与其正交。----
         /**
-         * @brief 快照恢复请求（nullptr = 不尝试；路径与库内 snapshot_seq
-         *        当前值由调用方装配）。
-         * @internal hierarchy_changed 时调用方不装（extends 边变化使
+         * @brief 快照恢复请求（nullptr = 不尝试；路径与库里记着的哈希、
+         *        字节数由调用方装配）。
+         * @internal 调用方只在文件库且库里有哈希键时装；装了之后由 run
+         *           里的 try_restore_snapshot 逐项判定——非增量批与
+         *           hierarchy_changed 的批不尝试（extends 边变化使
          *           out_param_this 槽的装载期派生展开过时，必须全量装载）。
          */
         const snap::RestoreRequest* snap_request = nullptr;
         /**
          * @brief 快照装配目标（nullptr = 本批不落盘；run 在装载段收尾与
-         *        finalize 各拍一次平面态，序列化与写盘由调用方在事务提交
-         *        成功后完成）。
+         *        finalize 各合成一次；序列化与整体哈希由调用方在写回事
+         *        务内完成，落盘在事务提交成功之后——先库后快照）。
          */
         snap::SnapshotData* snap_dump = nullptr;
         /** @brief 快照恢复观测（run 填；miss 时 hit 为假、原因入串）。 */
         bool         snap_hit = false;
         std::string  snap_miss_reason;
         std::int64_t snap_restore_us = 0;
-        /** @brief 指纹比对出的脏文件数（快照写后库行变化过的文件）。 */
+        /** @brief 指纹对称差报出的脏文件数（快照写后库指纹变化过的文件）。 */
         std::size_t snap_dirty_files = 0;
         /** @brief 快照恢复后剔除重建的槽数（半脏/符号消失槽）。 */
         std::size_t snap_rebuilt_slots = 0;
+        /**
+         * @brief 快照里有、本批结果里没有的槽（run 填；仅快照路径）。
+         * @internal 写回按它删除槽终态表里的行，代替"上一轮行集里有、
+         *           本批结果里没有"的那一遍扫描。
+         */
+        std::vector<cg::db::SlotId> snap_vanished;
     };
 
     namespace propagate_detail
@@ -403,6 +440,30 @@ export namespace cg::analysis
                 const auto it = by_id_.find(id);
                 return it == by_id_.end() ? std::string{}
                                           : it->second->unique_key;
+            }
+
+            /**
+             * @brief 符号唯一键的文本视图，直接指向符号投影行内的串。
+             *
+             * @internal 投影整轮都在且不搬移，视图零拷贝且全程有效；未知
+             *           id 给空视图。槽的属主键文本一律经它取，不落堆。
+             */
+            [[nodiscard]]
+            auto key_view_of(std::int64_t id) const -> std::string_view
+            {
+                const auto it = by_id_.find(id);
+                return it == by_id_.end()
+                           ? std::string_view{}
+                           : std::string_view{it->second->unique_key};
+            }
+
+            /** @brief 符号唯一键的字符串表编号（稳定身份；未知 id 返回
+             *          0）。 */
+            [[nodiscard]]
+            auto key_id_of(std::int64_t id) const -> cg::db::StrId
+            {
+                const auto it = by_id_.find(id);
+                return it == by_id_.end() ? 0 : it->second->key_id;
             }
 
             /** @brief 符号所在文件（增量脏集判定；未知 id 返回 nullopt）。 */
@@ -548,15 +609,8 @@ export namespace cg::analysis
         private:
             std::unordered_map<std::int64_t, const cg::db::IndexRow*> by_id_;
             // 透明哈希：by_key(string_view) 的热路径直查免临时键拷贝。
-            std::unordered_map<
-                std::string,
-                std::int64_t,
-                cg::util::string_hash,
-                std::equal_to<>>
-                by_key_;
-            std::
-                unordered_map<std::string, std::vector<const cg::db::IndexRow*>>
-                    by_name_;
+            cg::util::StringMap<std::int64_t>                         by_key_;
+            cg::util::StringMap<std::vector<const cg::db::IndexRow*>> by_name_;
         };
 
         /**
@@ -585,32 +639,25 @@ export namespace cg::analysis
         {
             std::vector<std::int32_t> buf;
             /**
-             * @brief 区段驻留表：内容哈希 -> (off,len) 链。
-             * @internal 全量重建点与分代压缩同步（压缩重建后旧行全部作废）。
+             * @brief 从快照整块拷进来的前缀长度：分代压缩只整理它后面
+             *        追加的部分，前缀原样保留。
+             *
+             * @internal 槽记录里的初始集与上一轮结果区段都落在前缀里，前
+             *           缀不动它们的引用就不用改；前缀里被剔除槽留下的死
+             *           区以快照的区段数组大小为上界，写出时合成会去重。
+             */
+            std::size_t pinned = 0;
+            /**
+             * @brief 区段驻留表：区段内容的 xxh3 哈希 -> (off,len) 链。
+             *
+             * @internal 哈希一次算完：区段是连续的 4 字节整数，整块当作字节
+             *           串喂入，种子为零。全量重建点与分代压缩同步（压缩重
+             *           建后旧行全部作废）。
              */
             std::unordered_map<
                 std::uint64_t,
                 std::vector<std::pair<std::uint32_t, std::uint32_t>>>
                 dedup;
-
-            /** @brief 区段内容的折叠哈希（splitmix64 逐元素终混 + 长度收口）。
-             */
-            [[nodiscard]]
-            static auto span_hash(std::span<const std::int32_t> ids)
-                -> std::uint64_t
-            {
-                std::uint64_t z =
-                    0x9e3779b97f4a7c15ULL
-                    ^ (static_cast<std::uint64_t>(ids.size()) << 32);
-                for (const std::int32_t t : ids)
-                {
-                    z ^= static_cast<std::uint64_t>(
-                        static_cast<std::uint32_t>(t));
-                    z *= 0xff51afd7ed558ccdULL;
-                    z ^= z >> 33;
-                }
-                return z;
-            }
 
             /** @brief 尾追加一段 id（返回新段 offset；不查驻留表）。 */
             [[nodiscard]]
@@ -634,7 +681,8 @@ export namespace cg::analysis
                 {
                     return {0, 0};
                 }
-                const std::uint64_t h = span_hash(ids);
+                const std::uint64_t h =
+                    cg::util::xxhash::hash64(std::as_bytes(ids));
                 if (const auto it = dedup.find(h); it != dedup.end())
                 {
                     for (const auto& [off, len] : it->second)
@@ -655,6 +703,32 @@ export namespace cg::analysis
                     off,
                     static_cast<std::uint32_t>(ids.size()));
                 return {off, static_cast<std::uint32_t>(ids.size())};
+            }
+
+            /**
+             * @brief 把 arena 里已有的一个区段登记进驻留表（空段不登记；
+             *        同一段只登记一次）。
+             *
+             * @internal 快照恢复的区段不是经 append_dedup 追加的，驻留表
+             *           要按区段补登记，之后的并集才能复用它们。
+             */
+            void register_segment(std::uint32_t off, std::uint32_t len)
+            {
+                if (len == 0)
+                {
+                    return;
+                }
+                const std::uint64_t h =
+                    cg::util::xxhash::hash64(std::as_bytes(view(off, len)));
+                auto& chain = dedup[h];
+                for (const auto& [o, l] : chain)
+                {
+                    if (o == off && l == len)
+                    {
+                        return;
+                    }
+                }
+                chain.emplace_back(off, len);
             }
 
             /** @brief 区段视图（只读；buf 任何变更后需重取）。 */
@@ -859,142 +933,236 @@ export namespace cg::analysis
             }
         };
 
+        /**
+         * @brief 文本区：分块追加、地址稳定的字节区（原因、关联变量、关
+         *        联键等槽侧文本都住在这里）。
+         *
+         * @internal 快照的文本段整块拷进第一块；行流新建的槽与传播期改
+         *           写的原因往后追加。块一旦分配不再搬移，先前交出去的
+         *           视图全程有效；一条文本不跨块。块等大，所以一段文本
+         *           有一个"虚拟偏移"（块号乘块大小加块内位置），记录里的
+         *           文本引用用的就是它，装入的文本段偏移从零起、原样可用。
+         */
+        class TextArena
+        {
+        public:
+            /** @brief 一块的大小（字节）；快照文本段更大时按它的大小开。 */
+            static constexpr std::size_t chunk_bytes = 1U << 20;
+
+            TextArena() { new_chunk(); }
+
+            /** @brief 追加一段文本，返回指向它的视图。 */
+            [[nodiscard]]
+            auto add(std::string_view s) -> std::string_view
+            {
+                if (used_ + s.size() > chunk_size_)
+                {
+                    new_chunk();
+                }
+                char* const dst = chunks_.back().get() + used_;
+                if (!s.empty())
+                {
+                    std::memcpy(dst, s.data(), s.size());
+                }
+                used_ += s.size();
+                return {dst, s.size()};
+            }
+
+            /** @brief 整块装入一段字节（快照的文本段），成为第一块。 */
+            void load(std::string_view bytes)
+            {
+                chunks_.clear();
+                chunk_size_ = std::max(chunk_bytes, bytes.size());
+                new_chunk();
+                if (!bytes.empty())
+                {
+                    std::memcpy(
+                        chunks_.back().get(),
+                        bytes.data(),
+                        bytes.size());
+                }
+                used_ = bytes.size();
+            }
+
+            /** @brief 虚拟偏移处的视图。 */
+            [[nodiscard]]
+            auto at(std::uint32_t off, std::uint32_t len) const
+                -> std::string_view
+            {
+                const std::size_t k = off / chunk_size_;
+                return {chunks_[k].get() + (off % chunk_size_), len};
+            }
+
+            /** @brief 本区里一段视图的虚拟偏移与长度（写出快照用）。 */
+            [[nodiscard]]
+            auto ref(std::string_view v) const
+                -> std::pair<std::uint32_t, std::uint32_t>
+            {
+                for (std::size_t k = 0; k < chunks_.size(); ++k)
+                {
+                    const char* const base = chunks_[k].get();
+                    if (v.data() >= base && v.data() < base + chunk_size_)
+                    {
+                        return {
+                            static_cast<std::uint32_t>(
+                                k * chunk_size_
+                                + static_cast<std::size_t>(v.data() - base)),
+                            static_cast<std::uint32_t>(v.size())};
+                    }
+                }
+                return {0, 0};
+            }
+
+        private:
+            void new_chunk()
+            {
+                chunks_.push_back(
+                    std::make_unique_for_overwrite<char[]>(chunk_size_));
+                used_ = 0;
+            }
+
+            std::vector<std::unique_ptr<char[]>> chunks_;
+            std::size_t                          chunk_size_ = chunk_bytes;
+            std::size_t                          used_ = 0;
+        };
+
         struct HintSlot
         {
-            std::string owner_key;
-            std::string var_name;
             /**
-             * @brief 槽键整数分量：owner 规范 id 与 var intern id。
-             * @internal 随槽首见与字符串字段同步填充（见 SlotKey 的等价性
-             *           论证）；仅供内存索引（槽索引/形参表/增量种子）使用，
-             *           导出面消费字符串字段不变。
+             * @brief 槽的完整记录：身份、初始值、上一轮结果。
+             *
+             * @internal 与快照文件里的记录同构；保留槽从映射平凡拷贝而
+             *           来，行流新建的槽按行填。装载之后初始值只读；上一
+             *           结果只在"写回比较"与"闭包外槽直接取用"两处被读，
+             *           传播期从不改写其内容（分代压缩会搬动快照前缀之外
+             *           的区段并随之改写位置引用；前缀里的区段原样保留）。
+             */
+            snap::SlotRec rec;
+            /**
+             * @brief 槽键整数分量：owner 规范 id（随符号投影每轮重解析）。
+             * @internal 仅供内存索引（槽索引/形参表/增量种子）使用；变量
+             *           名编号取 rec.var_id（字符串表里的编号，稳定）。
              */
             std::int64_t owner_id = 0;
-            std::int32_t var_id = 0;
+            /** @brief 属主唯一键文本，指向符号投影行内的串（零拷贝）。 */
+            std::string_view owner_key;
+            /** @brief 变量名文本，指向 var 域登记表的键（节点不搬移，整轮
+             *          有效）。 */
+            std::string_view var_name;
+            /** @brief 关联变量与关联键文本，指向文本区。 */
+            std::string_view related_var;
+            std::string_view related_key;
             /**
-             * @brief 槽类型集的区段表示：类型集 arena 的 (offset,len)。
-             * @internal 槽不再各自持有堆块（槽各一个 vector 的分配/释放常数
-             *           与写入时整体 sort 的常数一并消除）。区段内容是有序去重
-             *           的 intern id（按类型串字典序赋号，整数比较与字符串比较
-             *           同序——排序、去重与 MAX_TYPES 截断保留的子集和字符串
-             *           形态逐字节一致；id 0 保留给空串，批内空串参与计数与截
-             *           断前缀，写入侧跳过，与字符串形态的 `if (t.empty())
-             *           continue` 对齐）。装载期先在字符串暂存上跑 oracle，最终
-             *           统一 intern 落 arena（见 run() 内类型表与 add_types）。
+             * @brief 本槽带上一轮结果（保留槽恒真；行流新建的槽只有对
+             *        应一条被剔除记录时为真）。
+             * @internal 增量覆盖检查用它：非脏槽没有上一轮结果就不可重
+             *           建，整体降级全量。
              */
-            std::uint32_t            type_off = 0;
-            std::uint32_t            type_len = 0;
-            std::vector<std::string> static_types;
-            Confidence               confidence = Confidence::Fallback;
-            HintSource               source = HintSource::Declared;
-            std::string              reason;
-            std::string              related_var;
-            std::string              related_key;
-            int                      param_index = -1;
+            bool has_warm = false;
+            /**
+             * @brief 本轮类型集区段：类型集 arena 的 (offset,len)。
+             * @internal 区段内容是有序去重的类型编号（编号是类型键文本在
+             *           字符串表里的编号，按入库先后分配、稳定不变；区段
+             *           按编号升序——排序、去重与集合并归并都在编号上进
+             *           行；"留字典序名次靠前的"截断与对外的文本输出顺序
+             *           靠本轮类型表的名次，见 cg.analysis.typeorder。空类
+             *           型串的编号 0 保留：批内空串参与计数与截断名额，写
+             *           入侧跳过）。闭包内槽从初始值起算，闭包外槽从上一
+             *           轮结果起算。
+             */
+            std::uint32_t type_off = 0;
+            std::uint32_t type_len = 0;
+            Confidence    confidence = Confidence::Fallback;
+            HintSource    source = HintSource::Declared;
+            /** @brief 本轮原因（文本区视图；改写等于追加新文本再改指向）。 */
+            std::string_view reason;
             /**
              * @brief 槽级类型集截断观测（MAX_TYPES）。
              * @internal 三要素——定义：本槽类型集写入时被 MAX_TYPES 截断
              *           （函数内别名拷贝与实参→形参传播两处 resize 点置位），
-             *           或经拷贝路径从已标记源槽传染（函数内别名、实参→
-             *           形参传播的 caller 槽与 arg_call_keys 解析的返回槽、
-             *           返回值→调用点槽）；
+             *           或经拷贝路径从已标记源槽传染；
              *           soundness 边界：只置位不复位，标记是过近似——被截断
              *           丢弃的类型可能已由其它路径补齐时仍标记（宁可多报不
-             *           完整、不漏报），collect
-             * 直收的实参类型（site.arg_types） 无槽载体，只能靠实参→形参
-             * 传播的截断点本身覆盖、无法经槽传染； fallback 清单：独立
-             * bool，绝不写进 reason（final 阶段 会被 multiple_reason
-             * 整串覆盖），经 PropagatedHint 与
-             * PropagatedSite::slot_type_truncated 透出，由 dispatch 主路径追加
-             * ";slot_type_truncated" 后缀（非空才加分号）。
+             *           完整、不漏报）；fallback 清单：独立 bool，绝不写进
+             *           reason（final 阶段会被 multiple_reason 整串覆盖），
+             *           经 PropagatedHint 与 PropagatedSite 的截断位透出，
+             *           由 dispatch 主路径追加
+             *           ";slot_type_truncated" 后缀（非空才加分号）。
              */
             bool truncated_here = false;
-            /**
-             * @brief 本槽存在 OutParamFlow 行（取址实参回填的行存在性门槛）。
-             * @internal 定义：装载期任一 source=OutParamFlow 的行命中本槽即置
-             *           位（与槽置信度/来源标签的到达顺序无关）；消费方：全局传播的
-             *           出参回填把它当唯一库内/外门槛（库外实现的函数无行，
-             *           天然不回填）。
-             */
-            bool has_outparam_flow = false;
+
+            /** @brief 槽带 OutParamFlow 行（取址实参回填的行存在性门槛；
+             *           定义与消费方见 rec.init_flags 的说明）。 */
+            [[nodiscard]]
+            auto has_outparam_flow() const noexcept -> bool
+            {
+                return (rec.init_flags & snap::init_flags::has_outparam_flow)
+                       != 0;
+            }
+
+            /** @brief 置位 OutParamFlow 行标记。 */
+            void set_outparam_flow() noexcept
+            {
+                rec.init_flags |= snap::init_flags::has_outparam_flow;
+            }
+
+            /** @brief 槽带派生闭包种子行（out_param_this 与 iid 锁两形态）。 */
+            [[nodiscard]]
+            auto derived_seed() const noexcept -> bool
+            {
+                return (rec.init_flags & snap::init_flags::derived_seed) != 0;
+            }
+
+            /** @brief 置位派生种子标记。 */
+            void set_derived_seed() noexcept
+            {
+                rec.init_flags |= snap::init_flags::derived_seed;
+            }
         };
 
-        [[nodiscard]]
-        inline auto hint_slot_key(std::string_view owner, std::string_view var)
-            -> std::string
-        {
-            return cg::util::compose_key(owner, var);
-        }
-
         /**
-         * @brief 槽键的整数形态：owner 规范 id × var 域 intern id。
+         * @brief 槽在内存里的键：owner 规范符号行号 × 变量名编号。
          *
-         * @internal 与字符串键形态（hint_slot_key 拼接）的等价性：owner 分量取
-         *           unique_key 的规范 id（同键多符号按首见收敛），槽装载侧用
-         *           行内 owner_id 直接规范化、查询侧按键串解析——两侧落到同一
-         *           规范 id 当且仅当字符串形态两侧相等；var 分量在槽装载期
-         *           intern（外加 "#ret" 预热与形参 "#p{n}" 注册），槽域封闭后
-         *           查询 miss 即无槽，与字符串 find miss 同义。热路径（装载去
-         *           重 / 槽索引 / 形参查找 / 别名解析）的键构造与比较全部整数
-         *           化，消掉每次的字符串拼接分配与第二次字符串哈希；导出面
-         *           （owner_key/var_name 字符串字段、analysis_slots 持久化键、
-         *           增量 warm 行键）保持字符串形态不变。
+         * @internal owner 分量取 unique_key 的规范 id（同键多符号按首见收
+         *           敛），槽装载侧用行内 owner_id 直接规范化、查询侧按键串
+         *           解析——两侧落到同一规范 id 当且仅当唯一键文本相等；var
+         *           分量是变量名在字符串表里的编号（槽装载期随行登记，外
+         *           加 "#ret" 预热与形参 "#p{n}" 注册），var 域封闭后查询
+         *           miss 即无槽，与字符串 find miss 同义。热路径（装载去重
+         *           / 槽索引 / 形参查找 / 别名解析）的键构造与比较全部整数
+         *           化，消掉每次的字符串拼接分配与第二次字符串哈希。
          */
         struct SlotKey
         {
-            std::int64_t owner = 0;
-            std::int32_t var = 0;
-            bool         operator==(const SlotKey& other) const = default;
+            std::int64_t  owner = 0;
+            cg::db::StrId var = 0;
+            bool          operator==(const SlotKey& other) const = default;
         };
 
-        /** @brief SlotKey 的整数混合哈希（splitmix64 终混，位分布均匀）。 */
+        /**
+         * @brief SlotKey 的哈希：属主的符号行号与变量名编号经 pair_hash
+         *        混合（两个小整数只混合一次不够，见 pair_hash 的说明）。
+         *
+         * 调用运算符在 GCC 编译器下不承诺不抛出，原因见
+         * cg::util::is_gcc。
+         */
         struct SlotKeyHash
         {
             [[nodiscard]]
-            std::size_t operator()(const SlotKey& k) const noexcept
+            auto operator()(const SlotKey& key) const
+                noexcept(!cg::util::is_gcc) -> std::size_t
             {
-                std::uint64_t z = (static_cast<std::uint64_t>(k.owner) << 32)
-                                  ^ (static_cast<std::uint64_t>(
-                                         static_cast<std::uint32_t>(k.var))
-                                     | 0x9e3779b97f4a7c15ULL);
-                z ^= z >> 33;
-                z *= 0xff51afd7ed558ccdULL;
-                z ^= z >> 33;
-                return static_cast<std::size_t>(z);
+                return cg::util::pair_hash(
+                    static_cast<std::size_t>(key.owner),
+                    static_cast<std::size_t>(key.var));
             }
         };
-
-        /** @brief string_view 透明哈希/相等（unordered heterogeneous 查找）。
-         */
-        struct SvHash
-        {
-            using is_transparent = void;
-            [[nodiscard]]
-            std::size_t operator()(std::string_view s) const noexcept
-            {
-                return std::hash<std::string_view>{}(s);
-            }
-        };
-        struct SvEq
-        {
-            using is_transparent = void;
-            [[nodiscard]]
-            bool operator()(std::string_view a, std::string_view b)
-                const noexcept
-            {
-                return a == b;
-            }
-        };
-        using VarDomain =
-            std::unordered_map<std::string, std::int32_t, SvHash, SvEq>;
 
         /**
-         * @brief intern 类型表的空串 id（恒为 0：字典序赋号时空串最小）。
-         *
-         * @internal 批内的空串参与计数与截断前缀（与字符串形态一致），但写入
-         * 侧跳过——见 run() 内 add_types 与类型表构建。
+         * @brief var 域：变量名文本到字符串表编号。槽装载期封闭（"#ret"
+         *        预热与形参 "#p{n}" 注册在外），之后只查不增。
          */
-        inline constexpr std::int32_t EMPTY_TYPE_ID = 0;
+        using VarDomain = cg::util::StringMap<cg::db::StrId>;
 
         /** @brief 槽行版本戳（定义见 cg::analysis::analysis_slots_ver）。 */
         inline constexpr int SLOT_VER = analysis_slots_ver;
@@ -1201,8 +1369,15 @@ export namespace cg::analysis
                 SymBits allowed{};
             };
             std::vector<FamilyClip> slot_family_clip;
-            /** @brief 族边裁剪过滤的复用缓冲（热路径免逐边分配）。 */
+            /** @brief 族边裁剪过滤的复用缓冲（热路径免逐边分配）：面内
+             *        类型落这里。 */
             std::vector<std::int32_t> family_clip_scratch;
+            /** @brief 族边裁剪过滤的复用缓冲：面外类型落这里（全批面外
+             *        且有守卫时整体放行）。 */
+            std::vector<std::int32_t> family_offface_scratch;
+            /** @brief 虚族扇投的稳定批缓冲（批指向 arena 时先拷到这里，
+             *        投递引起的 arena 扩容不会让它悬空）。 */
+            std::vector<std::int32_t> fanout_batch;
             /**
              * @brief 槽收到过族并集投递的标记（与 slots 对齐）。
              *
@@ -1225,21 +1400,25 @@ export namespace cg::analysis
             std::vector<char> slot_family_pf_fed;
             /** @brief unique_key -> 规范符号 id（键指向 shared_rows 行内串）。
              */
-            std::unordered_map<std::string_view, std::int64_t> key_to_canon;
+            cg::util::StringViewMap<std::int64_t> key_to_canon;
             /** @brief 任意符号 id -> 同键规范 id（同键多符号首见收敛）。 */
             std::unordered_map<std::int64_t, std::int64_t> canon_of_id;
+            /** @brief 唯一键的字符串表编号 -> 规范符号 id（类型编号与槽的
+             *           属主编号都是唯一键编号，按编号直查免取文本）。 */
+            std::unordered_map<cg::db::StrId, std::int64_t> canon_of_key_id;
 
             // ---- 快照恢复（读侧）与 var 域 ----
-            /** @brief 快照恢复结果（nullopt = miss/未尝试）。 */
-            std::optional<snap::RestoreResult> snap;
-            /** @brief 快照 miss 原因（"off" = 未装配请求）。 */
-            std::string snap_miss;
-            /** @brief var 域 intern（槽装载期封闭；"#ret" 预热）。 */
+            /** @brief 映射成功的快照（nullopt = miss/未尝试；装载段结束
+             *        即销毁）。 */
+            std::optional<snap::SnapshotImage> snap;
+            /** @brief 重建脏文件集：快照指纹对称差 ∪ 调用方脏文件集（仅
+             *        快照命中时填；保留判定与重读集都读它）。 */
+            std::unordered_set<cg::db::FileId> rebuild_dirty;
+            /** @brief var 域登记表（变量名文本到字符串表编号；槽装载期封
+             *        闭，"#ret" 预热）。 */
             VarDomain var_of;
-            /** @brief var 域下一 id（快照路径从快照值续号）。 */
-            std::int32_t next_var_id = 0;
             /** @brief 返回槽名 "#ret" 的 var 域 id。 */
-            std::int32_t ret_var_id = 0;
+            cg::db::StrId ret_var_id = 0;
 
             // ---- 槽域装载态 ----
             /** @brief 传播槽（owner×var 唯一，行流合并）。 */
@@ -1258,18 +1437,84 @@ export namespace cg::analysis
              */
             std::vector<std::vector<std::string>> slot_cast_claims;
             /** @brief 声称根 -> 物化声称面（派生闭包串集）的装载期缓存。 */
-            std::unordered_map<std::string, std::vector<std::string>>
-                claim_face_of;
-            /** @brief 装载期行级别名引用（槽下标, related_var）。 */
-            std::vector<std::pair<std::size_t, std::string>> pending_row_alias;
-            /** @brief 槽的源文件全集（与 slots 对齐；半脏判定与快照段用）。 */
-            std::vector<std::vector<cg::db::FileId>> slot_file_list;
+            cg::util::StringMap<std::vector<std::string>> claim_face_of;
+            /** @brief 装载期行级别名引用（槽下标, related_var 文本视图）。 */
+            std::vector<std::pair<std::size_t, std::string_view>>
+                pending_row_alias;
+            /** @brief 槽侧文本区（原因、关联变量、关联键、变量名之外的
+             *        文本都在这里；快照文本段整块装入）。 */
+            TextArena text;
+            /** @brief 合成快照用的区段驻留（装载收尾起、收尾止，两步合成
+             *        共用；初始集与终态集都经它去重）。 */
+            TypeArena compose_arena;
+            /** @brief 合成快照用的文本段与去重表。 */
+            std::string compose_text;
+            cg::util::StringMap<std::pair<std::uint32_t, std::uint32_t>>
+                compose_text_refs;
+            /**
+             * @brief 合成快照用的遍历次序：第 k 项是文件里第 k 条记录对
+             *        应的槽在内存里的下标。
+             *
+             * @internal 槽在内存里的下标带着装载历史的痕迹（恢复时先装
+             *           保留槽、重建槽接在后面），不把它带进文件：两次合成
+             *           与行级别名边都按这一次序走，记录、区段、文本、扁平
+             *           数组在文件里的布局只由内容决定，同一批终态怎么装
+             *           进内存都写出同一份字节。次序规则见
+             *           snapshot_record_less。
+             */
+            std::vector<std::uint32_t> compose_order;
+            /** @brief 静态类型编号的扁平数组（记录里放区段引用；快照段
+             *        整块装入，行流新建的槽往后追加）。 */
+            std::vector<cg::db::TypeId> statics_flat;
+            /** @brief 槽源文件编号的扁平数组（同上）。 */
+            std::vector<cg::db::FileId> files_flat;
+            /** @brief 行流收集的源文件引用（槽下标, 文件号）：行流结束后
+             *        按槽归并进 files_flat，给行流新建的槽填区段引用。 */
+            std::vector<std::pair<std::uint32_t, cg::db::FileId>> file_refs;
+            /** @brief 行流收集的静态类型引用（槽下标, 类型编号），同上。 */
+            std::vector<std::pair<std::uint32_t, cg::db::TypeId>> static_refs;
             /** @brief 槽键 -> 槽下标（装载去重）。 */
             std::unordered_map<SlotKey, std::size_t, SlotKeyHash> slot_of;
-            /** @brief 快照保留槽的初始区段（与 slots 下标对齐）。 */
-            std::vector<std::pair<std::uint32_t, std::uint32_t>> snap_init_segs;
-            /** @brief 快照保留槽标记（行流命中保留槽时跳过，防边重复登记）。 */
-            std::vector<char> slot_from_snap;
+            /** @brief 快照保留槽的个数（它们是 slots 的前缀；行流命中保
+             *        留槽时跳过，防边重复登记）。 */
+            std::size_t snap_retained = 0;
+            /**
+             * @brief 被剔除的快照记录：槽的稳定编号 -> 记录下标。
+             *
+             * @internal 行流重建出同一编号的槽时，从这里把记录的上一轮
+             *           结果采纳进新槽并抹掉条目；装载结束时还留在这里的
+             *           就是消失的槽，收尾时交给写回删除。
+             */
+            std::
+                unordered_map<cg::db::SlotId, std::uint32_t, cg::db::SlotIdHash>
+                    dropped_by_id;
+
+            /** @brief 静态类型编号区段（记录里的引用经本函数取视图）。 */
+            [[nodiscard]]
+            auto static_ids_of(const HintSlot& slot) const
+                -> std::span<const cg::db::TypeId>
+            {
+                return std::span<const cg::db::TypeId>{
+                    statics_flat.data() + slot.rec.statics_off,
+                    slot.rec.statics_len};
+            }
+
+            /** @brief 槽源文件编号区段（记录里的引用经本函数取视图）。 */
+            [[nodiscard]]
+            auto files_of(const HintSlot& slot) const
+                -> std::span<const cg::db::FileId>
+            {
+                return std::span<const cg::db::FileId>{
+                    files_flat.data() + slot.rec.files_off,
+                    slot.rec.files_len};
+            }
+
+            /** @brief 槽 i 是不是快照保留槽。 */
+            [[nodiscard]]
+            auto from_snap(std::size_t i) const noexcept -> bool
+            {
+                return i < snap_retained;
+            }
 
             // ---- 站点域与槽索引 ----
             /** @brief 传播站点（装载装配 + 终态填充动态类型）。 */
@@ -1281,29 +1526,24 @@ export namespace cg::analysis
             std::vector<std::string> site_row_callee_key;
             /** @brief 形参槽索引：owner 规范 id × "#p{n}" -> 槽下标。 */
             std::unordered_map<SlotKey, std::size_t, SlotKeyHash> param_of;
-            /** @brief 形参序号 -> "#p{n}" 的 var 域 id（与 param_of
+            /** @brief 形参序号 -> "#p{n}" 的变量名编号（与 param_of
              * 同步注册）。 */
-            std::unordered_map<int, std::int32_t> param_var_of;
+            std::unordered_map<int, cg::db::StrId> param_var_of;
             /** @brief 槽键 -> 槽下标（主索引）。 */
             std::unordered_map<SlotKey, std::size_t, SlotKeyHash> slot_index;
             /** @brief add_types 的归并暂存（arena
              * 外稳定缓冲，跨投递复用容量）。 */
             std::vector<std::int32_t> merge_scratch;
 
-            // ---- warm 装载与类型 intern 域 ----
-            /** @brief 上次提交段槽终态行（三来源：驻留/快照/全表读）。 */
-            const std::unordered_map<std::string, cg::db::AnalysisSlotRow>*
-                warm = nullptr;
-            /** @brief warm 是否来自快照恢复（行带 type_seg 区段引用）。 */
-            bool warm_from_snap = false;
-            /** @brief intern id -> 类型串（字典序赋号，id 序 == 字符串序）。 */
-            std::vector<std::string> type_of_id;
-            /** @brief 每站点每实参的类型 id 集（仅已解析站点参与传播）。 */
-            std::vector<std::vector<std::vector<std::int32_t>>> arg_ids;
-            /** @brief 类型串 -> intern id。 */
-            std::unordered_map<std::string, std::int32_t> id_of_type;
-            /** @brief 快照类型域旧 id -> 恢复域新 id（保序重映射）。 */
-            std::vector<std::int32_t> snap_id_remap;
+            // ---- warm 装载与类型表 ----
+            /** @brief 上次提交段槽终态的行集（驻留与整表读两条来源），键
+             *        是槽的稳定编号。 */
+            const cg::db::SlotRowMap* warm = nullptr;
+            /** @brief 本轮类型表：类型编号与类型键文本的对照，外加截断用
+             *        的字典序名次（装载段收尾时 seal）。 */
+            typeorder::TypeOrder type_table;
+            /** @brief 每站点每实参的类型编号集（仅已解析站点参与传播）。 */
+            std::vector<std::vector<std::vector<cg::db::TypeId>>> arg_ids;
 
             // ---- 传播边静态预解析 ----
             /** @brief 每站点的实参落点表（target/arg_slot/ret_slot）。 */
@@ -1323,8 +1563,7 @@ export namespace cg::analysis
             std::vector<std::vector<std::uint32_t>> a_target_sites;
             /** @brief owner 键 -> 槽下标列表（翻档旧目标定位；仅候选时填充）。
              */
-            std::unordered_map<std::string, std::vector<std::uint32_t>>
-                slots_of_owner;
+            cg::util::StringMap<std::vector<std::uint32_t>> slots_of_owner;
             /** @brief 槽 -> 槽级别名源槽（单值，装载序第一条）。 */
             std::vector<std::optional<std::size_t>> l1_src_of;
             /** @brief 槽 -> 返回消费源槽（单值）。 */
@@ -1332,13 +1571,25 @@ export namespace cg::analysis
             /** @brief 槽 -> 行级多源边源列表（写回/壳字段写行）。 */
             std::vector<std::vector<std::uint32_t>> row_alias_of;
             /** @brief 槽 -> 行级死边见证 rel（解析失败的 related_var）。 */
-            std::vector<std::string> row_alias_dead_rel;
+            std::vector<std::string_view> row_alias_dead_rel;
 
             // ---- 增量闭包与不动点 ----
             /** @brief 槽在脏闭包内（增量重算面；finalize 与掩码消费）。 */
             std::vector<char> slot_in_closure;
             /** @brief 站点 due（闭包内待处理；类 A/类 B 见种子段注释）。 */
             std::vector<char> site_due;
+            /** @brief 增量种子判定的三个集合：被删符号的唯一键、被删站点
+             *        的旧被调用者键、被删行涉及的旧槽（内存键形态）。 */
+            cg::util::StringViewSet                  seed_doomed_keys;
+            cg::util::StringViewSet                  seed_prev_callees;
+            std::unordered_set<SlotKey, SlotKeyHash> prev_slot_set;
+            /** @brief 站点是否属于"输入变了、要展开目标"的一类（与站点
+             *        下标对齐；另一类只处理不展开）。 */
+            std::vector<char> site_propagates;
+            /** @brief 脏闭包广度优先搜索的队列（条目：是不是站点，下标）
+             *        与已访问计数。 */
+            std::vector<std::pair<bool, std::size_t>> closure_bfs;
+            std::size_t                               closure_visited = 0;
             /** @brief 增量是否成立（闭包构建后定；finalize 与 site_affected
              * 消费）。 */
             bool incr_applied = false;
@@ -1371,7 +1622,7 @@ export namespace cg::analysis
                 // arg_targets 四列——固定点与写回比对均不消费）。hints
                 // 的列裁剪形态按装载路
                 // 径二选一：快照恢复成功时只重读脏文件行（含半脏槽的干净半边文件），
-                // 其余槽侧状态全部从快照平面段恢复；任何失败回退全表读。
+                // 其余槽侧状态全部从快照的只读镜像装载；任何失败回退全表读。
                 site_rows = store.load_call_sites_analysis();
                 // 增量输入：脏文件集 + 装载期并行标记（与 slots/sites
                 // 下标对齐）。
@@ -1383,21 +1634,24 @@ export namespace cg::analysis
                         plan->dirty_files->end());
                 }
                 incr_candidate = plan != nullptr && plan->active;
-                // 槽键整数化的两个域（等价性见 SlotKey）：key_to_canon 把
+                // 槽键整数化的三个域（等价性见 SlotKey）：key_to_canon 把
                 // unique_key 映到规范 id（键是 string_view，指向 shared_rows
                 // 行内串——行集在 run 全程稳定），canon_of_id 把任意符号 id
-                // 映到同键规范 id（同键
-                // 多符号首见收敛，与字符串键形态的合并行为一致）；var_of 是 var
-                // 域 intern（槽装载期封闭；"#ret"
-                // 预热——返回槽名可能不出现在任何槽行）。
+                // 映到同键规范 id（同键多符号首见收敛，与字符串键形态的
+                // 合并行为一致），canon_of_key_id 把唯一键的字符串表编号映
+                // 到规范 id（类型编号与槽属主编号就是唯一键编号，免取文
+                // 本）；var_of 是 var 域（槽装载期封闭；"#ret" 预热——返回
+                // 槽名可能不出现在任何槽行）。
                 key_to_canon.reserve(shared_rows->size() * 2);
                 canon_of_id.reserve(shared_rows->size() * 2);
+                canon_of_key_id.reserve(shared_rows->size() * 2);
                 for (const cg::db::IndexRow& row : *shared_rows)
                 {
                     const auto [kit, kfresh] = key_to_canon.try_emplace(
                         std::string_view{row.unique_key},
                         row.id);
                     canon_of_id.emplace(row.id, kit->second);
+                    canon_of_key_id.try_emplace(row.key_id, kit->second);
                 }
             }
 
@@ -1613,8 +1867,8 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             const std::vector<std::uint32_t>* virtual_family_param_slots(
-                std::int64_t canon,
-                std::int32_t pv)
+                std::int64_t  canon,
+                cg::db::StrId pv)
             {
                 const SlotKey key{canon, pv};
                 if (const auto cached = virtual_family_params_of.find(key);
@@ -1659,8 +1913,8 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             const std::vector<std::uint32_t>* virtual_family_body_param_slots(
-                std::int64_t canon,
-                std::int32_t pv)
+                std::int64_t  canon,
+                cg::db::StrId pv)
             {
                 const SlotKey key{canon, pv};
                 if (const auto cached = virtual_family_body_params_of.find(key);
@@ -1724,22 +1978,27 @@ export namespace cg::analysis
                 if (!c.init)
                 {
                     c.init = true;
-                    if (!slots[dst].static_types.empty())
+                    const std::span<const cg::db::TypeId> statics =
+                        static_ids_of(slots[dst]);
+                    if (!statics.empty())
                     {
                         bool    resolvable = true;
                         bool    face_any = false;
                         SymBits bits;
-                        for (const std::string& s : slots[dst].static_types)
+                        // 静态类型编号就是唯一键的字符串表编号：按编号直
+                        // 查规范符号 id（查不到 = 键不在符号域）。
+                        for (const cg::db::TypeId tid : statics)
                         {
-                            const auto sid = canon_of_key(s);
-                            if (!sid.has_value())
+                            const auto kit = canon_of_key_id.find(tid);
+                            if (kit == canon_of_key_id.end())
                             {
                                 // 键不在符号域 = 证明界立不起来，整体不裁
                                 // （保守保持 may）。
                                 resolvable = false;
                                 break;
                             }
-                            if (lookup.is_template_symbol(*sid))
+                            const auto sid = kit->second;
+                            if (lookup.is_template_symbol(sid))
                             {
                                 // 模板记录（壳主模板）不是出参位的语义类
                                 // 型面——其语义面是模板实参 T（采集侧已把
@@ -1749,8 +2008,9 @@ export namespace cg::analysis
                                 // 剥不出实参）剥壳后为空，按空面整体不裁。
                                 continue;
                             }
-                            bits.set(*sid); // 闭包不含根，自身补位
-                            bits.or_with(*derived_closure_bits(s));
+                            bits.set(sid); // 闭包不含根，自身补位
+                            bits.or_with(
+                                *derived_closure_bits(type_table.text_of(tid)));
                             face_any = true;
                         }
                         if (resolvable && face_any)
@@ -1760,26 +2020,29 @@ export namespace cg::analysis
                         }
                     }
                 }
-                const auto sid =
-                    canon_of_key(type_of_id[static_cast<std::size_t>(type_id)]);
-                if (!sid.has_value())
+                // 类型编号就是唯一键的字符串表编号：按编号直查规范符号
+                // id（类型键不是符号的唯一键时查不到，与按键串查同义）。
+                const auto kit = canon_of_key_id.find(type_id);
+                if (kit == canon_of_key_id.end())
                 {
                     return FamilyFace::kUnresolvable;
                 }
+                const auto sid = kit->second;
                 if (!c.clip)
                 {
                     return FamilyFace::kAllowed;
                 }
-                return c.allowed.test(*sid) ? FamilyFace::kAllowed
-                                            : FamilyFace::kClipped;
+                return c.allowed.test(sid) ? FamilyFace::kAllowed
+                                           : FamilyFace::kClipped;
             }
 
             /**
              * @brief 族并集批按目标槽静态面过滤（结果落
              *        family_clip_scratch，空 = 零投递）。
              *
-             * @internal 面内类型在前、面外（可解析）类型暂存其后：批内
-             *           有任一面内类型时维持精确裁剪（截到面内前缀）。
+             * @internal 面内类型进结果，面外（可解析）类型另存：批内有
+             *           任一面内类型时只交面内那部分（与它们在批内的先后
+             *           无关——批按编号升序，面内面外的先后不固定）。
              *           guard=true（扇投通道，批=实参证据并集）时全批面
              *           外整体不裁——allowed 面是闭包近似，缺边形态（模
              *           板特化基等未折算面）会把真实现整批判界外，零投
@@ -1798,30 +2061,24 @@ export namespace cg::analysis
                 bool                          guard)
             {
                 family_clip_scratch.clear();
-                family_clip_scratch.reserve(batch.size());
-                std::size_t kept = 0;
+                family_offface_scratch.clear();
                 for (const std::int32_t t : batch)
                 {
                     switch (family_face_of(dst, t))
                     {
                     case FamilyFace::kAllowed:
                         family_clip_scratch.push_back(t);
-                        ++kept;
                         break;
                     case FamilyFace::kClipped:
-                        family_clip_scratch.push_back(t);
+                        family_offface_scratch.push_back(t);
                         break;
                     case FamilyFace::kUnresolvable:
                         break; // 决议端无法消费——不投递
                     }
                 }
-                if (kept != 0)
+                if (family_clip_scratch.empty() && guard)
                 {
-                    family_clip_scratch.resize(kept);
-                }
-                else if (!guard)
-                {
-                    family_clip_scratch.clear();
+                    family_clip_scratch.swap(family_offface_scratch);
                 }
             }
 
@@ -1840,32 +2097,24 @@ export namespace cg::analysis
             /**
              * @brief 槽侧快照恢复尝试（读侧）与 var 域初始化。
              *
-             * @internal 成功则槽域/双 arena/类型域全部从平面段恢复，hints 只
-             *           重读脏文件行；失败回退既有全表读（零分叉）。资格与
-             *           增量资格正交：非增量批不尝试（全量重算无热装载可省），
-             *           hierarchy_changed 的批不尝试。var 域整段恢复（id 保持
-             *           快照值），"#ret" 预热命中返回快照 id，全量路径按原样
-             *           从 0 赋号。
+             * @internal 成功则得到映射成功的只读视图包：槽记录、区段、静
+             *           态类型、源文件、文本都直接指进映射，hints 只重读脏
+             *           文件行；失败回退既有全表读（零分叉）。资格与增量资
+             *           格正交：非增量批不尝试（全量重算无热装载可省），
+             *           hierarchy_changed 的批不尝试。
              */
             void try_restore_snapshot()
             {
-                // ---- 槽侧快照恢复尝试（读侧）：成功则槽域/双
-                // arena/类型域全部从 平面段恢复，hints
-                // 只重读脏文件行；失败回退既有全表读（零分叉）。
-                // 资格与增量资格正交：非增量批不尝试（全量重算无热装载可省），
-                // hierarchy_changed 的批不尝试（out_param_this
-                // 槽的装载期派生展开 已过时，必须从当前 extends
-                // 全量装载）。----
-                snap_miss = "off";
-                const auto t_snap0 = std::chrono::steady_clock::now();
+                // miss 原因（"off" = 未装配请求）。
+                std::string snap_miss = "off";
+                const auto  t_snap0 = std::chrono::steady_clock::now();
                 if (plan != nullptr && plan->snap_request != nullptr)
                 {
                     if (plan->active && !plan->hierarchy_changed)
                     {
-                        snap = snap::restore(
+                        snap = snap::SnapshotImage::open(
                             *plan->snap_request,
                             SLOT_VER,
-                            cg::db::schema_version,
                             cg::db::all_fingerprints(store),
                             snap_miss);
                     }
@@ -1884,87 +2133,161 @@ export namespace cg::analysis
                             t_snap1 - t_snap0)
                             .count();
                     plan->snap_dirty_files =
-                        snap.has_value() ? snap->dirty_files.size() : 0;
+                        snap.has_value() ? snap->dirty_files().size() : 0;
                 }
+                // 重建面以调用方的脏文件集为准：指纹对称差只认得出"主文
+                // 件动过"的文件，被连累重新解析的文件（改了模块接口单元，
+                // 导入方跟着重解析）主文件没动、指纹不变，线索行却已经删
+                // 旧插新——只看指纹差会让这些文件沿用快照里的旧初始态、
+                // 新槽装不进来。两处判定（重读哪些文件的行、保留哪些槽）
+                // 都读这个并集。
                 if (snap.has_value())
                 {
-                    // var 域整段恢复（id 保持快照值；脏文件的新变量经
-                    // intern_var 追加新号，与全量装载的域构造同构）。
-                    var_of.reserve(snap->data.var_domain.size() * 2);
-                    for (auto& [name, id] : snap->data.var_domain)
-                    {
-                        var_of.emplace(std::move(name), id);
-                    }
-                    next_var_id = snap->data.next_var_id;
+                    rebuild_dirty = snap->dirty_files();
+                    rebuild_dirty.insert(dirty_fids.begin(), dirty_fids.end());
                 }
-                // 返回槽名预热：快照域必含
-                // #ret（装载时预热过，域段原样），命中返 回快照
-                // id；全量路径按原样从 0 赋号。
-                ret_var_id = [&]
-                {
-                    const auto [it, fresh] = var_of.try_emplace(
-                        std::string{return_slot},
-                        next_var_id);
-                    if (fresh)
-                    {
-                        ++next_var_id;
-                    }
-                    return it->second;
-                }();
+                // 返回槽名预热：返回槽名可能不出现在任何槽行，域里先登记
+                // 它的编号（字符串表里没有就当场驻留）。
+                ret_var_id = intern_var(return_slot);
             }
 
-            /** @brief var 域 intern（首见赋新号，此后恒等返回）。 */
+            /**
+             * @brief var 域登记（名已在域里时恒等返回；否则取它在字符串表
+             *        里的编号并登记进域）。
+             */
             [[nodiscard]]
-            std::int32_t intern_var(std::string_view name)
+            cg::db::StrId intern_var(std::string_view name)
             {
-                const auto [it, fresh] =
-                    var_of.try_emplace(std::string{name}, next_var_id);
-                if (fresh)
+                if (const auto it = var_of.find(name); it != var_of.end())
                 {
-                    ++next_var_id;
+                    return it->second;
                 }
-                return it->second;
+                const cg::db::StrId id = store.intern(name);
+                var_of.emplace(std::string{name}, id);
+                return id;
+            }
+
+            /**
+             * @brief 按编号登记变量名，返回指向登记表键的稳定文本视图。
+             *
+             * @internal 哈希表的节点不搬移，键里的串整轮有效；名字已在域
+             *           里时不重复登记。
+             */
+            [[nodiscard]]
+            auto intern_var_text(std::string_view name, cg::db::StrId id)
+                -> std::string_view
+            {
+                if (const auto it = var_of.find(name); it != var_of.end())
+                {
+                    return std::string_view{it->first};
+                }
+                return std::string_view{
+                    var_of.emplace(std::string{name}, id).first->first};
+            }
+
+            /**
+             * @brief 把按槽排好序的引用归并进扁平数组：同槽的值排序去重后
+             *        接在数组尾，区段的位置与长度经 set_ref 写回该槽的记
+             *        录，归并完清空引用表。
+             */
+            template <class Refs, class Flat, class SetRef>
+            void flatten_into(Refs& refs, Flat& flat, SetRef set_ref)
+            {
+                std::size_t i = 0;
+                while (i < refs.size())
+                {
+                    const std::uint32_t slot = refs[i].first;
+                    const std::uint32_t off =
+                        static_cast<std::uint32_t>(flat.size());
+                    using Value = std::decay_t<decltype(refs[i].second)>;
+                    std::vector<Value> vals;
+                    while (i < refs.size() && refs[i].first == slot)
+                    {
+                        vals.push_back(refs[i].second);
+                        ++i;
+                    }
+                    std::ranges::sort(vals);
+                    vals.erase(
+                        std::unique(vals.begin(), vals.end()),
+                        vals.end());
+                    flat.insert(flat.end(), vals.begin(), vals.end());
+                    set_ref(
+                        slots[slot],
+                        off,
+                        static_cast<std::uint32_t>(vals.size()));
+                }
+                refs.clear();
+                refs.shrink_to_fit();
+            }
+
+            /**
+             * @brief 行流结束后把收集的源文件与静态类型引用归并进扁平数
+             *        组，给行流新建的槽填记录里的区段引用（各自去重）。
+             */
+            void flatten_slot_refs()
+            {
+                const auto by_slot = [](const auto& a, const auto& b)
+                { return a.first < b.first; };
+                std::ranges::stable_sort(file_refs, by_slot);
+                std::ranges::stable_sort(static_refs, by_slot);
+                flatten_into(
+                    file_refs,
+                    files_flat,
+                    [](HintSlot& s, std::uint32_t off, std::uint32_t len)
+                    {
+                        s.rec.files_off = off;
+                        s.rec.files_len = len;
+                    });
+                flatten_into(
+                    static_refs,
+                    statics_flat,
+                    [](HintSlot& s, std::uint32_t off, std::uint32_t len)
+                    {
+                        s.rec.statics_off = off;
+                        s.rec.statics_len = len;
+                    });
+            }
+
+            /** @brief 快照记录的源文件是否与重建脏文件集相交（相交即整槽
+             *        剔除重建；只在快照命中时调用）。 */
+            [[nodiscard]]
+            auto touches_rebuild_dirty(const snap::SlotRec& s) const -> bool
+            {
+                return std::ranges::any_of(
+                    snap->files_of(s),
+                    [&](cg::db::FileId f)
+                    { return rebuild_dirty.contains(f); });
             }
 
             /**
              * @brief 快照保留槽装填 + 脏文件行集装配（miss 则全表读）。
              *
-             * @internal 半脏规则：槽源文件与指纹脏集相交即整槽剔除重建，
-             *           重建行集扩到该槽全部源文件；owner 符号已从当前符号
-             *           域消失的槽同样剔除。
+             * @internal 半脏规则：槽源文件与重建脏文件集相交即整槽剔除重
+             *           建，重建行集扩到该槽全部源文件；重建脏文件集 = 快
+             *           照指纹对称差 ∪ 调用方的脏文件集（并入点在快照恢复
+             *           处），owner 符号已从当前符号域消失的槽同样剔除。
              */
             void load_hint_rows()
             {
-                // 槽类型集的单一连续缓冲：每槽一个 (type_off,type_len)
-                // 区段（区段 语义与分代压缩见 TypeArena）。
-                // 装载期的字符串类型集暂存（与 slots 下标对齐）：oracle
-                // 在字符串形态 上运行，装载收尾统一 intern 进 HintSlot.types。
-                // 装载期收集的行级别名引用（槽下标,
-                // related_var）：写回行/壳字段写 行的 RHS
-                // 变量。槽索引建立后解析成 row_alias_of 多源边。
-                // 槽的源文件索引（与 slots 对齐；行流循环逐行收集）：槽行的
-                // file_id 全集。装载期脏标记（slot_row_dirty）只用当前行，快照
-                // delta 需要 每槽的完整文件面（半脏判定与下一轮快照的段内容）。
-                // ---- 快照保留槽装填 +
-                // 脏文件行集装配。半脏规则：槽源文件与指纹
-                // 脏集相交即整槽剔除重建，重建行集扩到该槽全部源文件（槽行可跨
-                // 文件，只重读脏半边会缺行错算）；owner
-                // 符号已从当前符号域消失的 槽同样剔除（其源文件必在脏集，SQL
-                // 重建路径同样建不出该槽）。----
+                // ---- 快照保留槽装填 + 脏文件行集装配。半脏规则：槽源文件与
+                // 重建脏文件集相交即整槽剔除重建，重建行集扩到该槽全部源文
+                // 件（槽行可跨文件，只重读脏半边会缺行错算）；owner 符号已
+                // 从当前符号域消失的槽同样剔除（SQL 重建路径同样建不出该
+                // 槽）。装填只做整块拷贝与必要的指针修正：记录平凡拷贝、
+                // 区段与扁平数组原样、文本段整块装入文本区，属主经符号投
+                // 影换成规范行号与文本视图，变量名按编号批量取一次。----
                 if (snap.has_value())
                 {
-                    snap::SnapshotData&                sd = snap->data;
-                    std::unordered_set<cg::db::FileId> reread =
-                        snap->dirty_files;
-                    for (const snap::SlotRec& s : sd.slots)
+                    const snap::SnapshotImage&           img = *snap;
+                    const std::span<const snap::SlotRec> recs = img.slots();
+                    std::unordered_set<cg::db::FileId>   reread = rebuild_dirty;
+                    for (const snap::SlotRec& s : recs)
                     {
-                        for (const cg::db::FileId f : s.files)
+                        if (touches_rebuild_dirty(s))
                         {
-                            if (snap->dirty_files.contains(f))
-                            {
-                                reread.insert(s.files.begin(), s.files.end());
-                                break;
-                            }
+                            const std::span<const cg::db::FileId> fs =
+                                img.files_of(s);
+                            reread.insert(fs.begin(), fs.end());
                         }
                     }
                     hint_rows = store.load_type_hints_analysis_files(
@@ -1987,100 +2310,110 @@ export namespace cg::analysis
                             hint_rows.push_back(crow);
                         }
                     }
-                    slots.reserve(sd.slots.size() + hint_rows.size());
-                    slot_of.reserve(sd.slots.size() * 2);
-                    pending_types.reserve(sd.slots.size() + hint_rows.size());
-                    slot_cast_claims.reserve(
-                        sd.slots.size() + hint_rows.size());
-                    slot_row_dirty.reserve(sd.slots.size() + hint_rows.size());
-                    slot_derived_seed.reserve(
-                        sd.slots.size() + hint_rows.size());
-                    slot_file_list.reserve(sd.slots.size() + hint_rows.size());
-                    snap_init_segs.reserve(sd.slots.size());
+                    // 整块拷贝：区段、静态类型、源文件、文本。记录里的引用
+                    // 以这些数组的首地址为基准，一个都不用改。
+                    arena.buf.assign(img.arena().begin(), img.arena().end());
+                    arena.pinned = arena.buf.size();
+                    statics_flat.assign(
+                        img.statics().begin(),
+                        img.statics().end());
+                    files_flat.assign(img.files().begin(), img.files().end());
+                    text.load(img.text());
+                    {
+                        std::vector<cg::db::StrId> var_ids;
+                        var_ids.reserve(recs.size());
+                        for (const snap::SlotRec& s : recs)
+                        {
+                            var_ids.push_back(s.var_id);
+                        }
+                        store.adopt_strings(var_ids);
+                    }
+                    slots.reserve(recs.size() + hint_rows.size());
+                    slot_of.reserve(recs.size() * 2);
+                    pending_types.reserve(recs.size() + hint_rows.size());
+                    slot_cast_claims.reserve(recs.size() + hint_rows.size());
+                    slot_row_dirty.reserve(recs.size() + hint_rows.size());
                     constexpr std::uint32_t SNAP_DROP =
                         std::numeric_limits<std::uint32_t>::max();
                     std::vector<std::uint32_t> new_of_snap(
-                        sd.slots.size(),
+                        recs.size(),
                         SNAP_DROP);
                     std::size_t kept = 0;
-                    for (std::size_t si = 0; si < sd.slots.size(); ++si)
+                    for (std::size_t si = 0; si < recs.size(); ++si)
                     {
-                        const snap::SlotRec& s = sd.slots[si];
-                        bool                 keep = true;
-                        for (const cg::db::FileId f : s.files)
-                        {
-                            if (snap->dirty_files.contains(f))
-                            {
-                                keep = false;
-                                break;
-                            }
-                        }
+                        const snap::SlotRec& s = recs[si];
+                        bool                 keep = !touches_rebuild_dirty(s);
                         if (keep)
                         {
-                            // owner 规范化：快照存键串（符号行 id
-                            // 在文件重写后不稳 定，规范 id
-                            // 随投影首见序漂移），经当前符号域重解析。
-                            const auto oid = canon_of_key(s.owner_key);
-                            if (!oid.has_value())
+                            // owner 规范化：快照存的是唯一键的字符串表编号
+                            // （符号行 id 在文件重写后不稳定，规范 id 随投
+                            // 影首见序漂移），按编号经当前符号域重解析。
+                            const auto oid = canon_of_key_id.find(s.owner_id);
+                            if (oid == canon_of_key_id.end())
                             {
                                 keep = false; // 符号已删：与全量装载（行被 FK
-                                              // 级联 删除后建不出槽）行为一致
+                                              // 级联删除后建不出槽）行为一致
                             }
                             else
                             {
                                 HintSlot slot;
-                                slot.owner_key = s.owner_key;
-                                slot.var_name = s.var_name;
-                                slot.owner_id = *oid;
-                                slot.var_id = intern_var(s.var_name);
-                                slot.param_index = s.param_index;
-                                slot.related_var = s.related_var;
-                                slot.related_key = s.related_key;
+                                slot.rec = s;
+                                slot.owner_id = oid->second;
+                                slot.owner_key =
+                                    lookup.key_view_of(oid->second);
+                                slot.var_name = intern_var_text(
+                                    store.str_view_of(s.var_id),
+                                    s.var_id);
+                                slot.related_var =
+                                    text.at(s.relvar_off, s.relvar_len);
+                                slot.related_key =
+                                    text.at(s.relkey_off, s.relkey_len);
+                                slot.reason =
+                                    text.at(s.reason_off, s.reason_len);
+                                slot.type_off = s.init_off;
+                                slot.type_len = s.init_len;
                                 slot.confidence = static_cast<Confidence>(
-                                    std::clamp(s.confidence, 0, 3));
-                                slot.source = source_of(s.source);
-                                slot.reason = s.reason;
-                                slot.has_outparam_flow = s.has_outparam_flow;
-                                slot.static_types = s.static_types;
+                                    std::clamp(s.init_conf, 0, 3));
+                                slot.source = source_of(s.init_src);
+                                slot.has_warm = true;
                                 slots.push_back(std::move(slot));
-                                // 保留槽的初始集已在快照 arena（oracle
-                                // 已跑形态），
-                                // 无字符串暂存；区段在类型域保序重映射后回填（见
-                                // intern 段）。snap_init_segs 按 slots
-                                // 下标对齐（保留
-                                // 槽在行流重建槽之前连续装填，前缀即对齐面）。
+                                // 保留槽的初始集已在快照区段里（oracle 已跑
+                                // 形态），无字符串暂存。
                                 pending_types.emplace_back();
                                 slot_cast_claims.emplace_back();
                                 slot_row_dirty.push_back(0);
-                                slot_derived_seed.push_back(
-                                    s.derived_seed ? 1 : 0);
-                                slot_file_list.push_back(s.files);
-                                snap_init_segs.emplace_back(
-                                    s.init_off,
-                                    s.init_len);
                                 new_of_snap[si] = static_cast<std::uint32_t>(
                                     slots.size() - 1);
                                 slot_of.emplace(
-                                    SlotKey{*oid, slots.back().var_id},
+                                    SlotKey{oid->second, s.var_id},
                                     slots.size() - 1);
                                 ++kept;
                             }
                         }
+                        if (!keep)
+                        {
+                            // 被剔除的记录：行流若重建出同一编号的槽，由它
+                            // 采纳上一轮结果；没人重建的就是消失的槽。
+                            dropped_by_id.emplace(
+                                cg::db::SlotId{s.owner_id, s.var_id},
+                                static_cast<std::uint32_t>(si));
+                        }
                     }
                     if (plan != nullptr)
                     {
-                        plan->snap_rebuilt_slots = sd.slots.size() - kept;
+                        plan->snap_rebuilt_slots = recs.size() - kept;
                     }
-                    // 行级别名边 remap：剔除槽的边丢弃（其槽经行流重建时重新收
-                    // 集——重建行集已含该槽全部行）。
-                    pending_row_alias.reserve(sd.row_alias.size());
-                    for (const auto& [slot_idx, rel] : sd.row_alias)
+                    snap_retained = slots.size();
+                    // 行级别名边：剔除槽的边丢弃（其槽经行流重建时重新收
+                    // 集——重建行集已含该槽全部行）；文本引用原样可用。
+                    pending_row_alias.reserve(img.row_alias().size());
+                    for (const snap::RowAliasRec& a : img.row_alias())
                     {
-                        if (new_of_snap[slot_idx] != SNAP_DROP)
+                        if (new_of_snap[a.slot] != SNAP_DROP)
                         {
                             pending_row_alias.emplace_back(
-                                static_cast<std::size_t>(new_of_snap[slot_idx]),
-                                rel);
+                                static_cast<std::size_t>(new_of_snap[a.slot]),
+                                text.at(a.rel_off, a.rel_len));
                         }
                     }
                 }
@@ -2088,22 +2421,40 @@ export namespace cg::analysis
                 {
                     hint_rows = store.load_type_hints_analysis();
                     var_of.reserve(hint_rows.size() + 16);
-                    // 全量装载的容量预留：槽与逐槽并行 vector 均按行数上界
-                    // 预留（行流合并使槽数 <= 行数；快照分支在上文已按
-                    // 保留槽+重读行双份预留）。
+                    // 全量装载的容量预留：槽与逐槽并行数组按行数上界预留
+                    // （行流合并使槽数 <= 行数；快照分支在上文已按保留槽
+                    // + 重读行双份预留）。
                     slot_row_dirty.reserve(hint_rows.size());
-                    slot_derived_seed.reserve(hint_rows.size());
-                    slot_file_list.reserve(hint_rows.size());
                 }
-                // 保留槽标记（与 slots 对齐）：快照恢复装填的槽为 1，行流新建为
-                // 0。
-                // 行流的行命中保留槽时跳过——重读集含半脏槽的干净半边文件，其上
-                // 的完全干净槽（已从快照装填）会被行流重复命中；行级合并虽幂等，
-                // 行级别名边会重复登记（边表非集合语义，重复项污染观测计数）。
-                slot_from_snap.reserve(slots.capacity());
-                if (snap.has_value())
+            }
+
+            /**
+             * @brief 把线索行里出现的类型编号登记进本轮类型表。
+             *
+             * @internal 类型编号是字符串表编号，文本向字符串表取：每个不
+             *           同的编号只查一次。行流装载要把类型集当文本用（静态
+             *           类型面、oracle、派生闭包都按类型键文本工作），所
+             *           以这一步在行流之前。
+             */
+            void load_type_texts()
+            {
+                for (const cg::db::TypeHintRow& row : hint_rows)
                 {
-                    slot_from_snap.assign(slots.size(), 1);
+                    for (const cg::db::TypeId id : row.type_ids)
+                    {
+                        register_type(id);
+                    }
+                }
+            }
+
+            /** @brief 登记一个类型编号（已在表里是空操作）。 */
+            void register_type(cg::db::TypeId id)
+            {
+                if (!type_table.has(id))
+                {
+                    type_table.add(
+                        id,
+                        store.str_of(static_cast<cg::db::StrId>(id)));
                 }
             }
 
@@ -2129,36 +2480,60 @@ export namespace cg::analysis
                         // cli 标注（全量读表，不走槽）。
                         continue;
                     }
-                    const std::string owner = lookup.key_of(row.owner_id);
+                    const std::string_view owner =
+                        lookup.key_view_of(row.owner_id);
                     if (owner.empty())
                     {
                         continue;
                     }
                     const SlotKey skey{
                         canon_of_id.at(row.owner_id),
-                        intern_var(row.var_name)};
+                        row.var_id};
                     auto [it, fresh] = slot_of.try_emplace(skey, slots.size());
                     if (fresh)
                     {
                         HintSlot slot;
                         slot.owner_key = owner;
-                        slot.var_name = row.var_name;
+                        slot.var_name =
+                            intern_var_text(row.var_name, row.var_id);
                         slot.owner_id = skey.owner;
-                        slot.var_id = skey.var;
-                        slot.param_index = row.param_index;
-                        slot.related_var = row.related_var;
-                        slot.related_key = row.related_key;
+                        slot.rec.owner_id = lookup.key_id_of(row.owner_id);
+                        slot.rec.var_id = row.var_id;
+                        slot.rec.param_index = row.param_index;
+                        slot.related_var = text.add(row.related_var);
+                        slot.related_key = text.add(row.related_key);
+                        slot.reason = text.add(row.fallback_reason);
                         slot.confidence = static_cast<Confidence>(
                             std::clamp(row.confidence, 0, 3));
                         slot.source = source_of(row.source);
-                        slot.reason = row.fallback_reason;
+                        // 对应一条被剔除的快照记录：采纳它的上一轮结果（源
+                        // 槽漂移检查与覆盖检查要用），记录从此算重建成功。
+                        const cg::db::SlotId sid{
+                            slot.rec.owner_id,
+                            slot.rec.var_id};
+                        if (const auto dit = dropped_by_id.find(sid);
+                            dit != dropped_by_id.end())
+                        {
+                            const snap::SlotRec& old =
+                                snap->slots()[dit->second];
+                            slot.rec.warm_off = old.warm_off;
+                            slot.rec.warm_len = old.warm_len;
+                            slot.rec.warm_conf = old.warm_conf;
+                            slot.rec.warm_src = old.warm_src;
+                            slot.rec.wreason_off = old.wreason_off;
+                            slot.rec.wreason_len = old.wreason_len;
+                            slot.rec.warm_flags = old.warm_flags;
+                            slot.rec.alias_owner = old.alias_owner;
+                            slot.rec.alias_var = old.alias_var;
+                            slot.rec.ret_owner = old.ret_owner;
+                            slot.rec.ret_var = old.ret_var;
+                            slot.has_warm = true;
+                            dropped_by_id.erase(dit);
+                        }
                         slots.push_back(std::move(slot));
                         pending_types.emplace_back();
                         slot_cast_claims.emplace_back();
                         slot_row_dirty.push_back(0);
-                        slot_derived_seed.push_back(0);
-                        slot_file_list.emplace_back();
-                        slot_from_snap.push_back(0);
                     }
                     // 保留槽的转型声称行是行流跳过的唯一例外：闭包卷入的
                     // 保留槽被复位到初始值重算后，声称缓冲必须有注入源（全
@@ -2166,8 +2541,7 @@ export namespace cg::analysis
                     // 重复应用会重复登记行级别名边）。保留槽的声称行只入缓
                     // 冲：文件清单/脏标记不动（快照的槽文件面已含声称行文
                     // 件，重复登记污染观测面）。
-                    const bool retained =
-                        !fresh && slot_from_snap[it->second] != 0;
+                    const bool retained = !fresh && from_snap(it->second);
                     if (retained
                         && row.source
                                != static_cast<int>(HintSource::CastTarget))
@@ -2176,7 +2550,9 @@ export namespace cg::analysis
                     }
                     if (!retained)
                     {
-                        slot_file_list[it->second].push_back(row.file_id);
+                        file_refs.emplace_back(
+                            static_cast<std::uint32_t>(it->second),
+                            row.file_id);
                         if (incr_candidate && dirty_fids.contains(row.file_id))
                         {
                             slot_row_dirty[it->second] = 1;
@@ -2192,14 +2568,14 @@ export namespace cg::analysis
                         // 一记录；接口声称展开成实现族并集，与 qi iid 锁/
                         // 出参族的展开语义同款，闭包位图沿
                         // derived_closure_bits 的既有缓存与特化折算）——在
-                        // 缓冲期展开使闭包串随缓冲进入 intern 类型域
+                        // 缓冲期展开使闭包串随缓冲进入本轮类型表
                         // （finalize 期动态扩域会破坏快照域一致性）。巨族声
                         // 称（如 IDasBase 全库实现族）按根去重缓存物化面，
                         // 千行同根不再逐行重算。
                         std::vector<std::string>& claims =
                             slot_cast_claims[it->second];
                         for (const std::string& t :
-                             parse_string_array(row.type_set))
+                             type_table.texts_sorted(row.type_ids))
                         {
                             cg::util::push_unique(claims, t);
                             auto fit = claim_face_of.find(t);
@@ -2242,12 +2618,12 @@ export namespace cg::analysis
                         || row.fallback_reason == "qi_iid_lock"
                         || row.fallback_reason == "qi_iid_ret")
                     {
-                        slot_derived_seed[it->second] = 1;
+                        slot.set_derived_seed();
                     }
                     if (row.source
                         == static_cast<int>(HintSource::OutParamFlow))
                     {
-                        slot.has_outparam_flow = true;
+                        slot.set_outparam_flow();
                     }
                     // 行级多源边收集（OutParamFlow 写回行 + FieldFlow
                     // 壳字段写行）： related_var 指向 RHS 变量。槽级
@@ -2264,19 +2640,21 @@ export namespace cg::analysis
                     {
                         pending_row_alias.emplace_back(
                             it->second,
-                            row.related_var);
+                            text.add(row.related_var));
                     }
-                    const std::vector<std::string> parsed =
-                        parse_string_array(row.type_set);
                     if (row.source == static_cast<int>(HintSource::Declared))
                     {
-                        for (const std::string& t : parsed)
+                        for (const cg::db::TypeId id : row.type_ids)
                         {
-                            slot.static_types.push_back(t);
+                            static_refs.emplace_back(
+                                static_cast<std::uint32_t>(it->second),
+                                id);
                         }
                     }
                     else
                     {
+                        const std::vector<std::string> parsed =
+                            type_table.texts_sorted(row.type_ids);
                         for (const std::string& t : parsed)
                         {
                             pending.push_back(t);
@@ -2326,15 +2704,15 @@ export namespace cg::analysis
                     }
                     if (slot.related_var.empty())
                     {
-                        slot.related_var = row.related_var;
+                        slot.related_var = text.add(row.related_var);
                     }
                     if (slot.related_key.empty())
                     {
-                        slot.related_key = row.related_key;
+                        slot.related_key = text.add(row.related_key);
                     }
                     if (row.param_index >= 0)
                     {
-                        slot.param_index = row.param_index;
+                        slot.rec.param_index = row.param_index;
                     }
                     if (static_cast<Confidence>(
                             std::clamp(row.confidence, 0, 3))
@@ -2343,9 +2721,10 @@ export namespace cg::analysis
                         slot.confidence = static_cast<Confidence>(
                             std::clamp(row.confidence, 0, 3));
                         slot.source = source_of(row.source);
-                        slot.reason = row.fallback_reason;
+                        slot.reason = text.add(row.fallback_reason);
                     }
                 }
+                flatten_slot_refs();
                 for (std::size_t i = 0; i < slots.size(); ++i)
                 {
                     HintSlot&                 slot = slots[i];
@@ -2354,19 +2733,14 @@ export namespace cg::analysis
                     types.erase(
                         std::unique(types.begin(), types.end()),
                         types.end());
-                    std::ranges::sort(slot.static_types);
-                    slot.static_types.erase(
-                        std::unique(
-                            slot.static_types.begin(),
-                            slot.static_types.end()),
-                        slot.static_types.end());
                     if (!types.empty())
                     {
                         TypeHintRec probe;
                         probe.owner_key = slot.owner_key;
                         probe.var_name = slot.var_name;
                         probe.type_keys = types;
-                        probe.static_types = slot.static_types;
+                        probe.static_types =
+                            type_table.texts_sorted(static_ids_of(slot));
                         probe.source = slot.source;
                         probe.confidence = slot.confidence;
                         types = oracle.points_to(probe);
@@ -2471,18 +2845,18 @@ export namespace cg::analysis
                 for (std::size_t i = 0; i < slots.size(); ++i)
                 {
                     const HintSlot& slot = slots[i];
-                    if (slot.param_index >= 0)
+                    if (slot.rec.param_index >= 0)
                     {
-                        const std::int32_t pv =
-                            intern_var(std::format("#p{}", slot.param_index));
-                        param_var_of.try_emplace(slot.param_index, pv);
+                        const cg::db::StrId pv = intern_var(
+                            std::format("#p{}", slot.rec.param_index));
+                        param_var_of.try_emplace(slot.rec.param_index, pv);
                         param_of.emplace(SlotKey{slot.owner_id, pv}, i);
                     }
                 }
                 for (std::size_t i = 0; i < slots.size(); ++i)
                 {
                     slot_index.emplace(
-                        SlotKey{slots[i].owner_id, slots[i].var_id},
+                        SlotKey{slots[i].owner_id, slots[i].rec.var_id},
                         i);
                 }
                 // add_types 的归并暂存（arena 外的稳定缓冲，跨投递复用容量）：
@@ -2497,11 +2871,11 @@ export namespace cg::analysis
              * @brief related 键的宿主规范化（返回槽宿主/@fn 解析，其余原样）。
              */
             [[nodiscard]]
-            std::string related_owner_key(const std::string& related)
+            std::string related_owner_key(std::string_view related)
             {
                 if (related.empty())
                 {
-                    return related;
+                    return std::string{related};
                 }
                 // "related 即返回槽宿主" 判定走整数键（owner 解析 + #ret 域
                 // id）： 键串解析失败 = 无此宿主 = 无该返回槽，与字符串
@@ -2510,7 +2884,7 @@ export namespace cg::analysis
                 if (rid.has_value()
                     && slot_index.contains(SlotKey{*rid, ret_var_id}))
                 {
-                    return related;
+                    return std::string{related};
                 }
                 if (related.starts_with("@fn|"))
                 {
@@ -2522,7 +2896,7 @@ export namespace cg::analysis
                         return lookup.key_of(*id);
                     }
                 }
-                return related;
+                return std::string{related};
             }
 
             /** @brief owner×var 的槽查找（var 域封闭，miss 即无槽）。 */
@@ -2600,7 +2974,7 @@ export namespace cg::analysis
                         arena.view(slot.type_off, slot.type_len);
                     for (const std::int32_t t : types)
                     {
-                        if (t == EMPTY_TYPE_ID)
+                        if (t == cg::db::empty_type_id)
                         {
                             continue; // 空串 id：批内参与计数，写入侧跳过
                         }
@@ -2623,7 +2997,7 @@ export namespace cg::analysis
                     const std::int32_t* const q_end = q + types.size();
                     while (p != p_end || q != q_end)
                     {
-                        if (q != q_end && *q == EMPTY_TYPE_ID)
+                        if (q != q_end && *q == cg::db::empty_type_id)
                         {
                             ++q;
                             continue;
@@ -2659,7 +3033,7 @@ export namespace cg::analysis
                 {
                     slot.confidence = conf;
                     slot.source = source;
-                    slot.reason = std::string{reason};
+                    slot.reason = text.add(reason);
                     changed = true;
                 }
                 return changed;
@@ -2669,25 +3043,21 @@ export namespace cg::analysis
              * @brief 增量 warm start：装载上次提交段的槽终态。
              *
              * @internal 三来源优先级：驻留（同进程，免任何读）> 快照（跨进程
-             *           平面段）> 全表读；ver 失配或槽存在而 warm 空表时整体
-             *           降级全量。
+             *           的只读镜像）> 全表读；ver 失配或槽存在而 warm 空表时
+             *           整体降级全量。上一轮结果最终都落在每条槽的记录里
+             *           （快照路径随记录平凡拷贝而来；另两条路径在
+             *           adopt_warm_into_records 里装进去），此后闭包、收尾
+             *           与写回比较都只读记录。
              */
             void load_warm_start()
             {
-                // ---- 增量 warm start：装载上次提交段的槽终态。ver
-                // 失配、或槽存在 而 warm
-                // 表为空（库从未收敛）时整体降级全量。三来源优先级：驻留
-                // （同进程，免任何读）> 快照（跨进程平面段）>
-                // 全表读。快照形态的 行带 type_seg（终态 arena 区段）而
-                // type_set 为空——回填与比对 的双形态契约见
-                // AnalysisSlotRow::type_seg。ver/warm-empty 检查与
-                // 全表读路径同款。----
                 if (incr_candidate && !plan->degraded)
                 {
                     if (plan->warm_preloaded != nullptr)
                     {
                         for (const auto& [key, row] : *plan->warm_preloaded)
                         {
+                            (void)key;
                             if (row.ver != SLOT_VER)
                             {
                                 plan->degraded = true;
@@ -2703,36 +3073,15 @@ export namespace cg::analysis
                     }
                     else if (snap.has_value())
                     {
-                        // 快照恢复：warm 行集 = 快照终态全量（含被剔除槽的行——
-                        // warm 是写回 diff
-                        // 的基准，必须与"上批全表读"恒等）。类型
-                        // 集以区段引用承载（id 与快照域同域，restore 已自检），
-                        // ver 恒等由头部 slots_ver 校验背书。
-                        plan->warm.reserve(snap->data.slots.size() * 2);
-                        for (const snap::SlotRec& s : snap->data.slots)
-                        {
-                            cg::db::AnalysisSlotRow row;
-                            row.owner_key = s.owner_key;
-                            row.var_name = s.var_name;
-                            row.confidence = s.warm_confidence;
-                            row.source = s.warm_source;
-                            row.reason = s.warm_reason;
-                            row.truncated = s.truncated;
-                            row.ver = SLOT_VER;
-                            row.alias_src = s.alias_src;
-                            row.ret_src = s.ret_src;
-                            row.type_seg =
-                                std::pair<std::uint32_t, std::uint32_t>{
-                                    s.warm_off,
-                                    s.warm_len};
-                            plan->warm.emplace(
-                                hint_slot_key(row.owner_key, row.var_name),
-                                std::move(row));
-                        }
-                        warm = &plan->warm;
-                        plan->warm_loaded = warm;
-                        warm_from_snap = true;
+                        // 快照路径：上一轮结果已经在每条槽记录里（保留槽
+                        // 的记录平凡拷贝而来，重建槽采纳被剔除记录的结果），
+                        // 不物化成 SQL 形态的行集。
                         plan->warm_from_snap = true;
+                        if (snap->slots().empty() && !slots.empty())
+                        {
+                            plan->degraded = true;
+                            plan->degrade_reason = "warm-empty";
+                        }
                     }
                     else
                     {
@@ -2745,9 +3094,7 @@ export namespace cg::analysis
                                 plan->degrade_reason = "slot-ver";
                                 break;
                             }
-                            plan->warm.emplace(
-                                hint_slot_key(row.owner_key, row.var_name),
-                                std::move(row));
+                            plan->warm.emplace(row.id, std::move(row));
                         }
                         if (!plan->degraded)
                         {
@@ -2762,218 +3109,80 @@ export namespace cg::analysis
                         plan->degrade_reason = "warm-empty";
                     }
                 }
+                // 没有增量计划（全量重算）时没有行集，warm 为空。
+                if (warm != nullptr && !plan->degraded && !plan->warm_from_snap)
+                {
+                    adopt_warm_into_records();
+                }
                 t_warm = std::chrono::steady_clock::now();
             }
 
             /**
-             * @brief 类型集 intern：全库类型串按字典序赋号并回填槽初始区段。
+             * @brief 把行集里的上一轮结果装进每条槽的记录（驻留与整表读两
+             *        条路径）。
              *
-             * @internal 快照路径：类型域 = 快照域 ∪ 新串（有序并）+ 保序重
-             *           映射；实参静态批同步 intern 成 id 形态副本（仅已解
-             *           析站点参与传播）。
+             * @internal 类型集经区段驻留落 arena（相同的集合共享一段），
+             *           原因文本进文本区；行集里没有的槽保持"没有上一轮
+             *           结果"。
              */
-            void intern_type_sets()
+            void adopt_warm_into_records()
             {
-                // ---- 类型集 intern：全库类型串（槽终态 + 实参静态批 + warm
-                // 终态） 按字典序赋号，整数序 ==
-                // 字符串序——排序、去重与截断保留的子集和
-                // 字符串形态逐字节等价；空串最小，恒落 id 0（见
-                // EMPTY_TYPE_ID）。 快照路径：类型域 = 快照域（有序）∪
-                // 新串（脏槽 + 实参静态批）， 有序合并并构建保序重映射（旧 id →
-                // 新 id 严格递增），两个 arena 段重映射后序性质保持；warm
-                // 的串已在快照域，整段跳过 JSON 解析。 ----
+                for (HintSlot& slot : slots)
                 {
-                    std::unordered_set<std::string> distinct;
-                    distinct.insert(std::string{});
-                    for (const std::vector<std::string>& ts : pending_types)
+                    const auto wit = warm->find(
+                        cg::db::SlotId{slot.rec.owner_id, slot.rec.var_id});
+                    if (wit == warm->end())
                     {
-                        distinct.insert(ts.begin(), ts.end());
+                        continue;
                     }
-                    // 转型声称串参与赋号（终态空槽填充需要 id 形态）。
-                    for (const std::vector<std::string>& ts : slot_cast_claims)
-                    {
-                        distinct.insert(ts.begin(), ts.end());
-                    }
-                    for (const PropagatedSite& site : sites)
-                    {
-                        if (!site.callee_id.has_value())
-                        {
-                            continue;
-                        }
-                        for (const std::vector<std::string>& row :
-                             site.arg_types)
-                        {
-                            distinct.insert(row.begin(), row.end());
-                        }
-                    }
-                    // warm 槽的类型串也参与赋号（闭包外槽回填 intern
-                    // 表示需要它们）。
-                    if (incr_candidate && !plan->degraded && !warm_from_snap)
-                    {
-                        for (const auto& [key, row] : *warm)
-                        {
-                            for (const std::string& t :
-                                 parse_string_array(row.type_set))
-                            {
-                                distinct.insert(t);
-                            }
-                        }
-                    }
-                    if (snap.has_value())
-                    {
-                        // 恢复域 = 快照域 ∪
-                        // 新串（有序并）。快照域含已从库中消失的
-                        // 串（脏文件删除形态）是常态——内部编号有洞，对消费面不可
-                        // 观测（域是字典序超集，id 序 == 字符串序的性质保持）。
-                        std::vector<std::string> extra(
-                            distinct.begin(),
-                            distinct.end());
-                        std::ranges::sort(extra);
-                        extra.erase(
-                            std::unique(extra.begin(), extra.end()),
-                            extra.end());
-                        const std::vector<std::string>& old =
-                            snap->data.type_of_id;
-                        type_of_id.reserve(old.size() + extra.size());
-                        snap_id_remap.assign(old.size(), 0);
-                        std::size_t a = 0;
-                        std::size_t b = 0;
-                        while (a < old.size() || b < extra.size())
-                        {
-                            if (b >= extra.size())
-                            {
-                                snap_id_remap[a] = static_cast<std::int32_t>(
-                                    type_of_id.size());
-                                type_of_id.push_back(old[a]);
-                                ++a;
-                            }
-                            else if (a >= old.size() || extra[b] < old[a])
-                            {
-                                type_of_id.push_back(extra[b]);
-                                ++b;
-                            }
-                            else
-                            {
-                                snap_id_remap[a] = static_cast<std::int32_t>(
-                                    type_of_id.size());
-                                type_of_id.push_back(old[a]);
-                                ++a;
-                                if (extra[b] == old[a - 1])
-                                {
-                                    ++b; // 同串：快照侧映射后跳过新串侧
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        type_of_id.assign(distinct.begin(), distinct.end());
-                        std::ranges::sort(type_of_id);
-                    }
-                    id_of_type.reserve(type_of_id.size() * 2);
-                    for (std::size_t i = 0; i < type_of_id.size(); ++i)
-                    {
-                        id_of_type.emplace(
-                            type_of_id[i],
-                            static_cast<std::int32_t>(i));
-                    }
-                    if (snap.has_value())
-                    {
-                        // 快照初始 arena
-                        // 整段载入（元素重映射到恢复域），保留槽区段
-                        // 直指（区段内容即装载期收尾的 oracle
-                        // 后初始集）；区段驻留
-                        // 表按保留槽区段重建（与全量装载的逐槽登记同构）。
-                        std::vector<std::int32_t>& init_buf =
-                            snap->data.arena_init;
-                        for (std::int32_t& v : init_buf)
-                        {
-                            v = snap_id_remap[static_cast<std::size_t>(v)];
-                        }
-                        arena.buf = std::move(init_buf);
-                        const auto rededup =
-                            [&](std::uint32_t off, std::uint32_t len)
-                        {
-                            if (len == 0)
-                            {
-                                return;
-                            }
-                            const std::uint64_t h =
-                                TypeArena::span_hash(arena.view(off, len));
-                            auto& chain = arena.dedup[h];
-                            for (const auto& [o, l] : chain)
-                            {
-                                if (o == off && l == len)
-                                {
-                                    return; // 共享区段只登记一次
-                                }
-                            }
-                            chain.emplace_back(off, len);
-                        };
-                        for (std::size_t i = 0; i < slots.size(); ++i)
-                        {
-                            if (slot_from_snap.empty()
-                                || slot_from_snap[i] == 0)
-                            {
-                                continue;
-                            }
-                            const auto [off, len] = snap_init_segs[i];
-                            slots[i].type_off = off;
-                            slots[i].type_len = len;
-                            rededup(off, len);
-                        }
-                    }
-                    for (std::size_t i = 0; i < slots.size(); ++i)
-                    {
-                        if (!slot_from_snap.empty() && slot_from_snap[i] != 0)
-                        {
-                            continue; // 快照保留槽：初始区段已回填
-                        }
-                        // 初始槽区段经驻留落
-                        // arena：同集槽共享区段（区段级驻留的
-                        // 收益主体——非空类型集重复度高），arena 体积按 distinct
-                        // 集合计。
-                        const std::vector<std::int32_t> ids =
-                            intern_ids(pending_types[i]);
-                        const auto [off, len] = arena.append_dedup(
-                            std::span<const std::int32_t>{
-                                ids.data(),
-                                ids.size()});
-                        slots[i].type_off = off;
-                        slots[i].type_len = len;
-                    }
-                    pending_types.clear();
-                    pending_types.shrink_to_fit();
-                    // 实参静态批的 intern
-                    // 副本（仅被调用者已解析的站点参与传播）。
-                    arg_ids.resize(sites.size());
-                    for (std::size_t j = 0; j < sites.size(); ++j)
-                    {
-                        if (!sites[j].callee_id.has_value())
-                        {
-                            continue;
-                        }
-                        arg_ids[j].reserve(sites[j].arg_types.size());
-                        for (const std::vector<std::string>& row :
-                             sites[j].arg_types)
-                        {
-                            arg_ids[j].push_back(intern_ids(row));
-                        }
-                    }
+                    const cg::db::AnalysisSlotRow& row = wit->second;
+                    const auto [off, len] = arena.append_dedup(row.type_ids);
+                    slot.rec.warm_off = off;
+                    slot.rec.warm_len = len;
+                    slot.rec.warm_conf = row.confidence;
+                    slot.rec.warm_src = row.source;
+                    const auto [roff, rlen] = text.ref(text.add(row.reason));
+                    slot.rec.wreason_off = roff;
+                    slot.rec.wreason_len = rlen;
+                    slot.rec.warm_flags =
+                        row.truncated ? snap::warm_flags::truncated : 0U;
+                    slot.rec.alias_owner = row.alias_src.owner;
+                    slot.rec.alias_var = row.alias_src.var;
+                    slot.rec.ret_owner = row.ret_src.owner;
+                    slot.rec.ret_var = row.ret_src.var;
+                    slot.has_warm = true;
                 }
             }
 
-            /** @brief 类型串集 -> 有序去重的 intern id 集（warm 终态回填用）。
+            /**
+             * @brief 登记一个类型键文本，返回它的类型编号。
+             *
+             * @internal 已在本轮类型表里的文本直接取编号；不在的向字符串
+             *           表要编号（字符串表里也没有就当场驻留——编号按入库
+             *           先后分配，此后稳定）。
              */
             [[nodiscard]]
-            std::vector<std::int32_t> intern_ids(
-                const std::vector<std::string>& row)
+            cg::db::TypeId register_type_text(std::string_view text)
             {
-                std::vector<std::int32_t> ids;
-                ids.reserve(row.size());
-                for (const std::string& t : row)
+                if (const auto found = type_table.id_of(text))
                 {
-                    ids.push_back(id_of_type.at(t));
+                    return *found;
+                }
+                const cg::db::TypeId id = store.type_id_of(text);
+                type_table.add(id, text);
+                return id;
+            }
+
+            /** @brief 一组类型键文本的编号数组（升序、去重）。 */
+            [[nodiscard]]
+            std::vector<cg::db::TypeId> ids_of_texts(
+                const std::vector<std::string>& texts)
+            {
+                std::vector<cg::db::TypeId> ids;
+                ids.reserve(texts.size());
+                for (const std::string& text : texts)
+                {
+                    ids.push_back(register_type_text(text));
                 }
                 std::ranges::sort(ids);
                 ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -2981,125 +3190,261 @@ export namespace cg::analysis
             }
 
             /**
-             * @brief 快照初始态捕获（写侧）：装载收尾时刻的槽平面态。
+             * @brief 类型集落 arena 与实参批，并封本轮类型表。
              *
-             * @internal buf 在终态预拼接之前拍照（拼接段不属于初始态）；
-             *           序列化与指纹基线/seq 由调用方在提交事务内补齐。
+             * @internal 字符串形态的初始集在这里经类型表换成编号，落
+             *           arena 区段；实参静态批同步换成编号副本（仅已解析
+             *           站点参与传播）；转型声称缓冲的串登记进表（终态空
+             *           槽填充要编号）。arena 里已有的编号（快照前缀、驻
+             *           留行集采纳的上一轮结果）是同一个字符串表的编号，
+             *           原样可用，只把缺的文本补进表；保留槽的区段按记录
+             *           登记进驻留表。封表后自检：arena 里每个编号都在表
+             *           里（不在就是登记漏了，按编号反查会得到空文本，直
+             *           接报错，不带着错数据往下走）。
              */
-            void capture_snapshot_initial()
+            void build_type_order()
             {
-                // ---- 快照初始态捕获（写侧）：装载收尾时刻的槽平面态——oracle
-                // 已 跑后的初始区段、槽标量、var
-                // 域、类型域、行级别名边、槽源文件索 引、静态类型集。buf
-                // 在终态预拼接之前拍照（拼接段不属于初始态）。
-                // 序列化与指纹基线/seq 由调用方在提交事务内补齐，落盘在事务提交
-                // 成功之后（先库后快照）。----
-                if (plan != nullptr && plan->snap_dump != nullptr)
+                for (const std::int32_t v : arena.buf)
                 {
-                    snap::SnapshotData& sd = *plan->snap_dump;
-                    sd.slots_ver = static_cast<std::uint32_t>(SLOT_VER);
-                    sd.schema_version =
-                        static_cast<std::uint32_t>(cg::db::schema_version);
-                    sd.arena_init = arena.buf;
-                    sd.var_domain.reserve(var_of.size());
-                    for (const auto& [name, id] : var_of)
+                    register_type(v);
+                }
+                for (std::size_t i = 0; i < slots.size(); ++i)
+                {
+                    if (from_snap(i))
                     {
-                        sd.var_domain.emplace_back(name, id);
+                        arena.register_segment(
+                            slots[i].rec.init_off,
+                            slots[i].rec.init_len);
+                        arena.register_segment(
+                            slots[i].rec.warm_off,
+                            slots[i].rec.warm_len);
+                        continue; // 保留槽：初始区段已在 arena
                     }
-                    sd.next_var_id = next_var_id;
-                    sd.type_of_id = type_of_id;
-                    sd.row_alias.reserve(pending_row_alias.size());
-                    for (const auto& [slot, rel] : pending_row_alias)
+                    if (slots[i].has_warm
+                        && slots[i].rec.warm_off < arena.pinned)
                     {
-                        sd.row_alias.emplace_back(
-                            static_cast<std::uint32_t>(slot),
-                            rel);
+                        // 重建槽采纳的被剔除记录的结果：区段在快照前缀里。
+                        arena.register_segment(
+                            slots[i].rec.warm_off,
+                            slots[i].rec.warm_len);
                     }
-                    sd.slots.resize(slots.size());
-                    for (std::size_t i = 0; i < slots.size(); ++i)
+                    // 初始槽区段经驻留落 arena：同集槽共享区段（区段级
+                    // 驻留的收益主体——非空类型集重复度高），arena 体积
+                    // 按 distinct 集合计。
+                    const std::vector<cg::db::TypeId> ids =
+                        ids_of_texts(pending_types[i]);
+                    const auto [off, len] = arena.append_dedup(ids);
+                    slots[i].type_off = off;
+                    slots[i].type_len = len;
+                    slots[i].rec.init_off = off;
+                    slots[i].rec.init_len = len;
+                }
+                pending_types.clear();
+                pending_types.shrink_to_fit();
+                for (const cg::db::TypeId id : statics_flat)
+                {
+                    register_type(id);
+                }
+                // 转型声称串登记进表（终态空槽填充需要编号）。
+                for (const std::vector<std::string>& claims : slot_cast_claims)
+                {
+                    for (const std::string& claim : claims)
                     {
-                        const HintSlot& slot = slots[i];
-                        snap::SlotRec&  r = sd.slots[i];
-                        r.owner_key = slot.owner_key;
-                        r.var_name = slot.var_name;
-                        r.init_off = slot.type_off;
-                        r.init_len = slot.type_len;
-                        r.confidence = static_cast<int>(slot.confidence);
-                        r.source = static_cast<int>(slot.source);
-                        r.reason = slot.reason;
-                        r.related_var = slot.related_var;
-                        r.related_key = slot.related_key;
-                        r.param_index = slot.param_index;
-                        r.has_outparam_flow = slot.has_outparam_flow;
-                        r.derived_seed = slot_derived_seed[i] != 0;
-                        r.static_types = slot.static_types;
-                        auto& files = slot_file_list[i];
-                        std::ranges::sort(files);
-                        files.erase(
-                            std::unique(files.begin(), files.end()),
-                            files.end());
-                        r.files = std::move(files);
+                        static_cast<void>(register_type_text(claim));
+                    }
+                }
+                // 实参静态批的编号副本（仅被调用者已解析的站点参与传播）。
+                arg_ids.resize(sites.size());
+                for (std::size_t j = 0; j < sites.size(); ++j)
+                {
+                    if (!sites[j].callee_id.has_value())
+                    {
+                        continue;
+                    }
+                    arg_ids[j].reserve(sites[j].arg_types.size());
+                    for (const std::vector<std::string>& row :
+                         sites[j].arg_types)
+                    {
+                        arg_ids[j].push_back(ids_of_texts(row));
+                    }
+                }
+                type_table.seal();
+                for (const std::int32_t id : arena.buf)
+                {
+                    if (!type_table.has(id))
+                    {
+                        throw std::runtime_error(
+                            "cg.analysis.propagate: type id missing from "
+                            "the per-round type table");
                     }
                 }
             }
 
             /**
-             * @brief 快照终态 arena 预拼接：warm 区段重映射后一次性追加进
-             * arena。
+             * @brief 快照记录的先后：属主的规范行号小的在前，相同再看变
+             *        量名文本。
              *
-             * @internal warm 行的 type_seg 平移到拼接基址，回填点免逐槽 JSON
-             *           解析 + intern + append；降级批的拼接段成为死区，分代
-             *           压缩兜底回收。
+             * @internal 与线索表的读出次序是同一个规则：线索表按属主行
+             *           号、变量名文本读出，槽排在它第一条线索行的位置，
+             *           而属主的规范行号就是那条线索行记的属主行号（同一
+             *           唯一键只有一个符号行时恒成立）。同一属主下变量名
+             *           必不相同，这两个键给全部槽定出全序。
              */
-            void preconcat_warm_arena()
+            [[nodiscard]]
+            auto snapshot_record_less(std::size_t a, std::size_t b) const
+                -> bool
             {
-                // ---- 快照终态 arena 预拼接：warm 行的区段（恢复域 id
-                // 重映射后） 一次性追加进 arena，warm 行的 type_seg
-                // 平移到拼接基址——下方 warm 回填点直接平移区段，免逐槽 JSON
-                // 解析 + intern + append（装
-                // 载税的大头之一）。驻留表按终态区段重建（回填后的活区段与传播期
-                // add_types
-                // 的驻留查询同构）。降级批同样安全：拼接段成为死区，槽
-                // 区段引用不受影响，分代压缩兜底回收。 ----
-                if (warm_from_snap && incr_candidate && !plan->degraded)
+                const HintSlot& left = slots[a];
+                const HintSlot& right = slots[b];
+                return left.owner_id != right.owner_id
+                           ? left.owner_id < right.owner_id
+                           : left.var_name < right.var_name;
+            }
+
+            /**
+             * @brief 快照合成（写侧，装载收尾时）：身份与初始值。
+             *
+             * @internal 每槽一条记录，按 snapshot_record_less 的次序排：身份
+             *           与初始值取自槽的记录，区段经驻留落进合成用的 arena
+             *           （相同集合共享一段，没有死区），文本去重拼进合成用
+             *           的文本段；静态类型与源文件按记录次序拼成扁平数组；
+             *           行级别名边在预解析清空之前拍下，按它指向的记录位置
+             *           排好。上一轮结果字段留给收尾后的那次合成。指纹基
+             *           线与序列化由调用方在提交事务内补齐，落盘在事务提
+             *           交成功之后。
+             */
+            void capture_snapshot_initial()
+            {
+                if (plan == nullptr || plan->snap_dump == nullptr)
                 {
-                    std::vector<std::int32_t>& wb = snap->data.arena_warm;
-                    for (std::int32_t& v : wb)
+                    return;
+                }
+                snap::SnapshotData& sd = *plan->snap_dump;
+                compose_arena = TypeArena{};
+                compose_text.clear();
+                compose_text_refs.clear();
+                compose_order.resize(slots.size());
+                bool ordered = true;
+                for (std::size_t k = 0; k < compose_order.size(); ++k)
+                {
+                    compose_order[k] = static_cast<std::uint32_t>(k);
+                    if (k > 0 && snapshot_record_less(k, k - 1))
                     {
-                        v = snap_id_remap[static_cast<std::size_t>(v)];
-                    }
-                    const std::uint32_t wbase =
-                        static_cast<std::uint32_t>(arena.buf.size());
-                    arena.buf.insert(arena.buf.end(), wb.begin(), wb.end());
-                    const auto dedup_warm =
-                        [&](std::uint32_t off, std::uint32_t len)
-                    {
-                        if (len == 0)
-                        {
-                            return;
-                        }
-                        const std::uint64_t h =
-                            TypeArena::span_hash(arena.view(off, len));
-                        auto& chain = arena.dedup[h];
-                        for (const auto& [o, l] : chain)
-                        {
-                            if (o == off && l == len)
-                            {
-                                return;
-                            }
-                        }
-                        chain.emplace_back(off, len);
-                    };
-                    for (auto& [key, row] : plan->warm)
-                    {
-                        if (!row.type_seg.has_value())
-                        {
-                            continue;
-                        }
-                        row.type_seg->first += wbase;
-                        dedup_warm(row.type_seg->first, row.type_seg->second);
+                        ordered = false;
                     }
                 }
+                if (!ordered)
+                {
+                    std::sort(
+                        compose_order.begin(),
+                        compose_order.end(),
+                        [this](std::uint32_t a, std::uint32_t b)
+                        { return snapshot_record_less(a, b); });
+                }
+                sd.slots.assign(slots.size(), snap::SlotRec{});
+                sd.statics.clear();
+                sd.files.clear();
+                sd.row_alias.clear();
+                for (std::size_t k = 0; k < compose_order.size(); ++k)
+                {
+                    const HintSlot& slot = slots[compose_order[k]];
+                    snap::SlotRec&  r = sd.slots[k];
+                    r = slot.rec;
+                    const auto [ioff, ilen] = compose_arena.append_dedup(
+                        arena.view(slot.rec.init_off, slot.rec.init_len));
+                    r.init_off = ioff;
+                    r.init_len = ilen;
+                    r.init_conf = static_cast<int>(slot.confidence);
+                    r.init_src = static_cast<int>(slot.source);
+                    r.warm_off = 0;
+                    r.warm_len = 0;
+                    r.warm_conf = 0;
+                    r.warm_src = 0;
+                    r.wreason_off = 0;
+                    r.wreason_len = 0;
+                    r.warm_flags = 0;
+                    r.reserved = 0;
+                    r.alias_owner = 0;
+                    r.alias_var = 0;
+                    r.ret_owner = 0;
+                    r.ret_var = 0;
+                    const auto reason = compose_text_ref(slot.reason);
+                    r.reason_off = reason.first;
+                    r.reason_len = reason.second;
+                    const auto relvar = compose_text_ref(slot.related_var);
+                    r.relvar_off = relvar.first;
+                    r.relvar_len = relvar.second;
+                    const auto relkey = compose_text_ref(slot.related_key);
+                    r.relkey_off = relkey.first;
+                    r.relkey_len = relkey.second;
+                    const std::span<const cg::db::TypeId> ids =
+                        static_ids_of(slot);
+                    r.statics_off =
+                        static_cast<std::uint32_t>(sd.statics.size());
+                    sd.statics.insert(sd.statics.end(), ids.begin(), ids.end());
+                    r.statics_len = static_cast<std::uint32_t>(ids.size());
+                    const std::span<const cg::db::FileId> fspan =
+                        files_of(slot);
+                    // 源文件编号直接追加进扁平数组，在刚追加的尾段上就地
+                    // 排序去重，不为每个槽另建临时数组。
+                    r.files_off = static_cast<std::uint32_t>(sd.files.size());
+                    sd.files.insert(sd.files.end(), fspan.begin(), fspan.end());
+                    const auto tail_begin =
+                        sd.files.begin()
+                        + static_cast<std::ptrdiff_t>(r.files_off);
+                    std::ranges::sort(tail_begin, sd.files.end());
+                    sd.files.erase(
+                        std::unique(tail_begin, sd.files.end()),
+                        sd.files.end());
+                    r.files_len = static_cast<std::uint32_t>(sd.files.size())
+                                  - r.files_off;
+                }
+                // 行级别名边：槽换成它在文件里的记录位置，再按位置与文本
+                // 排好，边的先后也只由内容决定。
+                std::vector<std::pair<std::uint32_t, std::string_view>> aliases;
+                aliases.reserve(pending_row_alias.size());
+                if (!pending_row_alias.empty())
+                {
+                    std::vector<std::uint32_t> record_of(compose_order.size());
+                    for (std::size_t k = 0; k < compose_order.size(); ++k)
+                    {
+                        record_of[compose_order[k]] =
+                            static_cast<std::uint32_t>(k);
+                    }
+                    for (const auto& [slot, rel] : pending_row_alias)
+                    {
+                        aliases.emplace_back(record_of[slot], rel);
+                    }
+                    std::ranges::sort(aliases);
+                }
+                sd.row_alias.reserve(aliases.size());
+                for (const auto& [record_at, rel] : aliases)
+                {
+                    snap::RowAliasRec a;
+                    a.slot = record_at;
+                    const auto ref = compose_text_ref(rel);
+                    a.rel_off = ref.first;
+                    a.rel_len = ref.second;
+                    sd.row_alias.push_back(a);
+                }
+            }
+
+            /** @brief 合成文本段：同一段文本只拼一次，返回它的引用。 */
+            [[nodiscard]]
+            auto compose_text_ref(std::string_view s)
+                -> std::pair<std::uint32_t, std::uint32_t>
+            {
+                if (const auto it = compose_text_refs.find(s);
+                    it != compose_text_refs.end())
+                {
+                    return it->second;
+                }
+                const std::pair<std::uint32_t, std::uint32_t> ref{
+                    static_cast<std::uint32_t>(compose_text.size()),
+                    static_cast<std::uint32_t>(s.size())};
+                compose_text.append(s);
+                compose_text_refs.emplace(std::string{s}, ref);
+                return ref;
             }
 
             /**
@@ -3157,8 +3502,10 @@ export namespace cg::analysis
                     }
                     if (incr_candidate)
                     {
-                        slots_of_owner[slots[i].owner_key].push_back(
-                            static_cast<std::uint32_t>(i));
+                        slots_of_owner
+                            .try_emplace(std::string{slots[i].owner_key})
+                            .first->second.push_back(
+                                static_cast<std::uint32_t>(i));
                     }
                 }
                 // 行级多源边解析（收集点见装载循环）：写回行/壳字段写行的每条
@@ -3318,7 +3665,7 @@ export namespace cg::analysis
                                       SlotKey{callee_canon, pv->second})
                                 : param_of.end();
                         if (target != param_of.end()
-                            && slots[target->second].has_outparam_flow)
+                            && slots[target->second].has_outparam_flow())
                         {
                             site_wb[j].push_back(
                                 WbEdge{
@@ -3359,8 +3706,8 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             std::optional<std::size_t> resolve_alias_slot(
-                const std::string& owner,
-                const std::string& rel)
+                std::string_view owner,
+                std::string_view rel)
             {
                 if (rel.empty())
                 {
@@ -3419,6 +3766,94 @@ export namespace cg::analysis
                 return resolve_alias_slot(slot.owner_key, slot.related_var);
             }
 
+            /** @brief 槽的稳定编号：写库、写快照、查上一轮结果的键。 */
+            [[nodiscard]]
+            static auto slot_id_of(const HintSlot& slot) -> cg::db::SlotId
+            {
+                return {slot.rec.owner_id, slot.rec.var_id};
+            }
+
+            /** @brief 源槽的稳定编号：源槽下标有值就是那个槽的编号，没有
+             *        下标就是全 0（没有源）。 */
+            [[nodiscard]]
+            auto slot_id_of(const std::optional<std::size_t>& src) const
+                -> cg::db::SlotId
+            {
+                return src.has_value() ? slot_id_of(slots[*src])
+                                       : cg::db::SlotId{};
+            }
+
+            /** @brief 槽键的整数形态（内存索引键；集合命中判定用）。 */
+            [[nodiscard]]
+            static auto slot_key_of(const HintSlot& slot) -> SlotKey
+            {
+                return {slot.owner_id, slot.rec.var_id};
+            }
+
+            /** @brief 把槽标进脏闭包（种子）。 */
+            void seed_slot(std::size_t i) { slot_in_closure[i] = 1; }
+
+            /** @brief 脏闭包搜索：槽不在闭包里就并进去并入队（已在闭包
+             *        里则不动）。 */
+            void visit_slot(std::uint32_t d)
+            {
+                if (!slot_in_closure[d])
+                {
+                    slot_in_closure[d] = 1;
+                    ++closure_visited;
+                    closure_bfs.emplace_back(false, d);
+                }
+            }
+
+            /**
+             * @brief 脏闭包搜索：站点入队。
+             *
+             * @internal 站点还没 due 时置 due，propagates 为真就标成要展
+             *           开目标的一类并入队；已经 due 的站点被升级成要展
+             *           开的一类时补入队，以便展开它的目标。
+             */
+            void visit_site(std::uint32_t j, bool propagates)
+            {
+                if (!site_due[j])
+                {
+                    site_due[j] = 1;
+                    if (propagates)
+                    {
+                        site_propagates[j] = 1;
+                    }
+                    ++closure_visited;
+                    closure_bfs.emplace_back(true, j);
+                }
+                else if (propagates && !site_propagates[j])
+                {
+                    site_propagates[j] = 1;
+                    closure_bfs.emplace_back(true, j);
+                }
+            }
+
+            /**
+             * @brief 增量种子判定：一对（属主键，变量名）是否有"删除根源"。
+             *
+             * @internal 属主在被删符号键集或旧被调用者键集里，或者这一对
+             *           命中被删行涉及的旧槽集。保守集：源槽/源符号的消失
+             *           有删除根源（被删符号键或名、被删行捕获）——历史投
+             *           递可能只送了重复类型却降过置信度/改写过原因，不能
+             *           用"类型集相等"证明无害，必须种子。
+             */
+            [[nodiscard]]
+            bool doomed_pair(std::string_view owner, std::string_view var)
+            {
+                if (seed_doomed_keys.contains(owner)
+                    || seed_prev_callees.contains(owner))
+                {
+                    return true;
+                }
+                const auto oid = canon_of_key(owner);
+                const auto vit = var_of.find(var);
+                return oid.has_value() && vit != var_of.end()
+                       && prev_slot_set.contains(SlotKey{*oid, vit->second});
+            }
+
             /**
              * @brief 增量路径：种子构造 + 脏闭包 + warm 回填。
              *
@@ -3443,80 +3878,51 @@ export namespace cg::analysis
                 site_due.assign(sites.size(), 0);
                 if (incr_candidate && !plan->degraded)
                 {
-                    std::unordered_set<std::string_view> prev_callee_set;
                     if (plan->prev_callee_keys != nullptr)
                     {
-                        prev_callee_set.insert(
+                        seed_prev_callees.insert(
                             plan->prev_callee_keys->begin(),
                             plan->prev_callee_keys->end());
                     }
-                    // 旧槽键集合走整数键：owner/var
-                    // 解析失败的旧键直接丢弃——失败
-                    // 意味着该宿主/变量已无任何存活槽，contains 对任何槽键恒
-                    // false （与字符串形态"拼出来也永不等于任何槽键"同义）。
-                    std::unordered_set<SlotKey, SlotKeyHash> prev_slot_set;
+                    // 旧槽键集合走整数键：旧槽键是稳定编号（属主的唯一键
+                    // 编号加变量名编号），属主按编号换成规范符号行号，变量
+                    // 名编号就是内存里的变量名编号。属主解析失败的旧键直
+                    // 接丢弃——失败意味着该宿主已无任何存活槽；变量名不在
+                    // var 域的旧键拼出来的键对任何槽键恒不等（与字符串形态
+                    // "拼出来也永不等于任何槽键"同义）。
                     if (plan->prev_slots != nullptr)
                     {
-                        for (const auto& [owner, var] : *plan->prev_slots)
+                        for (const cg::db::SlotId& old : *plan->prev_slots)
                         {
-                            const auto oid = canon_of_key(owner);
-                            const auto vit = var_of.find(var);
-                            if (oid.has_value() && vit != var_of.end())
+                            const auto oid = canon_of_key_id.find(old.owner);
+                            if (oid != canon_of_key_id.end())
                             {
                                 prev_slot_set.insert(
-                                    SlotKey{*oid, vit->second});
+                                    SlotKey{oid->second, old.var});
                             }
                         }
                     }
-                    const auto slot_key_of = [](const HintSlot& slot)
-                    { return hint_slot_key(slot.owner_key, slot.var_name); };
-                    // 槽键的整数形态（与 slot_key_of 同一键判定的整数版；
-                    // 集合命中判定用它，warm 表查找仍用字符串键——warm
-                    // 行是持久化态）。
-                    const auto slot_key_id = [](const HintSlot& slot)
-                    { return SlotKey{slot.owner_id, slot.var_id}; };
-                    const auto seed_slot = [&](std::size_t i)
-                    { slot_in_closure[i] = 1; };
                     std::size_t n_r1 = 0, n_r4 = 0, n_r5 = 0;
-                    std::unordered_set<std::string_view> doomed_set;
                     if (plan->doomed_keys != nullptr)
                     {
-                        doomed_set.insert(
+                        seed_doomed_keys.insert(
                             plan->doomed_keys->begin(),
                             plan->doomed_keys->end());
                     }
-                    std::unordered_set<std::string_view> doomed_name_set;
+                    cg::util::StringViewSet doomed_name_set;
                     if (plan->doomed_names != nullptr)
                     {
                         doomed_name_set.insert(
                             plan->doomed_names->begin(),
                             plan->doomed_names->end());
                     }
-                    // 保守集：源槽/源符号的消失有 D
-                    // 根源（被删符号键或名、被删行
-                    // 捕获）——历史投递可能只送了重复类型却降过置信度/改写过原因，
-                    // 不能用"类型集相等"证明无害，必须种子。
-                    const auto doomed_pair =
-                        [&](std::string_view owner, std::string_view var)
-                    {
-                        if (doomed_set.contains(owner)
-                            || prev_callee_set.contains(owner))
-                        {
-                            return true;
-                        }
-                        const auto oid = canon_of_key(owner);
-                        const auto vit = var_of.find(var);
-                        return oid.has_value() && vit != var_of.end()
-                               && prev_slot_set.contains(
-                                   SlotKey{*oid, vit->second});
-                    };
                     // 槽种子 + 覆盖检查（非脏槽必须有 warm 行，否则不可重建）。
                     for (std::size_t i = 0; i < slots.size() && !plan->degraded;
                          ++i)
                     {
-                        const HintSlot&   slot = slots[i];
-                        const std::string key = slot_key_of(slot);
-                        bool              seeded = false;
+                        const HintSlot&      slot = slots[i];
+                        const cg::db::SlotId key = slot_id_of(slot);
+                        bool                 seeded = false;
                         // 行在脏文件，或 owner
                         // 符号在脏文件（重写即输入变化）。
                         if (slot_row_dirty[i])
@@ -3537,8 +3943,8 @@ export namespace cg::analysis
                         }
                         // 被删行下游（捕获的旧槽键 / 旧被调用者的全部槽）。
                         if (!seeded
-                            && (prev_slot_set.contains(slot_key_id(slot))
-                                || prev_callee_set.contains(
+                            && (prev_slot_set.contains(slot_key_of(slot))
+                                || seed_prev_callees.contains(
                                     std::string_view{slot.owner_key})))
                         {
                             seeded = true;
@@ -3560,7 +3966,7 @@ export namespace cg::analysis
                             // 解析失败——多源口径
                             // 下槽级可能活着而某条行级边已死，删失传播按那条
                             // rel 判 D 根源）。
-                            const std::string& alias_rel =
+                            const std::string_view alias_rel =
                                 !slot.related_var.empty()
                                     ? slot.related_var
                                     : row_alias_dead_rel[i];
@@ -3602,12 +4008,13 @@ export namespace cg::analysis
                                     }
                                     else
                                     {
-                                        d_rooted = doomed_set.contains(
-                                                       std::string_view{
-                                                           slot.related_key})
-                                                   || prev_callee_set.contains(
-                                                       std::string_view{
-                                                           slot.related_key});
+                                        d_rooted =
+                                            seed_doomed_keys.contains(
+                                                std::string_view{
+                                                    slot.related_key})
+                                            || seed_prev_callees.contains(
+                                                std::string_view{
+                                                    slot.related_key});
                                         if (!d_rooted)
                                         {
                                             if (const auto id = lookup.by_key(
@@ -3683,8 +4090,8 @@ export namespace cg::analysis
                                         const std::string_view fkey =
                                             fn_var->first;
                                         d_rooted =
-                                            doomed_set.contains(fkey)
-                                            || prev_callee_set.contains(fkey)
+                                            seed_doomed_keys.contains(fkey)
+                                            || seed_prev_callees.contains(fkey)
                                             || doomed_pair(
                                                 fkey,
                                                 fn_var->second);
@@ -3714,29 +4121,25 @@ export namespace cg::analysis
                         }
                         if (!seeded)
                         {
-                            const auto wit = warm->find(key);
-                            if (wit == warm->end())
+                            if (!slots[i].has_warm)
                             {
                                 if (!slot_row_dirty[i])
                                 {
                                     plan->degraded = true; // 覆盖缺口：整体降级
-                                    plan->degrade_reason =
-                                        "warm-coverage:" + key;
+                                    plan->degrade_reason = std::format(
+                                        "warm-coverage:{}\x1f{}",
+                                        key.owner,
+                                        key.var);
                                 }
                                 seeded = true; // 新槽（行必在 D）：按种子重算
                             }
                             else
                             {
-                                const std::string cur_alias =
-                                    l1_src_of[i].has_value()
-                                        ? slot_key_of(slots[*l1_src_of[i]])
-                                        : std::string{};
-                                const std::string cur_ret =
-                                    c_src_of[i].has_value()
-                                        ? slot_key_of(slots[*c_src_of[i]])
-                                        : std::string{};
-                                if (wit->second.alias_src != cur_alias
-                                    || wit->second.ret_src != cur_ret)
+                                // 源槽漂移检查：上次运行记下的源槽编号与这次
+                                // 解析出的源槽编号比较（全 0 表示没有源）。
+                                const snap::SlotRec& rec = slots[i].rec;
+                                if (rec.alias_id() != slot_id_of(l1_src_of[i])
+                                    || rec.ret_id() != slot_id_of(c_src_of[i]))
                                 {
                                     seeded = true;
                                     ++n_r5;
@@ -3746,7 +4149,7 @@ export namespace cg::analysis
                         // 层级变化：out_param_this 的派生闭包在装载期按 extends
                         // 展开。
                         if (!seeded && plan->hierarchy_changed
-                            && slot_derived_seed[i])
+                            && slots[i].derived_seed())
                         {
                             seeded = true;
                         }
@@ -3765,7 +4168,7 @@ export namespace cg::analysis
                     //   callee_key 无 FK，被调用者删除也存活，跨文件扇入
                     //   形态同样覆盖） / 实参源漂移（@fld 字段槽或 @fn
                     //   返回槽解析失败 = 旧边消失）。
-                    std::vector<char> site_propagates(sites.size(), 0);
+                    site_propagates.assign(sites.size(), 0);
                     std::vector<char> site_flip(sites.size(), 0);
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
@@ -3905,28 +4308,28 @@ export namespace cg::analysis
                     {
                         // bfs 条目：(槽, 下标) / (站点, 下标)；site_propagates
                         // 区分 类 A（展开目标）与类 B（只处理，不展开）。
-                        std::vector<std::pair<bool, std::size_t>> bfs;
-                        std::size_t                               visited = 0;
+                        closure_bfs.clear();
+                        closure_visited = 0;
                         for (std::size_t i = 0; i < slots.size(); ++i)
                         {
                             if (slot_in_closure[i])
                             {
-                                bfs.emplace_back(false, i);
-                                ++visited;
+                                closure_bfs.emplace_back(false, i);
+                                ++closure_visited;
                             }
                         }
                         for (std::size_t j = 0; j < sites.size(); ++j)
                         {
                             if (site_due[j])
                             {
-                                bfs.emplace_back(true, j);
-                                ++visited;
+                                closure_bfs.emplace_back(true, j);
+                                ++closure_visited;
                             }
                         }
                         std::size_t qi = 0;
-                        while (qi < bfs.size())
+                        while (qi < closure_bfs.size())
                         {
-                            if (visited > plan->closure_budget)
+                            if (closure_visited > plan->closure_budget)
                             {
                                 plan->degraded = true;
                                 std::size_t seed_slots = 0;
@@ -3942,7 +4345,7 @@ export namespace cg::analysis
                                 plan->degrade_reason = std::format(
                                     "closure-budget visited={} seeds={} classA={} "
                                     "r1={} r4={} r5={}",
-                                    visited,
+                                    closure_visited,
                                     seed_slots,
                                     due_a,
                                     n_r1,
@@ -3950,7 +4353,7 @@ export namespace cg::analysis
                                     n_r5);
                                 break;
                             }
-                            const auto [is_site, idx] = bfs[qi++];
+                            const auto [is_site, idx] = closure_bfs[qi++];
                             if (is_site)
                             {
                                 if (!site_propagates[idx])
@@ -3959,45 +4362,23 @@ export namespace cg::analysis
                                 }
                                 for (const ArgFlow& f : site_args[idx])
                                 {
-                                    if (f.target != NPOS
-                                        && !slot_in_closure[f.target])
+                                    if (f.target != NPOS)
                                     {
-                                        slot_in_closure[f.target] = 1;
-                                        ++visited;
-                                        bfs.emplace_back(false, f.target);
+                                        visit_slot(f.target);
                                     }
                                     for (const std::uint32_t dst :
                                          f.family_targets)
                                     {
-                                        if (!slot_in_closure[dst])
-                                        {
-                                            slot_in_closure[dst] = 1;
-                                            ++visited;
-                                            bfs.emplace_back(false, dst);
-                                        }
+                                        visit_slot(dst);
                                     }
                                 }
                                 for (const WbEdge& wb : site_wb[idx])
                                 {
-                                    if (!slot_in_closure[wb.dst])
-                                    {
-                                        slot_in_closure[wb.dst] = 1;
-                                        ++visited;
-                                        bfs.emplace_back(false, wb.dst);
-                                    }
+                                    visit_slot(wb.dst);
                                 }
                             }
                             else
                             {
-                                const auto visit_slot = [&](std::uint32_t d)
-                                {
-                                    if (!slot_in_closure[d])
-                                    {
-                                        slot_in_closure[d] = 1;
-                                        ++visited;
-                                        bfs.emplace_back(false, d);
-                                    }
-                                };
                                 for (const std::uint32_t d : l1_deps[idx])
                                 {
                                     visit_slot(d);
@@ -4006,26 +4387,6 @@ export namespace cg::analysis
                                 {
                                     visit_slot(d);
                                 }
-                                const auto visit_site =
-                                    [&](std::uint32_t j, bool propagates)
-                                {
-                                    if (!site_due[j])
-                                    {
-                                        site_due[j] = 1;
-                                        if (propagates)
-                                        {
-                                            site_propagates[j] = 1;
-                                        }
-                                        ++visited;
-                                        bfs.emplace_back(true, j);
-                                    }
-                                    else if (propagates && !site_propagates[j])
-                                    {
-                                        site_propagates[j] = 1;
-                                        // 升级为类 A：补入队以展开其目标。
-                                        bfs.emplace_back(true, j);
-                                    }
-                                };
                                 for (const std::uint32_t j : a_src_sites[idx])
                                 {
                                     visit_site(j, true);
@@ -4043,7 +4404,7 @@ export namespace cg::analysis
                         }
                         if (!plan->degraded)
                         {
-                            plan->closure = visited;
+                            plan->closure = closure_visited;
                             // 回填分两遍：先校验后改写——任何降级决不发生在已改写
                             // 之后（全量模式绝不能带着 warm 残值跑：add_types
                             // 只增，
@@ -4052,8 +4413,7 @@ export namespace cg::analysis
                             bool covered = true;
                             for (std::size_t i = 0; i < slots.size(); ++i)
                             {
-                                if (!slot_in_closure[i]
-                                    && !warm->contains(slot_key_of(slots[i])))
+                                if (!slot_in_closure[i] && !slots[i].has_warm)
                                 {
                                     covered = false;
                                     break;
@@ -4066,57 +4426,98 @@ export namespace cg::analysis
                             }
                             else
                             {
+                                // 闭包外槽：本轮值直接取记录里的上一轮结果（只
+                                // 读，记录本身不动）。
                                 for (std::size_t i = 0; i < slots.size(); ++i)
                                 {
-                                    if (slot_in_closure[i])
+                                    if (slot_in_closure[i]
+                                        || !slots[i].has_warm)
                                     {
                                         continue;
                                     }
-                                    const auto wit =
-                                        warm->find(slot_key_of(slots[i]));
-                                    if (wit == warm->end())
-                                    {
-                                        continue; // 校验已排除；防御性保持初始值
-                                    }
-                                    HintSlot& slot = slots[i];
-                                    if (wit->second.type_seg.has_value())
-                                    {
-                                        // 快照形态：终态区段已在
-                                        // arena（预拼接段）， 直接平移——与 JSON
-                                        // 解析 + intern + append 恒等（同域
-                                        // id、id 序 == 字符串序，区段相
-                                        // 等当且仅当物化串集相等）。
-                                        slot.type_off =
-                                            wit->second.type_seg->first;
-                                        slot.type_len =
-                                            wit->second.type_seg->second;
-                                    }
-                                    else
-                                    {
-                                        const std::vector<std::int32_t>
-                                            warm_ids =
-                                                intern_ids(parse_string_array(
-                                                    wit->second.type_set));
-                                        const auto [woff, wlen] =
-                                            arena.append_dedup(
-                                                std::span<const std::int32_t>{
-                                                    warm_ids.data(),
-                                                    warm_ids.size()});
-                                        slot.type_off = woff;
-                                        slot.type_len = wlen;
-                                    }
-                                    slot.confidence =
-                                        static_cast<Confidence>(std::clamp(
-                                            wit->second.confidence,
-                                            0,
-                                            3));
-                                    slot.source = source_of(wit->second.source);
-                                    slot.reason = wit->second.reason;
-                                    slot.truncated_here = wit->second.truncated;
+                                    HintSlot&            slot = slots[i];
+                                    const snap::SlotRec& rec = slot.rec;
+                                    slot.type_off = rec.warm_off;
+                                    slot.type_len = rec.warm_len;
+                                    slot.confidence = static_cast<Confidence>(
+                                        std::clamp(rec.warm_conf, 0, 3));
+                                    slot.source = source_of(rec.warm_src);
+                                    slot.reason = text.at(
+                                        rec.wreason_off,
+                                        rec.wreason_len);
+                                    slot.truncated_here =
+                                        (rec.warm_flags
+                                         & snap::warm_flags::truncated)
+                                        != 0;
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            /**
+             * @brief 传播四阶段的队列位面：实参→形参（arg_param）、
+             *        入参反传族并集扇投（param_fanout）、写回
+             *        （writeback）、返回值→调用点（return_flow）。
+             */
+            enum class Phase : std::uint8_t
+            {
+                kArgParam,
+                kParamFanout,
+                kWriteback,
+                kReturnFlow
+            };
+
+            /**
+             * @brief 不动点的四阶段队列位面：每个阶段一张"本轮待处理"与
+             *        一张"下一轮待处理"（槽位面与槽下标对齐，站点位面与
+             *        站点下标对齐）。
+             */
+            struct DueQueues
+            {
+                std::vector<char> arg_param_due, arg_param_next;
+                std::vector<char> param_fanout_due, param_fanout_next;
+                std::vector<char> writeback_due, writeback_next;
+                std::vector<char> return_flow_due, return_flow_next;
+            };
+
+            /** @brief 不动点的队列位面（run_fixed_point 开头清零）。 */
+            DueQueues due;
+
+            /**
+             * @brief 槽 s 变更（新增类型 / 置信度下探 / 截断标记首置）时
+             *        的下游扇出。
+             *
+             * @internal cur/pos 描述当前执行的阶段与扫描位（同阶段同轮的
+             *           位置规则）：变更扇出落在当前扫描位之后的项本轮处
+             *           理、之前的下一轮处理。
+             */
+            void fan_out(std::size_t s, Phase cur, std::size_t pos)
+            {
+                for (const std::uint32_t d : l1_deps[s])
+                {
+                    (cur == Phase::kArgParam && d > pos
+                         ? due.arg_param_due[d]
+                         : due.arg_param_next[d]) = 1;
+                }
+                for (const std::uint32_t j : a_src_sites[s])
+                {
+                    (cur == Phase::kParamFanout && j > pos
+                         ? due.param_fanout_due[j]
+                         : due.param_fanout_next[j]) = 1;
+                }
+                for (const std::uint32_t j : b_param_sites[s])
+                {
+                    (cur == Phase::kWriteback && j > pos
+                         ? due.writeback_due[j]
+                         : due.writeback_next[j]) = 1;
+                }
+                for (const std::uint32_t d : c_consumers[s])
+                {
+                    (cur == Phase::kReturnFlow && d > pos
+                         ? due.return_flow_due[d]
+                         : due.return_flow_next[d]) = 1;
                 }
             }
 
@@ -4143,26 +4544,16 @@ export namespace cg::analysis
                 constexpr std::int64_t MAX_WORK = 2'000'000;
                 std::int64_t           work = 0;
                 auto t_return_flow_0 = std::chrono::steady_clock::now();
-                /**
-                 * @brief 传播四阶段的队列位面：实参→形参（arg_param）、
-                 *         入参反传族并集扇投（param_fanout）、写回
-                 *         （writeback）、返回值→调用点（return_flow）。
-                 */
-                enum class Phase : std::uint8_t
-                {
-                    kArgParam,
-                    kParamFanout,
-                    kWriteback,
-                    kReturnFlow
-                };
-                std::vector<char> arg_param_due(slots.size(), 0),
-                    arg_param_next(slots.size(), 0);
-                std::vector<char> param_fanout_due(sites.size(), 0),
-                    param_fanout_next(sites.size(), 0);
-                std::vector<char> writeback_due(sites.size(), 0),
-                    writeback_next(sites.size(), 0);
-                std::vector<char> return_flow_due(slots.size(), 0),
-                    return_flow_next(slots.size(), 0);
+                // 不动点的四阶段队列位面全部清零（槽位面与槽下标对齐，
+                // 站点位面与站点下标对齐）。
+                due.arg_param_due.assign(slots.size(), 0);
+                due.arg_param_next.assign(slots.size(), 0);
+                due.param_fanout_due.assign(sites.size(), 0);
+                due.param_fanout_next.assign(sites.size(), 0);
+                due.writeback_due.assign(sites.size(), 0);
+                due.writeback_next.assign(sites.size(), 0);
+                due.return_flow_due.assign(slots.size(), 0);
+                due.return_flow_next.assign(slots.size(), 0);
                 // 增量成立时 due 集 = 闭包（槽）∪
                 // 直配站点；否则全量形态（有源槽/
                 // 已解析站点全部入队）——被跳过的访问是可证明 no-op 的既有论证在
@@ -4178,11 +4569,11 @@ export namespace cg::analysis
                             if (l1_src_of[i].has_value()
                                 || !row_alias_of[i].empty())
                             {
-                                arg_param_due[i] = 1;
+                                due.arg_param_due[i] = 1;
                             }
                             if (c_src_of[i].has_value())
                             {
-                                return_flow_due[i] = 1;
+                                due.return_flow_due[i] = 1;
                             }
                         }
                     }
@@ -4190,10 +4581,10 @@ export namespace cg::analysis
                     {
                         if (site_due[j] && sites[j].callee_id.has_value())
                         {
-                            param_fanout_due[j] = 1;
+                            due.param_fanout_due[j] = 1;
                             if (!sites[j].arg_vars.empty())
                             {
-                                writeback_due[j] = 1;
+                                due.writeback_due[j] = 1;
                             }
                         }
                     }
@@ -4205,57 +4596,26 @@ export namespace cg::analysis
                         if (l1_src_of[i].has_value()
                             || !row_alias_of[i].empty())
                         {
-                            arg_param_due[i] = 1;
+                            due.arg_param_due[i] = 1;
                         }
                         if (c_src_of[i].has_value())
                         {
-                            return_flow_due[i] = 1;
+                            due.return_flow_due[i] = 1;
                         }
                     }
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
                         if (sites[j].callee_id.has_value())
                         {
-                            param_fanout_due[j] = 1;
+                            due.param_fanout_due[j] = 1;
                             if (!sites[j].arg_vars.empty())
                             {
-                                writeback_due[j] = 1;
+                                due.writeback_due[j] = 1;
                             }
                         }
                     }
                 }
                 out.incremental = incr_applied;
-                // 槽 s 变更（新增类型 / 置信度下探 /
-                // 截断标记首置）时的下游扇出； cur/pos
-                // 描述当前执行的阶段与扫描位（同阶段同轮的位置规则）。
-                const auto fan_out =
-                    [&](std::size_t s, Phase cur, std::size_t pos)
-                {
-                    for (const std::uint32_t d : l1_deps[s])
-                    {
-                        (cur == Phase::kArgParam && d > pos
-                             ? arg_param_due[d]
-                             : arg_param_next[d]) = 1;
-                    }
-                    for (const std::uint32_t j : a_src_sites[s])
-                    {
-                        (cur == Phase::kParamFanout && j > pos
-                             ? param_fanout_due[j]
-                             : param_fanout_next[j]) = 1;
-                    }
-                    for (const std::uint32_t j : b_param_sites[s])
-                    {
-                        (cur == Phase::kWriteback && j > pos
-                             ? writeback_due[j]
-                             : writeback_next[j]) = 1;
-                    }
-                    for (const std::uint32_t d : c_consumers[s])
-                    {
-                        (cur == Phase::kReturnFlow && d > pos
-                             ? return_flow_due[d]
-                             : return_flow_next[d]) = 1;
-                    }
-                };
                 for (int round = 0; round < MAX_ROUNDS; ++round)
                 {
                     ++out.rounds;
@@ -4270,16 +4630,16 @@ export namespace cg::analysis
                     // 函数内阶段：同函数别名/拷贝。
                     for (std::size_t i = 0; i < slots.size(); ++i)
                     {
-                        arg_param_due[i] |= arg_param_next[i];
-                        arg_param_next[i] = 0;
+                        due.arg_param_due[i] |= due.arg_param_next[i];
+                        due.arg_param_next[i] = 0;
                     }
                     for (std::size_t i = 0; i < slots.size(); ++i)
                     {
-                        if (!arg_param_due[i])
+                        if (!due.arg_param_due[i])
                         {
                             continue;
                         }
-                        arg_param_due[i] = 0;
+                        due.arg_param_due[i] = 0;
                         HintSlot& slot = slots[i];
                         // 源列表：槽级别名（单值）+
                         // 行级多源边（写回/壳字段写行，
@@ -4302,12 +4662,16 @@ export namespace cg::analysis
                                 slots[src].type_off,
                                 slots[src].type_len);
                             std::vector<std::int32_t> cap;
+                            // 截断留字典序名次靠前的（名次见本轮类型表）；
+                            // 源槽区段按编号升序，所以先按名次挑再排回
+                            // 升序（后面的并集归并要求升序）。
                             if (types.size()
                                 > static_cast<std::size_t>(MAX_TYPES))
                             {
-                                cap.assign(
-                                    types.begin(),
-                                    types.begin() + MAX_TYPES);
+                                cap = typeorder::truncate_by_rank(
+                                    type_table,
+                                    types,
+                                    static_cast<std::size_t>(MAX_TYPES));
                                 types = cap;
                                 out.budget_exhausted = true;
                                 slot.truncated_here = true;
@@ -4339,16 +4703,16 @@ export namespace cg::analysis
                         std::chrono::steady_clock::now();
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
-                        param_fanout_due[j] |= param_fanout_next[j];
-                        param_fanout_next[j] = 0;
+                        due.param_fanout_due[j] |= due.param_fanout_next[j];
+                        due.param_fanout_next[j] = 0;
                     }
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
-                        if (!param_fanout_due[j])
+                        if (!due.param_fanout_due[j])
                         {
                             continue;
                         }
-                        param_fanout_due[j] = 0;
+                        due.param_fanout_due[j] = 0;
                         for (const ArgFlow& f : site_args[j])
                         {
                             std::span<const std::int32_t> batch;
@@ -4383,12 +4747,14 @@ export namespace cg::analysis
                             }
                             bool                      types_truncated = false;
                             std::vector<std::int32_t> cap;
+                            // 截断留字典序名次靠前的，挑完排回编号升序。
                             if (batch.size()
                                 > static_cast<std::size_t>(MAX_TYPES))
                             {
-                                cap.assign(
-                                    batch.begin(),
-                                    batch.begin() + MAX_TYPES);
+                                cap = typeorder::truncate_by_rank(
+                                    type_table,
+                                    batch,
+                                    static_cast<std::size_t>(MAX_TYPES));
                                 batch = cap;
                                 out.budget_exhausted = true;
                                 types_truncated = true;
@@ -4412,6 +4778,16 @@ export namespace cg::analysis
                                 // 时整体不裁（对称守卫，防闭包缺边饿死真
                                 // 决议）。全批不可解析的目标零投递（通道
                                 // 在、证据不在——不置 fed 标记）。
+                                // 多个目标槽逐个投递：第一次投递可能让 arena
+                                // 扩容搬家，批若指向 arena 就悬空了，先拷成
+                                // 稳定的一份再逐个裁剪投递。
+                                if (f.family_targets.size() > 1)
+                                {
+                                    fanout_batch.assign(
+                                        batch.begin(),
+                                        batch.end());
+                                    batch = fanout_batch;
+                                }
                                 for (const std::uint32_t dst : f.family_targets)
                                 {
                                     family_clip_batch(dst, batch, true);
@@ -4486,16 +4862,16 @@ export namespace cg::analysis
                     const auto t_writeback_0 = std::chrono::steady_clock::now();
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
-                        writeback_due[j] |= writeback_next[j];
-                        writeback_next[j] = 0;
+                        due.writeback_due[j] |= due.writeback_next[j];
+                        due.writeback_next[j] = 0;
                     }
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
-                        if (!writeback_due[j])
+                        if (!due.writeback_due[j])
                         {
                             continue;
                         }
-                        writeback_due[j] = 0;
+                        due.writeback_due[j] = 0;
                         for (const WbEdge& wb : site_wb[j])
                         {
                             const HintSlot& src_slot = slots[wb.param];
@@ -4558,16 +4934,16 @@ export namespace cg::analysis
                     t_return_flow_0 = std::chrono::steady_clock::now();
                     for (std::size_t i = 0; i < slots.size(); ++i)
                     {
-                        return_flow_due[i] |= return_flow_next[i];
-                        return_flow_next[i] = 0;
+                        due.return_flow_due[i] |= due.return_flow_next[i];
+                        due.return_flow_next[i] = 0;
                     }
                     for (std::size_t i = 0; i < slots.size(); ++i)
                     {
-                        if (!return_flow_due[i])
+                        if (!due.return_flow_due[i])
                         {
                             continue;
                         }
-                        return_flow_due[i] = 0;
+                        due.return_flow_due[i] = 0;
                         const std::size_t src = *c_src_of[i];
                         // 该路径不截断（全量直传），但源返回槽不完整时目标
                         // 槽同样不完整。
@@ -4605,8 +4981,45 @@ export namespace cg::analysis
                         {
                             TypeArena compact;
                             compact.buf.reserve(arena.buf.size() / 2);
+                            // 快照前缀原样保留：记录里的初始集与上一轮结果
+                            // 区段都指向前缀，整理后引用不必改；前缀里的活
+                            // 区段按记录重新登记，后续并集仍能复用它们。
+                            compact.buf.assign(
+                                arena.buf.begin(),
+                                arena.buf.begin()
+                                    + static_cast<std::ptrdiff_t>(
+                                        arena.pinned));
+                            compact.pinned = arena.pinned;
                             for (HintSlot& s : slots)
                             {
+                                if (s.rec.init_off >= arena.pinned)
+                                {
+                                    const auto [off, len] =
+                                        compact.append_dedup(arena.view(
+                                            s.rec.init_off,
+                                            s.rec.init_len));
+                                    s.rec.init_off = off;
+                                    s.rec.init_len = len;
+                                }
+                                if (s.rec.warm_off >= arena.pinned)
+                                {
+                                    const auto [off, len] =
+                                        compact.append_dedup(arena.view(
+                                            s.rec.warm_off,
+                                            s.rec.warm_len));
+                                    s.rec.warm_off = off;
+                                    s.rec.warm_len = len;
+                                }
+                                compact.register_segment(
+                                    s.rec.init_off,
+                                    s.rec.init_len);
+                                compact.register_segment(
+                                    s.rec.warm_off,
+                                    s.rec.warm_len);
+                                if (s.type_off < arena.pinned)
+                                {
+                                    continue;
+                                }
                                 const auto [off, len] = compact.append_dedup(
                                     arena.view(s.type_off, s.type_len));
                                 s.type_off = off;
@@ -4635,24 +5048,9 @@ export namespace cg::analysis
                         .count();
             }
 
-            /** @brief intern id 区段的字符串终态物化（对外契约
-             * vector<string>）。 */
-            [[nodiscard]]
-            std::vector<std::string> types_to_strings(
-                std::span<const std::int32_t> ids)
-            {
-                std::vector<std::string> out;
-                out.reserve(ids.size());
-                for (const std::int32_t id : ids)
-                {
-                    out.push_back(type_of_id[static_cast<std::size_t>(id)]);
-                }
-                return out;
-            }
-
             /**
              * @brief 槽终态物化：置信度收口（多候选 cap low/无类型 fallback）
-             *        与 PropagatedHint 写回八列。
+             *        与 PropagatedHint 写回的各载荷列。
              */
             void finalize_hints()
             {
@@ -4677,7 +5075,8 @@ export namespace cg::analysis
                     probe.owner_key = slots[i].owner_key;
                     probe.var_name = slots[i].var_name;
                     probe.type_keys = slot_cast_claims[i];
-                    probe.static_types = slots[i].static_types;
+                    probe.static_types =
+                        type_table.texts_sorted(static_ids_of(slots[i]));
                     probe.source = HintSource::CastTarget;
                     probe.confidence = Confidence::Low;
                     std::vector<std::string> claimed = oracle.points_to(probe);
@@ -4689,7 +5088,8 @@ export namespace cg::analysis
                     {
                         continue;
                     }
-                    const std::vector<std::int32_t> ids = intern_ids(claimed);
+                    const std::vector<cg::db::TypeId> ids =
+                        ids_of_texts(claimed);
                     if (add_types(
                             slots[i],
                             ids,
@@ -4701,8 +5101,9 @@ export namespace cg::analysis
                         // 的 Medium 空流不构成证据，不得顶替声称披露）。
                         slots[i].confidence = Confidence::Low;
                         slots[i].source = HintSource::CastTarget;
-                        slots[i].reason =
-                            std::string{source_name(HintSource::CastTarget)};
+                        slots[i].reason = text.add(
+                            std::string_view{
+                                source_name(HintSource::CastTarget)});
                     }
                 }
                 // 每个槽的最终置信度：多候选一律 cap 到 low；无类型 =
@@ -4728,83 +5129,121 @@ export namespace cg::analysis
                     }
                     if (slot_family_fed[i] != 0
                         && slot.reason.find("out_param_family")
-                               == std::string::npos)
+                               == std::string_view::npos)
                     {
                         // 族并集投递的披露后缀（槽标签档位语义不动）：类型构
                         // 成里有族并集来源时在 reason 记名，空槽直赋避免前导
                         // 分号。
-                        slot.reason = slot.reason.empty()
-                                          ? std::string{"out_param_family"}
-                                          : slot.reason + ";out_param_family";
+                        slot.reason = text.add(
+                            slot.reason.empty()
+                                ? std::string{"out_param_family"}
+                                : std::string{slot.reason}
+                                      + ";out_param_family");
                     }
                     if (slot_family_pf_fed[i] != 0
                         && slot.reason.find("param_flow_family")
-                               == std::string::npos)
+                               == std::string_view::npos)
                     {
                         // 入参族扇投的披露后缀（与出参族并集分记）：类型构
                         // 成里有扇投来源时在 reason 记名，语义同上。
-                        slot.reason = slot.reason.empty()
-                                          ? std::string{"param_flow_family"}
-                                          : slot.reason + ";param_flow_family";
+                        slot.reason = text.add(
+                            slot.reason.empty()
+                                ? std::string{"param_flow_family"}
+                                : std::string{slot.reason}
+                                      + ";param_flow_family");
                     }
                     PropagatedHint h;
                     h.owner_key = slot.owner_key;
                     h.var_name = slot.var_name;
-                    h.types = types_to_strings(
-                        arena.view(slot.type_off, slot.type_len));
+                    h.id = slot_id_of(slot);
+                    const std::span<const std::int32_t> seg =
+                        arena.view(slot.type_off, slot.type_len);
+                    h.type_ids.assign(seg.begin(), seg.end());
+                    h.types = type_table.texts_sorted(h.type_ids);
                     h.from_warm = incr_applied && !slot_in_closure[i];
-                    h.static_types = slot.static_types;
+                    h.static_types =
+                        type_table.texts_sorted(static_ids_of(slot));
                     h.confidence = slot.confidence;
                     h.source = slot.source;
                     h.reason = slot.reason;
                     h.truncated_here = slot.truncated_here;
-                    h.alias_src = l1_src_of[i].has_value()
-                                      ? hint_slot_key(
-                                            slots[*l1_src_of[i]].owner_key,
-                                            slots[*l1_src_of[i]].var_name)
-                                      : std::string{};
-                    h.ret_src = c_src_of[i].has_value()
-                                    ? hint_slot_key(
-                                          slots[*c_src_of[i]].owner_key,
-                                          slots[*c_src_of[i]].var_name)
-                                    : std::string{};
+                    h.alias_src = slot_id_of(l1_src_of[i]);
+                    h.ret_src = slot_id_of(c_src_of[i]);
+                    // 写回比较的基准：槽记录里的上一轮结果（只读）。逐列相
+                    // 等即可免写；没有上一轮结果的槽恒为假。
+                    h.unchanged =
+                        slot.has_warm
+                        && std::ranges::equal(
+                            seg,
+                            arena.view(slot.rec.warm_off, slot.rec.warm_len))
+                        && slot.rec.warm_conf
+                               == static_cast<int>(slot.confidence)
+                        && slot.rec.warm_src == static_cast<int>(slot.source)
+                        && text.at(slot.rec.wreason_off, slot.rec.wreason_len)
+                               == slot.reason
+                        && ((slot.rec.warm_flags & snap::warm_flags::truncated)
+                            != 0)
+                               == slot.truncated_here
+                        && slot.rec.alias_id() == h.alias_src
+                        && slot.rec.ret_id() == h.ret_src;
                     out.hints.push_back(std::move(h));
+                }
+                // 快照路径：被剔除且没被行流重建的记录就是消失的槽。
+                if (plan != nullptr && plan->warm_from_snap)
+                {
+                    plan->snap_vanished.reserve(dropped_by_id.size());
+                    for (const auto& [id, idx] : dropped_by_id)
+                    {
+                        (void)idx;
+                        plan->snap_vanished.push_back(id);
+                    }
                 }
             }
 
             /**
-             * @brief 快照终态捕获（写侧）：finalize 循环后的槽终态平面态。
+             * @brief 快照合成（写侧，收尾后）：本轮值成为新的上一轮结果。
              *
-             * @internal 区段取传播后的 arena（分代压缩同步过区段下标），与
-             *           初始态捕获同下标对齐；落盘由调用方在事务提交成功后
-             *           完成（先库后快照）。
+             * @internal 与装载收尾那次合成走同一个遍历次序（传播不增删
+             *           槽）：终态区段经驻留落进同一个合成 arena，标量与
+             *           原因取本轮值，别名源与返回源取 PropagatedHint 的稳
+             *           定编号；合成产物的区段数组与文本段在此交给快照数
+             *           据。落盘由调用方在事务提交成功后完成（先库后快
+             *           照）。
              */
             void capture_snapshot_final()
             {
-                // ---- 快照终态捕获（写侧）：finalize
-                // 循环后的槽终态——区段取传播 后的
-                // arena（分代压缩同步过区段下标），标量与 PropagatedHint（写
-                // 回八列）同源。槽序与初始态捕获一致（传播不增删槽），按下标对齐
-                // 更新；arena buf 与区段在同一时刻拍照，区段引用恒在界内。----
-                if (plan != nullptr && plan->snap_dump != nullptr
-                    && plan->snap_dump->slots.size() == slots.size())
+                if (plan == nullptr || plan->snap_dump == nullptr
+                    || plan->snap_dump->slots.size() != slots.size()
+                    || compose_order.size() != slots.size())
                 {
-                    snap::SnapshotData& sd = *plan->snap_dump;
-                    sd.arena_warm = arena.buf;
-                    for (std::size_t i = 0; i < slots.size(); ++i)
-                    {
-                        const PropagatedHint& h = out.hints[i];
-                        snap::SlotRec&        r = sd.slots[i];
-                        r.warm_off = slots[i].type_off;
-                        r.warm_len = slots[i].type_len;
-                        r.warm_confidence = static_cast<int>(h.confidence);
-                        r.warm_source = static_cast<int>(h.source);
-                        r.warm_reason = h.reason;
-                        r.alias_src = h.alias_src;
-                        r.ret_src = h.ret_src;
-                        r.truncated = h.truncated_here;
-                    }
+                    return;
                 }
+                snap::SnapshotData& sd = *plan->snap_dump;
+                for (std::size_t k = 0; k < compose_order.size(); ++k)
+                {
+                    const std::size_t     i = compose_order[k];
+                    const HintSlot&       slot = slots[i];
+                    const PropagatedHint& h = out.hints[i];
+                    snap::SlotRec&        r = sd.slots[k];
+                    const auto [woff, wlen] = compose_arena.append_dedup(
+                        arena.view(slot.type_off, slot.type_len));
+                    r.warm_off = woff;
+                    r.warm_len = wlen;
+                    r.warm_conf = static_cast<int>(h.confidence);
+                    r.warm_src = static_cast<int>(h.source);
+                    const auto wreason = compose_text_ref(h.reason);
+                    r.wreason_off = wreason.first;
+                    r.wreason_len = wreason.second;
+                    r.warm_flags =
+                        h.truncated_here ? snap::warm_flags::truncated : 0U;
+                    r.alias_owner = h.alias_src.owner;
+                    r.alias_var = h.alias_src.var;
+                    r.ret_owner = h.ret_src.owner;
+                    r.ret_var = h.ret_src.var;
+                }
+                sd.arena = std::move(compose_arena.buf);
+                sd.text = std::move(compose_text);
+                compose_text_refs.clear();
             }
 
             /**
@@ -4867,9 +5306,11 @@ export namespace cg::analysis
                         }
                         if (src.has_value())
                         {
-                            site.dynamic_types = types_to_strings(arena.view(
-                                slots[*src].type_off,
-                                slots[*src].type_len));
+                            const std::span<const std::int32_t> seg =
+                                arena.view(
+                                    slots[*src].type_off,
+                                    slots[*src].type_len);
+                            site.dynamic_types = type_table.texts_sorted(seg);
                             site.evidence = slots[*src].confidence;
                             site.reason = slots[*src].reason;
                             receiver_source = slots[*src].source;
@@ -4896,8 +5337,7 @@ export namespace cg::analysis
                     // (caller, file, line)
                     // 三元组扩张：边删除按三元组整组清空，同行
                     // 的未受影响站点必须一并重解析以重发自己的边。
-                    std::unordered_map<std::string, std::vector<std::size_t>>
-                        by_triple;
+                    cg::util::StringMap<std::vector<std::size_t>> by_triple;
                     by_triple.reserve(sites.size() * 2);
                     for (std::size_t j = 0; j < sites.size(); ++j)
                     {
@@ -4936,7 +5376,8 @@ export namespace cg::analysis
     } // namespace propagate_detail
 
     /**
-     * @brief 读取整库 hints/call_sites，跑函数内与全局固定点传播。
+     * @brief 装载线索行与调用点行，跑函数内与全局固定点传播（线索行在
+     *        快照命中时只重读脏文件的行，其余取自快照的只读镜像）。
      *
      * @param store 当前连接（同一事务内可见本批已写入的 hints/call_sites
      *              与阶段 B 已写入的 overrides/extends 边）。
@@ -4945,11 +5386,12 @@ export namespace cg::analysis
      *                    all_symbol_index_rows 全表读；分析期不写符号表，
      *                    两个阶段各读一遍是重复成本）。nullptr 时自行读取。
      * @param plan 增量计划（nullptr / active=false = 全量路径）。
-     *             增量 = 装载 analysis_slots 终态做 warm start + 脏闭包
-     *             （种子 = 脏文件槽/脏站点实参槽/跨文件扇入实参槽/被删行
-     *             下游）重算；任何资格失败只置 plan->degraded，执行与全量
-     *             路径零分叉。等价性论证：传播规则在排序类型集的单调
-     *             （并置 + 置信度只降）半格上收敛到唯一最小不动点，闭包外
+     *             增量 = 上一轮结果做 warm start（三个来源按优先级：
+     *             驻留、快照、整表读 analysis_slots）+ 脏闭包（种子 = 脏
+     *             文件槽/脏站点实参槽/跨文件扇入实参槽/被删行下游）重
+     *             算；任何资格失败只置 plan->degraded，执行与全量路径
+     *             零分叉。等价性论证：传播规则在排序类型集的单调（并
+     *             置 + 置信度只降）半格上收敛到唯一最小不动点，闭包外
      *             槽的全部入边（含按持久化 src 键与捕获见证复原的旧边）
      *             均不受任何种子影响，warm 值即新系统不动点值。
      */
@@ -4975,13 +5417,16 @@ export namespace cg::analysis
         ctx.init_symbol_domain();
         ctx.try_restore_snapshot();
         ctx.load_hint_rows();
+        ctx.load_type_texts();
         ctx.stream_hint_rows();
         ctx.build_sites();
         ctx.build_slot_index();
         ctx.load_warm_start();
-        ctx.intern_type_sets();
+        ctx.build_type_order();
         ctx.capture_snapshot_initial();
-        ctx.preconcat_warm_arena();
+        // 装载段结束：映射里的数据已全部在堆数组里，此后写新快照之前映
+        // 射必然已解除。
+        ctx.snap.reset();
         ctx.t_load1 = std::chrono::steady_clock::now();
         ctx.out.load_us = std::chrono::duration_cast<std::chrono::microseconds>(
                               ctx.t_load1 - t_load0)

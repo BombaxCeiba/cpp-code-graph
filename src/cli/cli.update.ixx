@@ -111,8 +111,8 @@ export namespace cg::cli
         auto normalize_update_files(const std::vector<std::string>& raw_files)
             -> std::vector<std::string>
         {
-            std::vector<std::string>        out;
-            std::unordered_set<std::string> seen;
+            std::vector<std::string> out;
+            cg::util::StringSet      seen;
             for (const std::string& raw : raw_files)
             {
                 std::error_code ec;
@@ -645,6 +645,17 @@ export namespace cg::cli
                 .corpus_stale = settled.corpus_stale};
         }
 
+        /** @brief 偷取回滚审计的明细串：本批编译单元数与队列长度。 */
+        [[nodiscard]]
+        auto rollback_audit_detail(std::size_t batch_tu, std::size_t queue)
+            -> std::string
+        {
+            json::Object o;
+            o.set("batchTu", static_cast<std::int64_t>(batch_tu));
+            o.set("queue", static_cast<std::int64_t>(queue));
+            return json::stringify(std::move(o));
+        }
+
         /**
          * @brief `ccg update` 运行器。
          *
@@ -920,8 +931,8 @@ export namespace cg::cli
             const auto fold = [](std::string_view path)
             { return cg::util::path_compare_key(path); };
             // 折叠的被跟踪文件视图与语料同寿：重采集换掉命令面后一并重建。
-            std::unordered_set<std::string> tracked_fold;
-            const auto                      rebuild_tracked = [&]()
+            cg::util::StringSet tracked_fold;
+            const auto          rebuild_tracked = [&]()
             {
                 tracked_fold.clear();
                 for (const cg::clang::CompileCommand& c : resolved.commands)
@@ -1018,7 +1029,7 @@ export namespace cg::cli
                     }
                     // 批前快照：只对真正会被引擎处理的（被跟踪）路径记内容哈
                     // 希。未跟踪条目无论如何都从队列删除，无需付哈希成本。
-                    std::unordered_map<std::string, std::string> snapshot;
+                    cg::util::StringMap<std::string> snapshot;
                     for (const std::string& f : tu_files)
                     {
                         if (tracked_fold.contains(fold(f)))
@@ -1099,20 +1110,9 @@ export namespace cg::cli
                                         cg::util::platform::current_pid(),
                                     .other_pid = thief_pid,
                                     .reason = "mid-batch-heartbeat",
-                                    .detail =
-                                        [&]
-                                    {
-                                        json::Object o;
-                                        o.set(
-                                            "batchTu",
-                                            static_cast<std::int64_t>(
-                                                tu_files.size()));
-                                        o.set(
-                                            "queue",
-                                            static_cast<std::int64_t>(
-                                                peek.files.size()));
-                                        return json::stringify(std::move(o));
-                                    }(),
+                                    .detail = rollback_audit_detail(
+                                        tu_files.size(),
+                                        peek.files.size()),
                                 });
                         }
                         catch (const std::exception&)
@@ -1126,7 +1126,7 @@ export namespace cg::cli
 
                     // 批后出队：覆盖集 ∩ 快照哈希未变。未跟踪条目按既有 note
                     // 处理并从队列删除（否则 peek 永远返回它们）。
-                    std::unordered_set<std::string> covered_fold;
+                    cg::util::StringSet covered_fold;
                     covered_fold.reserve(last.covered_files.size());
                     for (const std::string& path : last.covered_files)
                     {

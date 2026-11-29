@@ -681,5 +681,30 @@ namespace cg::db::tab
     };
     export inline constexpr auto brief_path = brief_path_t{};
 
+    /**
+     * @brief 线索表读取的别名标签组：str 表在一次查询里连接两次（变量名
+     *        文本、关联键文本），表与结果列都要显式别名以免列名相撞。
+     */
+    export struct hint_str_var_t
+    {
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(hint_str_var, hint_str_var);
+    };
+    export inline constexpr auto hint_str_var = hint_str_var_t{};
+    export struct hint_str_rel_t
+    {
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(hint_str_rel, hint_str_rel);
+    };
+    export inline constexpr auto hint_str_rel = hint_str_rel_t{};
+    export struct hint_var_text_t
+    {
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(hint_var_text, hint_var_text);
+    };
+    export inline constexpr auto hint_var_text = hint_var_text_t{};
+    export struct hint_rel_text_t
+    {
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(hint_rel_text, hint_rel_text);
+    };
+    export inline constexpr auto hint_rel_text = hint_rel_text_t{};
+
 } // namespace cg::db::tab
 // NOLINTEND(readability-identifier-naming)

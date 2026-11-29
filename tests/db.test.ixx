@@ -10,6 +10,7 @@ export module cg.test.db;
 import std;
 import cg.util;
 import cg.db;
+import cg.db.native;
 import cg.test.harness;
 
 namespace
@@ -1946,22 +1947,24 @@ namespace
             "a 50-row batch commits atomically");
     }
 
-    /// 命中面 #external 行的装载（行/列与载荷按用例注入）。
+    /// 命中面 #external 行的装载（行/列与载荷按用例注入；类型集是一个
+    /// 类型键）。
     void upsert_external_hit(
         Mini&            m,
         int              line,
         int              col,
-        std::string_view type_set,
+        std::string_view type_key,
         int              confidence,
         std::string_view fallback)
     {
+        const std::vector<std::string> keys{std::string{type_key}};
         m.store.upsert_type_hint(
             {.owner_id = m.caller,
              .var_name = "#external",
              .file_id = m.fa,
              .line = line,
              .col = col,
-             .type_set = type_set,
+             .type_keys = keys,
              .source = 12,
              .confidence = confidence,
              .fallback_reason = fallback,
@@ -1971,13 +1974,14 @@ namespace
     /// 干扰面邻值行的装载（槽名/来源/位置按用例注入）。
     void upsert_near_row(Mini& m, std::string_view var, int source, int line)
     {
+        const std::vector<std::string> keys{"record|Near"};
         m.store.upsert_type_hint(
             {.owner_id = m.caller,
              .var_name = var,
              .file_id = m.fa,
              .line = line,
              .col = 5,
-             .type_set = R"(["record|Near"])",
+             .type_keys = keys,
              .source = source});
     }
 
@@ -1986,32 +1990,32 @@ namespace
         Mini m;
         // 命中面：四个 (owner,file,line,col) 组合的 #external 行，type_set/
         // confidence/fallback 等载荷各不相同（行内容全字段参与等价比对）。
-        upsert_external_hit(m, 10, 1, R"(["record|Device"])", 3, "");
-        upsert_external_hit(
-            m,
-            11,
-            2,
-            R"(["record|Screen"])",
-            2,
-            "single-candidate");
-        m.store.upsert_type_hint(
-            {.owner_id = m.callee,
-             .var_name = "#external",
-             .file_id = m.fb,
-             .line = 20,
-             .col = 3,
-             .type_set = R"(["record|Speaker"])",
-             .source = 12});
-        m.store.upsert_type_hint(
-            {.owner_id = m.callee,
-             .var_name = "#external",
-             .file_id = m.fb,
-             .line = 21,
-             .col = 4,
-             .type_set = R"(["record|Box"])",
-             .source = 12,
-             .confidence = 1,
-             .fallback_reason = "wide-shape"});
+        upsert_external_hit(m, 10, 1, "record|Device", 3, "");
+        upsert_external_hit(m, 11, 2, "record|Screen", 2, "single-candidate");
+        {
+            const std::vector<std::string> keys{"record|Speaker"};
+            m.store.upsert_type_hint(
+                {.owner_id = m.callee,
+                 .var_name = "#external",
+                 .file_id = m.fb,
+                 .line = 20,
+                 .col = 3,
+                 .type_keys = keys,
+                 .source = 12});
+        }
+        {
+            const std::vector<std::string> keys{"record|Box"};
+            m.store.upsert_type_hint(
+                {.owner_id = m.callee,
+                 .var_name = "#external",
+                 .file_id = m.fb,
+                 .line = 21,
+                 .col = 4,
+                 .type_keys = keys,
+                 .source = 12,
+                 .confidence = 1,
+                 .fallback_reason = "wide-shape"});
+        }
 
         // 干扰面：槽名/来源的邻值边界行。C++ 写路径 source 一律按
         // int64 绑定，INTEGER 亲和列的 TEXT 数值形态不可达（仅 raw SQL
@@ -2052,7 +2056,7 @@ namespace
             }
         }
 
-        const auto spell = [](const cg::db::TypeHintRow& row)
+        const auto spell = [&m](const cg::db::TypeHintRow& row)
         {
             return std::format(
                 "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -2062,7 +2066,7 @@ namespace
                 row.file_id,
                 row.line,
                 row.col,
-                row.type_set,
+                m.store.type_set_text(row.type_ids),
                 row.source,
                 row.confidence,
                 row.fallback_reason,
@@ -2476,13 +2480,14 @@ namespace
              .parent_id = victim});
 
         store.upsert_edge(edge(bystander, victim, fmain, 10));
+        const std::vector<std::string> victim_types{"victim*"};
         store.upsert_type_hint(
             {.owner_id = victim,
              .var_name = "slot",
              .file_id = fmain,
              .line = 11,
              .col = 13,
-             .type_set = "[\"victim*\"]",
+             .type_keys = victim_types,
              .source = 0});
         // 站点 A：callee/method/static_type 三列全指 victim（SET NULL 面）。
         store.upsert_call_site(
@@ -2584,6 +2589,445 @@ namespace
     const cg::test::Registrar reg_erase_symbols_cascade{
         "db.erase_symbols_cascade_forms",
         &erase_symbols_cascade_forms};
+
+    /**
+     * @brief 单元探针：在存储连接上跑一条只读语句，交出第一行第一列的
+     *        文本形态（整数列经库的取文本接口转成文本；没有行时为空）。
+     *
+     * @internal 语句由拥有型对象持有；探针里不出现任何释放调用。用来核
+     *           对表模型之外的库内事实（列的存储类型、映射表行数）。
+     */
+    [[nodiscard]]
+    auto probe_text(GraphStore& store, const char* sql) -> std::string
+    {
+        std::expected<cg::db::NativeStatement, std::string> probe =
+            cg::db::NativeStatement::prepare(store.conn().native_handle(), sql);
+        if (!probe.has_value() || !probe->step().has_row())
+        {
+            return {};
+        }
+        return std::string{probe->column_text(0)};
+    }
+
+    /** @brief 类型集字节块的编解码：规范形、已知字节序列、空集、坏长度。 */
+    void typeset_codec(R& r)
+    {
+        using cg::db::TypeId;
+        using cg::db::TypeSetBytes;
+
+        // 任意顺序进来：出去是升序、去重的编号数组。
+        const std::vector<TypeId> shuffled{7, 1, 300, 7, 2, 1};
+        const TypeSetBytes        bytes = cg::db::encode_type_set(shuffled);
+        const std::vector<TypeId> back = cg::db::decode_type_set(bytes);
+        const std::vector<TypeId> want{1, 2, 7, 300};
+        cg::test::check(
+            r,
+            back == want,
+            "any order encodes to the ascending deduplicated array");
+        // 已经升序的输入不重排，字节块相同。
+        const TypeSetBytes canonical = cg::db::encode_type_set(want);
+        cg::test::check(
+            r,
+            canonical == bytes,
+            "a canonical array encodes to the same bytes");
+
+        // 已知字节序列：钉死小端与 4 字节宽（先 1 后 256）。
+        const std::vector<TypeId> two{256, 1};
+        const TypeSetBytes        known = cg::db::encode_type_set(two);
+        const TypeSetBytes raw{0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+        cg::test::check(
+            r,
+            known == raw,
+            "ids 1 and 256 serialize as little-endian 32-bit words");
+
+        // 空数组编成空字节块，空字节块解成空数组。
+        cg::test::check(
+            r,
+            cg::db::encode_type_set({}).empty()
+                && cg::db::decode_type_set(TypeSetBytes{}).empty(),
+            "the empty set is the zero-length blob");
+
+        // 长度不是 4 的倍数：库坏了，拒绝而不是悄悄截断。
+        bool threw = false;
+        try
+        {
+            static_cast<void>(cg::db::decode_type_set(TypeSetBytes{1, 2, 3}));
+        }
+        catch (const std::runtime_error&)
+        {
+            threw = true;
+        }
+        cg::test::check(
+            r,
+            threw,
+            "a blob whose size is not a multiple of 4 is rejected");
+
+        // 文本形态：顺序任意的键集，出去只有一种文本。
+        const std::vector<std::string_view> keys{"b.cc", "a.h", "c"};
+        const std::vector<std::string_view> reordered{"c", "b.cc", "a.h"};
+        cg::test::check(
+            r,
+            cg::db::type_set_json(keys) == "[\"a.h\",\"b.cc\",\"c\"]"
+                && cg::db::type_set_json(reordered)
+                       == cg::db::type_set_json(keys),
+            "the text form sorts keys and ignores input order");
+        cg::test::check(
+            r,
+            cg::db::type_set_json({}) == "[]",
+            "the empty set reads as an empty JSON array");
+    }
+
+    const cg::test::Registrar reg_typeset{"db.typeset.codec", &typeset_codec};
+
+    /** @brief 按稳定编号在槽行集合里找一行（找不到给空）。 */
+    [[nodiscard]]
+    auto slot_row_of(
+        const std::vector<cg::db::AnalysisSlotRow>& rows,
+        const cg::db::SlotId& id) -> const cg::db::AnalysisSlotRow*
+    {
+        for (const cg::db::AnalysisSlotRow& row : rows)
+        {
+            if (row.id == id)
+            {
+                return &row;
+            }
+        }
+        return nullptr;
+    }
+
+    /** @brief 槽终态表按编号读写：键、类型编号数组、两个源槽编号写进去，
+     *          读回逐项相同；空类型集是长度为 0 的字节块。 */
+    void slot_blob_roundtrip(R& r)
+    {
+        GraphStore store{":memory:"};
+
+        // 先驻留字典序靠后的键：它的编号更小。编号数组按编号升序，文本
+        // 形态仍按文本字典序——两种序不同才是这个用例要钉的情形。
+        const cg::db::StrId late = store.intern("record|ns|Z|z.h");
+        const cg::db::StrId early = store.intern("record|ns|A|a.h");
+        cg::test::check(r, late < early, "fixture interns Z before A");
+
+        // 重复的类型键只占一个编号：编号数组里每个键一个元素。
+        const cg::db::TypeId late_id = store.type_id_of("record|ns|Z|z.h");
+        const cg::db::TypeId early_id = store.type_id_of("record|ns|A|a.h");
+        const std::vector<cg::db::TypeId> with_dup{early_id, late_id, early_id};
+        const cg::db::TypeSetBytes bytes = cg::db::encode_type_set(with_dup);
+        const std::vector<cg::db::TypeId> ids = cg::db::decode_type_set(bytes);
+        cg::test::check(
+            r,
+            ids.size() == 2 && ids[0] == late_id && ids[1] == early_id
+                && static_cast<cg::db::StrId>(ids[0]) == late
+                && static_cast<cg::db::StrId>(ids[1]) == early,
+            "duplicate type keys share one id and ids ascend");
+
+        const cg::db::SlotId probe{
+            store.intern("function||probe|e:/src/a.cpp"),
+            store.intern("x")};
+        const cg::db::SlotId empty{probe.owner, store.intern("empty")};
+        const cg::db::SlotId alias{
+            store.intern("record|ns|R|r.h"),
+            store.intern("y")};
+        const cg::db::SlotId ret{
+            store.intern("record|ns|S|s.h"),
+            store.intern("#ret")};
+        // 空类型集先写：这条连接上第一条槽语句写的就是空集——长度为 0
+        // 的字节块，列里存的不是 NULL。
+        store.upsert_analysis_slot(
+            {.id = empty,
+             .type_ids = {},
+             .confidence = 2,
+             .source = 7,
+             .reason = "r",
+             .truncated = false,
+             .ver = 1,
+             .alias_src = {},
+             .ret_src = {}});
+        store.upsert_analysis_slot(
+            {.id = probe,
+             .type_ids = ids,
+             .confidence = 2,
+             .source = 7,
+             .reason = "r",
+             .truncated = true,
+             .ver = 1,
+             .alias_src = alias,
+             .ret_src = ret});
+
+        const std::vector<std::string> unique{
+            "record|ns|A|a.h",
+            "record|ns|Z|z.h"};
+        const std::string want = cg::util::json::json_string_array(unique);
+        const auto        rows = store.all_analysis_slots();
+        cg::test::check(r, rows.size() == 2, "two slot rows read back");
+        const cg::db::AnalysisSlotRow* x = slot_row_of(rows, probe);
+        const cg::db::AnalysisSlotRow* e = slot_row_of(rows, empty);
+        cg::test::check(
+            r,
+            x != nullptr && x->type_ids == ids && x->alias_src == alias
+                && x->ret_src == ret && x->truncated && x->confidence == 2
+                && x->source == 7 && x->reason == "r" && x->ver == 1,
+            "the numbered row reads back field by field");
+        cg::test::check(
+            r,
+            x != nullptr && store.type_set_text(x->type_ids) == want,
+            "the text form sorts keys while the row keeps ascending ids");
+        cg::test::check(
+            r,
+            e != nullptr && e->type_ids.empty()
+                && e->alias_src == cg::db::SlotId{}
+                && e->ret_src == cg::db::SlotId{},
+            "the empty type set reads as no ids and no source slots");
+        const std::string empty_sql = std::format(
+            "select typeof(type_set) || ':' || length(type_set) from "
+            "analysis_slots where var_id = {}",
+            e->id.var);
+        const std::string x_sql = std::format(
+            "select typeof(type_set) from analysis_slots where var_id = {}",
+            x->id.var);
+        cg::test::check(
+            r,
+            e != nullptr && probe_text(store, empty_sql.c_str()) == "blob:0",
+            "the empty type set is a zero-length blob, not NULL");
+        cg::test::check(
+            r,
+            x != nullptr && probe_text(store, x_sql.c_str()) == "blob",
+            "the type set column stores a blob");
+
+        // 同一个槽再写一次走更新路径：编号列被整体换掉。
+        const std::vector<cg::db::TypeId> only_a{early_id};
+        store.upsert_analysis_slot(
+            {.id = probe,
+             .type_ids = only_a,
+             .confidence = 2,
+             .source = 7,
+             .reason = "r",
+             .truncated = false,
+             .ver = 1,
+             .alias_src = {},
+             .ret_src = {}});
+        const auto                     updated = store.all_analysis_slots();
+        const cg::db::AnalysisSlotRow* x2 = slot_row_of(updated, probe);
+        cg::test::check(
+            r,
+            x2 != nullptr && updated.size() == 2 && x2->type_ids == only_a
+                && !x2->truncated && x2->alias_src == cg::db::SlotId{}
+                && x2->ret_src == cg::db::SlotId{},
+            "the update path rewrites the numbered columns");
+        // 更新路径写空集：同样必须是长度为 0 的字节块，不是 NULL。
+        store.upsert_analysis_slot(
+            {.id = probe,
+             .type_ids = {},
+             .confidence = 3,
+             .source = 0,
+             .reason = "",
+             .truncated = false,
+             .ver = 1,
+             .alias_src = {},
+             .ret_src = {}});
+        const std::string emptied = std::format(
+            "select typeof(type_set) || ':' || length(type_set) from "
+            "analysis_slots where var_id = {}",
+            probe.var);
+        cg::test::check(
+            r,
+            store.all_analysis_slots().size() == 2
+                && probe_text(store, emptied.c_str()) == "blob:0",
+            "the update path writes an empty set as a zero-length blob");
+    }
+
+    const cg::test::Registrar reg_slot_blob{
+        "db.slot.blob_roundtrip",
+        &slot_blob_roundtrip};
+
+    /** @brief 线索表的编号列：变量名、关联键、类型键各在字符串表里只占
+     *          一行；按来源与变量名取行、按关联键取址证都能取到；读出的
+     *          行带着文本形态，与写进去的相同。 */
+    void hint_numbered_columns(R& r)
+    {
+        Mini               m;
+        const std::string  callee_key = "function||callee|e:/src/b.cpp";
+        const std::int64_t before = cg::db::stats(m.store).strings;
+        const std::vector<std::string> keys{
+            "record|ns|B|b.h",
+            "record|ns|A|a.h",
+            "record|ns|A|a.h"};
+        const cg::db::TypeHintWrite flow{
+            .owner_id = m.caller,
+            .var_name = "obj",
+            .file_id = m.fa,
+            .line = 3,
+            .col = 5,
+            .type_keys = keys,
+            .source = 4,
+            .confidence = 2,
+            .fallback_reason = "why",
+            .param_index = -1,
+            .related_var = "",
+            .related_key = callee_key};
+        const std::vector<std::string> none;
+        m.store.upsert_type_hint(flow);
+        m.store.upsert_type_hint(
+            {.owner_id = m.caller,
+             .var_name = "#addr",
+             .file_id = m.fa,
+             .line = 9,
+             .col = 2,
+             .type_keys = none,
+             .source = 6,
+             .related_key = callee_key});
+        m.store.upsert_type_hint(
+            {.owner_id = m.caller,
+             .var_name = "plain",
+             .file_id = m.fa,
+             .line = 4,
+             .col = 5,
+             .type_keys = none,
+             .source = 0});
+        // 新增的字符串：三个变量名加两个类型键（重复的键只算一个）；
+        // 关联键就是被调用者符号的唯一键，字符串表里已经有了。
+        const std::int64_t after = cg::db::stats(m.store).strings;
+        cg::test::check(
+            r,
+            after - before == 5,
+            std::format(
+                "var names and type keys are interned once ({} -> {})",
+                before,
+                after));
+        m.store.upsert_type_hint(flow);
+        cg::test::check(
+            r,
+            cg::db::stats(m.store).strings == after,
+            "writing the same hint again interns nothing");
+
+        const auto           obj_id = m.store.find_str("obj");
+        const auto           callee_key_id = m.store.find_str(callee_key);
+        const cg::db::TypeId type_a = m.store.type_id_of("record|ns|A|a.h");
+        const cg::db::TypeId type_b = m.store.type_id_of("record|ns|B|b.h");
+        const std::vector<cg::db::TypeId> asc =
+            type_a < type_b ? std::vector{type_a, type_b}
+                            : std::vector{type_b, type_a};
+        const auto flow_rows = m.store.type_hints_of_source(4, "obj");
+        cg::test::check(
+            r,
+            flow_rows.size() == 1 && obj_id.has_value()
+                && callee_key_id.has_value() && flow_rows[0].var_id == *obj_id
+                && flow_rows[0].var_name == "obj"
+                && flow_rows[0].type_ids == asc
+                && flow_rows[0].related_key_id == *callee_key_id
+                && flow_rows[0].related_key == callee_key
+                && flow_rows[0].fallback_reason == "why"
+                && m.store.type_set_text(flow_rows[0].type_ids)
+                       == R"(["record|ns|A|a.h","record|ns|B|b.h"])",
+            "the flow row reads back by var name with ids and texts");
+        cg::test::check(
+            r,
+            m.store.type_hints_of_source(4, "never-a-slot").empty(),
+            "an unknown var name finds no row");
+
+        // 全表装载：没有关联键的行编号是 0、文本是空串；按变量名文本排序。
+        const auto all = m.store.load_type_hints_analysis();
+        cg::test::check(
+            r,
+            all.size() == 3 && all[0].var_name == "#addr"
+                && all[1].var_name == "obj" && all[2].var_name == "plain"
+                && all[2].related_key_id == 0 && all[2].related_key.empty()
+                && all[0].related_key == callee_key,
+            "the load is ordered by var name text and fills both forms");
+
+        const std::vector<std::string_view> wanted{callee_key};
+        const auto taken = cg::db::address_taken_hints(m.store, wanted);
+        const std::vector<std::string_view> missing{"function||nobody|x.cpp"};
+        cg::test::check(
+            r,
+            taken.size() == 1 && taken[0].file_id == m.fa && taken[0].line == 9
+                && cg::db::address_taken_hints(m.store, missing).empty(),
+            "address-taken evidence is found by the related key");
+    }
+
+    const cg::test::Registrar reg_hint_numbered{
+        "db.hint.numbered_columns",
+        &hint_numbered_columns};
+
+    /** @brief 票表按条目编号记账：映射行只建一份、插入保留排序、级联与
+     *          归零仲裁与按摘要记账时相同。
+     */
+    void contrib_entry_mapping(R& r)
+    {
+        Mini m;
+        // 两条探针语句：映射表行数、票表行数。
+        const char* count_entries = "select count(*) from contrib_entries";
+        const char* count_votes = "select count(*) from symbol_contributions";
+        const auto  both = std::array{m.caller, m.callee};
+        const auto  reversed = std::array{m.callee, m.caller};
+
+        // 同一（文件，摘要）投两批票只建一行映射；第二批乱序进来，读回
+        // 仍是符号编号升序。
+        m.store.contribute_symbols(m.fa, "digest-a", both);
+        m.store.contribute_symbols(m.fa, "digest-a", reversed);
+        const std::vector<cg::db::SymId> ascending{m.caller, m.callee};
+        cg::test::check(
+            r,
+            m.store.contributions_of_entry(m.fa, "digest-a") == ascending,
+            "votes read back in ascending symbol id whatever the insert "
+            "order");
+        cg::test::check(
+            r,
+            probe_text(m.store, count_entries) == "1"
+                && probe_text(m.store, count_votes) == "2",
+            "voting the same entry twice builds one mapping row and two "
+            "votes");
+
+        // 另一个摘要：第二行映射；整文件形态一票一行。
+        m.store.contribute_symbols(m.fa, "digest-b", std::array{m.callee});
+        cg::test::check(
+            r,
+            probe_text(m.store, count_entries) == "2",
+            "a second digest builds a second mapping row");
+        const std::vector<cg::db::SymId> by_file{m.caller, m.callee, m.callee};
+        cg::test::check(
+            r,
+            m.store.contributions_of_file(m.fa) == by_file,
+            "the file form lists one row per vote of every entry");
+
+        // 撤一票：只剩空条目；条目从没投过票的摘要是幂等空操作。
+        m.store.retract_contribution(m.callee, m.fa, "digest-b");
+        m.store.retract_contribution(m.callee, m.fa, "digest-never");
+        cg::test::check(
+            r,
+            m.store.contributions_of_entry(m.fa, "digest-b").empty()
+                && m.store.contributions_of_entry(m.fa, "digest-never").empty(),
+            "retracting the only vote empties the entry");
+
+        // 整条目撤票返回受影响符号；映射行不随撤票回收；归零仲裁照旧
+        // 判出全部归零的符号。
+        const std::vector<cg::db::SymId> affected =
+            m.store.retract_entry_contributions(m.fa, "digest-a");
+        cg::test::check(
+            r,
+            affected == ascending
+                && m.store.contributions_of_entry(m.fa, "digest-a").empty(),
+            "retracting an entry returns the symbols it had voted for");
+        cg::test::check(
+            r,
+            probe_text(m.store, count_entries) == "2"
+                && m.store.zero_contribution_symbols(affected) == ascending,
+            "mapping rows survive retraction and both symbols arbitrate to "
+            "zero");
+
+        // 文件行删除：映射行与票随外键级联消失。
+        m.store.contribute_symbols(m.fa, "digest-a", both);
+        m.store.erase_file(m.fa);
+        cg::test::check(
+            r,
+            probe_text(m.store, count_entries) == "0"
+                && probe_text(m.store, count_votes) == "0",
+            "deleting the file row cascades the mapping rows and their "
+            "votes away");
+    }
+
+    const cg::test::Registrar reg_contrib_entries{
+        "db.contrib.entry_mapping",
+        &contrib_entry_mapping};
 
 } // namespace
 

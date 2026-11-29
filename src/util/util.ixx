@@ -4,11 +4,13 @@
  * @brief 核心工具模块：版本串、散列、限定名处理、路径规范化、Windows
  *        命令串分词、字符串驻留、解析状态枚举。
  *
- * 核心刻意保持零依赖（仅 `import std;`），使其他每个模块都能建于其上
- * （分层最底层）。cg.util.json（yyjson 门面）、cg.util.platform（OS
+ * 核心只依赖同在工具层的哈希包装单元 cg.util.xxhash（签名哈希与字符串键
+ * 哈希表的哈希器都经它调 xxh3），此外仅 `import std;`，使其他每个模块
+ * 都能建于其上（分层最底层）。cg.util.json（yyjson 门面）、cg.util.platform（OS
  * 探针）、cg.util.handle（操作系统句柄的拥有型封装）、cg.util.ownedptr
  * （带删除器的拥有型指针）、cg.util.guard（硬件故障防护）、cg.util.pool
- * （通用工人池）、cg.util.treesit（tree-sitter 门面）、cg.util.cshost
+ * （通用工人池）、cg.util.xxhash（xxh3 门面）、cg.util.treesit
+ * （tree-sitter 门面）、cg.util.cshost
  * （C# 对象宿主：Select-String 引擎面与 MSBuild 求值面）、
  * cg.util.msvcswitch（MSVC 模块开关规范拼写清单）与 cg.util.shellscan
  * （shell 查找意图提取层）在此再导出，令伞面 `import cg.util;` 的用法
@@ -24,6 +26,7 @@ export import cg.util.handle;
 export import cg.util.ownedptr;
 export import cg.util.guard;
 export import cg.util.pool;
+export import cg.util.xxhash;
 export import cg.util.treesit;
 export import cg.util.cshost;
 export import cg.util.shellscan;
@@ -47,23 +50,59 @@ export namespace cg::util
     inline constexpr std::string_view version = "0.1.0";
 
     /**
-     * @brief FNV-1a 散列（64 位）。
+     * @brief 组合键的混合步：把一个字段揉进种子，得到新的种子。
      *
-     * 支撑 symbols 表的 sig_hash（免存签名文本的重载同一性）。
-     * 非密码学：只求稳定、廉价、对字节序敏感。
+     * @internal 只做加法、移位、异或，没有乘法。组合键的哈希按固定顺序
+     *           把各字段逐个揉进去：字符串字段先算一次哈希再揉，整数字段
+     *           原样揉。常数是黄金比例相关的 64 位数，字段为零时这一项也
+     *           不为零。种子是 64 位时结果不随编译器变。
      */
-    inline constexpr auto fnv1a64(std::string_view s) noexcept -> std::uint64_t
+    [[nodiscard]]
+    constexpr auto mix_hash(std::size_t seed, std::size_t value) noexcept
+        -> std::size_t
     {
-        constexpr std::uint64_t basis = 0xcbf29ce484222325ULL;
-        constexpr std::uint64_t prime = 0x100000001b3ULL;
-        std::uint64_t           h = basis;
-        for (const char c : s)
-        {
-            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-            h *= prime;
-        }
-        return h;
+        constexpr std::size_t golden = 0x9e3779b97f4a7c15ULL;
+        return seed ^ (value + golden + (seed << 6) + (seed >> 2));
     }
+
+    /**
+     * @brief 两个整数组成的键的哈希（槽键的形态）。
+     *
+     * @internal 只混合一次 mix_hash 不够：两个小整数的取值只落在结果
+     *           的低位，高位几乎是常数，三十万个键就会成片地撞。这里先把
+     *           两个数拼进 64 位（都小于 2 的 32 次方时无损），再做一次
+     *           乘法把低位的变化摊到全部 64 位。
+     */
+    [[nodiscard]]
+    constexpr auto pair_hash(std::size_t first, std::size_t second) noexcept
+        -> std::size_t
+    {
+        std::size_t z = (first << 32) ^ second ^ 0x9e3779b97f4a7c15ULL;
+        z ^= z >> 33;
+        z *= 0xff51afd7ed558ccdULL;
+        return z ^ (z >> 33);
+    }
+
+    /**
+     * @brief 当前编译器是不是 GCC（clang 不算）。
+     *
+     * 本项目自己的哈希器用它决定调用运算符要不要写 noexcept，写成
+     * noexcept(!is_gcc)。GCC 的标准库只在哈希器"登记成慢哈希"或"调用时
+     * 可能抛出"时才把哈希值存进无序容器的节点；不存的话，插入、查找时走过
+     * 桶里的节点、扩容重排、删除，都要把键重新哈希一次。登记要特化标准库
+     * 的内部登记表，而只 `import std;` 的单元看不到那个名字，也看不到标准
+     * 库头里的宏，所以改走第二条：GCC 编译器下调用运算符不写 noexcept
+     * （哈希器实际不会抛出）。clang 与微软编译器的标准库一律存哈希值，
+     * 保持 noexcept。判别只能用编译器自己的宏；clang 也定义 __GNUC__，
+     * 要排除。
+     */
+    inline constexpr bool is_gcc =
+#if defined(__GNUC__) && !defined(__clang__)
+        true
+#else
+        false
+#endif
+        ;
 
     /**
      * @brief 把限定名按 "::" 切成组件。
@@ -221,7 +260,7 @@ export namespace cg::util
     }
 
     /**
-     * @brief 签名哈希：对规范参数列表做 FNV-1a64 后的
+     * @brief 签名哈希：对规范参数列表做 xxh3（64 位，种子为零）后的
      *        有符号 64 位重解释。
      *
      * 该值同时进入 unique_key 的 `p<hash>` 段与 symbols 表的 sig_hash 列
@@ -236,7 +275,8 @@ export namespace cg::util
     inline auto sig_hash_of(const std::vector<std::string>& param_types)
         -> std::int64_t
     {
-        return static_cast<std::int64_t>(fnv1a64(join(param_types, ",")));
+        const std::string joined = join(param_types, ",");
+        return static_cast<std::int64_t>(xxhash::hash64(joined));
     }
 
     /**
@@ -425,9 +465,9 @@ export namespace cg::util
      * @brief \x1f 复合键的两段拼接（槽键/站点键等持久化与内存键共用形态）。
      *
      * @internal 分隔符取 \x1f（标识符与路径字符域之外的控制字符）。刻意
-     * 不做任何成分转义：各成分的字符域由调用方保证不含分隔符，而键已进
-     * 持久化（analysis_slots 等），逐字节形态是兼容红线——转义会改变在库
-     * 键的相等性。与昔日各处的手写 += / std::format 拼法逐字节等价。
+     * 不做任何成分转义：各成分的字符域由调用方保证不含分隔符，而键会进
+     * 持久化（线索行的关联键等），逐字节形态是兼容红线——转义会改变在
+     * 库里键的相等性。与昔日各处的手写 += / std::format 拼法逐字节等价。
      */
     [[nodiscard]]
     inline auto compose_key(std::string_view a, std::string_view b)
@@ -443,23 +483,57 @@ export namespace cg::util
 
     /**
      * @brief 透明字符串散列：配合 std::equal_to<> 让 unordered_map/set 支持
-     *        string_view 异构直查。
+     *        string_view 异构直查；哈希值取 xxh3（64 位，种子为零）。
      *
      * 查表方持有 string_view（游标路径、meta 键）时不再为构造键临时拷贝
-     * 整个字符串；映射声明形如
-     * `std::unordered_map<std::string, V, cg::util::string_hash,
-     * std::equal_to<>>`。
+     * 整个字符串。字符串键的哈希表不直接写 unordered_map，用下面的容器
+     * 别名，别名内部用的就是本哈希器。
      */
     struct string_hash
     {
         using is_transparent = void;
 
         [[nodiscard]]
-        std::size_t operator()(std::string_view s) const noexcept
+        std::size_t operator()(std::string_view s) const noexcept(!is_gcc)
         {
-            return std::hash<std::string_view>{}(s);
+            return xxhash::hash64(s);
         }
     };
+
+} // namespace cg::util
+
+export namespace cg::util
+{
+
+    /**
+     * @brief 键是 std::string 的哈希映射，字符串键的映射一律经它声明。
+     *
+     * @internal
+     * 哈希器是 string_hash，相等比较是透明的 std::equal_to<>，所以可以用
+     * string_view 直接查表。键是 string_view 的表用 StringViewMap。
+     */
+    template <typename T>
+    using StringMap =
+        std::unordered_map<std::string, T, string_hash, std::equal_to<>>;
+
+    /**
+     * @brief 键是 std::string 的哈希集合，字符串键的集合一律经它声明。
+     */
+    using StringSet =
+        std::unordered_set<std::string, string_hash, std::equal_to<>>;
+
+    /**
+     * @brief 键是 std::string_view 的哈希映射；键指向的字符必须活过表。
+     */
+    template <typename T>
+    using StringViewMap =
+        std::unordered_map<std::string_view, T, string_hash, std::equal_to<>>;
+
+    /**
+     * @brief 键是 std::string_view 的哈希集合；键指向的字符必须活过表。
+     */
+    using StringViewSet =
+        std::unordered_set<std::string_view, string_hash, std::equal_to<>>;
 
     /**
      * @brief UTF-8 引导字节给出的码点序列长度（1-4）。
@@ -929,8 +1003,8 @@ export namespace cg::util
          */
         struct DirEntries
         {
-            std::unordered_map<std::string, std::string> by_fold;
-            bool                                         scanned = false;
+            StringMap<std::string> by_fold;
+            bool                   scanned = false;
         };
 
         /**
@@ -951,7 +1025,7 @@ export namespace cg::util
             {
                 return hit->second;
             }
-            std::unordered_map<std::string, std::string> by_fold;
+            StringMap<std::string> by_fold;
             try
             {
                 namespace fs = std::filesystem;
@@ -980,8 +1054,8 @@ export namespace cg::util
             return it->second;
         }
 
-        std::unordered_map<std::string, DirEntries>  dirs_;
-        std::unordered_map<std::string, std::string> whole_;
+        StringMap<DirEntries>  dirs_;
+        StringMap<std::string> whole_;
     };
 
     /**
@@ -1316,6 +1390,22 @@ export namespace cg::util
             return std::nullopt;
         }
 
+        /**
+         * @brief 收养一个已知编号的字符串：编号或文本任一方已在内存里
+         *        登记过就是空操作。
+         *
+         * @internal 批量装载用：调用方从库里一次取回一批（编号，文本），
+         *           逐个交进来之后，`str` 与 `lookup` 都能命中内存。
+         */
+        void adopt(id_type id, std::string_view s)
+        {
+            if (by_id_.contains(id) || by_str_.contains(s))
+            {
+                return;
+            }
+            remember(s, id);
+        }
+
         [[nodiscard]]
         auto size() const noexcept -> std::size_t
         {
@@ -1332,7 +1422,7 @@ export namespace cg::util
         }
 
         std::deque<std::string>                       pool_; // 稳定存储
-        std::unordered_map<std::string_view, id_type> by_str_;
+        StringViewMap<id_type>                        by_str_;
         std::unordered_map<id_type, std::string_view> by_id_;
         LoadFn                                        load_;
         StoreFn                                       store_;

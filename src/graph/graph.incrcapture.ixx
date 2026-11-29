@@ -15,6 +15,48 @@ export namespace cg::graph
 {
     namespace detail
     {
+
+        /**
+         * @brief 槽的稳定编号写成一行：属主编号、0x1f、变量名编号，两个
+         *        十进制数。
+         *
+         * @internal 延迟批把被删槽的见证落进 meta（dispatch_prev_slots）
+         *           给收敛批；这是批间传递的临时清单，不是事实来源，
+         *           直接记编号，不为了它反查文本。
+         */
+        [[nodiscard]]
+        inline auto slot_id_line(cg::db::SlotId id) -> std::string
+        {
+            return std::format("{}\x1f{}", id.owner, id.var);
+        }
+
+        /**
+         * @brief 从一行文本读回槽的稳定编号；不是两个正整数加 0x1f 分隔
+         *        的形态时无值（调用方丢弃该行）。
+         */
+        [[nodiscard]]
+        inline auto parse_slot_id_line(std::string_view line)
+            -> std::optional<cg::db::SlotId>
+        {
+            const char*    first = line.data();
+            const char*    last = first + line.size();
+            cg::db::SlotId id;
+            const auto [owner_end, owner_ec] =
+                std::from_chars(first, last, id.owner);
+            if (owner_ec != std::errc{} || owner_end == last
+                || *owner_end != '\x1f' || id.owner <= 0)
+            {
+                return std::nullopt;
+            }
+            const auto [var_end, var_ec] =
+                std::from_chars(owner_end + 1, last, id.var);
+            if (var_ec != std::errc{} || var_end != last || id.var <= 0)
+            {
+                return std::nullopt;
+            }
+            return id;
+        }
+
         /**
          * @brief 增量捕获：本批被 purge/erase 文件的旧边见证（评审
          *        红线"被删行下游"）。
@@ -32,10 +74,10 @@ export namespace cg::graph
             IncrCapture(IncrCapture&&) = delete;
             IncrCapture& operator=(IncrCapture&&) = delete;
 
-            std::vector<std::pair<std::string, std::string>> incr_prev_slots_;
-            std::vector<std::string>                         incr_prev_callees_;
-            std::vector<std::string>                         incr_doomed_keys_;
-            std::vector<std::string>                         incr_doomed_names_;
+            std::vector<cg::db::SlotId> incr_prev_slots_;
+            std::vector<std::string>    incr_prev_callees_;
+            std::vector<std::string>    incr_doomed_keys_;
+            std::vector<std::string>    incr_doomed_names_;
 
             /** @brief purge/erase 前捕获该文件的派生数据旧边见证（只读不删）。
              */

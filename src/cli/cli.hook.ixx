@@ -5633,9 +5633,9 @@ export namespace cg::cli
         inline auto load_digest_groups(const fs::path& dir)
             -> std::vector<DigestGroup>
         {
-            std::vector<DigestGroup>                     groups;
-            std::unordered_map<std::string, std::size_t> index;
-            std::error_code                              ec;
+            std::vector<DigestGroup>         groups;
+            cg::util::StringMap<std::size_t> index;
+            std::error_code                  ec;
             for (const auto& item : fs::directory_iterator(dir, ec))
             {
                 if (ec)
@@ -5908,8 +5908,8 @@ export namespace cg::cli
             std::size_t             max) -> std::vector<std::string>
         {
             sort_consumers(consumers, edited_file);
-            std::vector<std::string>        out;
-            std::unordered_set<std::string> seen;
+            std::vector<std::string> out;
+            cg::util::StringSet      seen;
             for (const FileSymbol& consumer : consumers)
             {
                 const std::string key = consumer.uid != 0
@@ -6169,9 +6169,9 @@ export namespace cg::cli
             -> std::pair<std::vector<DigestRow>, std::size_t>
         {
             // 符号级去重：uid 优先，其次限定名|kind，最后路径。
-            std::vector<DigestRow>                       unique;
-            std::unordered_map<std::string, std::size_t> seen;
-            std::size_t                                  duplicates = 0;
+            std::vector<DigestRow>           unique;
+            cg::util::StringMap<std::size_t> seen;
+            std::size_t                      duplicates = 0;
             for (DigestRow& row : rows)
             {
                 std::string key;
@@ -6203,7 +6203,7 @@ export namespace cg::cli
             }
 
             // 展示名：basename 重名时改用尾裁的相对路径。
-            std::unordered_map<std::string, std::size_t> base_counts;
+            cg::util::StringMap<std::size_t> base_counts;
             for (const DigestRow& row : unique)
             {
                 ++base_counts[basename_of(row.path_display)];
@@ -6217,8 +6217,8 @@ export namespace cg::cli
             }
 
             // 摘要级去重：同一路径上渲染文本完全相同只留一行。
-            std::vector<DigestRow>          final_rows;
-            std::unordered_set<std::string> texts;
+            std::vector<DigestRow> final_rows;
+            cg::util::StringSet    texts;
             for (DigestRow& row : unique)
             {
                 const std::string key = std::format(

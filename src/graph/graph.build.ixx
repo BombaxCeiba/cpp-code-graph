@@ -514,8 +514,8 @@ export namespace cg::graph
             -> std::optional<std::vector<cg::db::SymId>>
         {
             const std::vector<cg::db::FileRow> files = cg::db::all_files(store);
-            std::unordered_map<std::string, cg::db::FileRow> first;
-            std::vector<cg::db::FileId>                      losers;
+            cg::util::StringMap<cg::db::FileRow> first;
+            std::vector<cg::db::FileId>          losers;
             for (const cg::db::FileRow& fr : files)
             {
                 const std::string key = cg::util::path_compare_key(fr.path);
@@ -620,9 +620,9 @@ export namespace cg::graph
          *           （教授纪律：按折叠前缀首见、最长在前由调用方排序）。
          */
         inline void teach_spelling(
-            const std::string&                     dir,
-            std::unordered_map<std::string, bool>& taught,
-            std::vector<std::string>&              spellings)
+            const std::string&         dir,
+            cg::util::StringMap<bool>& taught,
+            std::vector<std::string>&  spellings)
         {
             if (dir.empty() || dir == "/" || dir.ends_with(":/"))
             {
@@ -678,13 +678,9 @@ export namespace cg::graph
          */
         [[nodiscard]]
         inline auto entry_main_fid(
-            const std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>&                                   row_by_path,
-            const std::unordered_map<std::string, cg::db::FileRow>& drift_row,
-            const std::string& path) -> cg::db::FileId
+            const cg::util::StringMap<cg::db::FileRow>& row_by_path,
+            const cg::util::StringMap<cg::db::FileRow>& drift_row,
+            const std::string&                          path) -> cg::db::FileId
         {
             if (const auto it = row_by_path.find(path); it != row_by_path.end())
             {
@@ -900,9 +896,9 @@ export namespace cg::graph
          */
         [[nodiscard]]
         inline auto classify_ast_read_error(
-            const cg::clang::CompileCommand&                    cc,
-            const std::string&                                  engine_token,
-            const std::unordered_map<std::string, std::string>& producer_std_of)
+            const cg::clang::CompileCommand&        cc,
+            const std::string&                      engine_token,
+            const cg::util::StringMap<std::string>& producer_std_of)
             -> std::string
         {
             if (cc.module_feeds.empty())
@@ -1445,8 +1441,8 @@ export namespace cg::graph
          */
         [[nodiscard]]
         inline auto on_type_definition_line(
-            const cg::clang::Diagnostic&                  d,
-            std::unordered_map<std::string, std::string>& file_cache) -> bool
+            const cg::clang::Diagnostic&      d,
+            cg::util::StringMap<std::string>& file_cache) -> bool
         {
             if (d.location.file.empty() || d.location.line == 0)
             {
@@ -1540,7 +1536,7 @@ export namespace cg::graph
                 }
                 matched.push_back(fam);
             }
-            std::unordered_map<std::string, std::string> sniff_cache;
+            cg::util::StringMap<std::string> sniff_cache;
             for (const BenignErrorFamily& fam : benign_error_families)
             {
                 const std::size_t n = static_cast<std::size_t>(
@@ -1927,8 +1923,8 @@ export namespace cg::graph
             {
                 return std::string{fresh};
             }
-            std::string                          out;
-            std::unordered_set<std::string_view> paths;
+            std::string             out;
+            cg::util::StringViewSet paths;
             if (!fresh.empty())
             {
                 while (!fresh.empty())
@@ -2075,19 +2071,26 @@ export namespace cg::graph
         /**
          * @brief `#external` 行集摘要：RTA 输出变化时 dispatch 的候选排序/标注
          *        全局重排，与层级摘要同一升级判据。
+         *
+         * @internal 每行拼属主符号行号与类型编号数组（库里存的就是这两个，
+         *           编号稳定，同一份输出摘要不变）。
          */
         [[nodiscard]]
         inline auto external_digest(cg::db::GraphStore& store) -> std::string
         {
             std::vector<std::string> parts;
-            for (const cg::db::TypeHintRow& row : store.all_type_hints())
+            for (const cg::db::TypeHintRow& row :
+                 store.load_type_hints_of_source(
+                     static_cast<std::int64_t>(
+                         cg::analysis::HintSource::External)))
             {
-                if (row.source
-                    == static_cast<int>(cg::analysis::HintSource::External))
+                std::string ids;
+                for (const cg::db::TypeId id : row.type_ids)
                 {
-                    parts.push_back(
-                        std::format("{}|{}", row.owner_id, row.type_set));
+                    ids += std::to_string(id);
+                    ids.push_back(',');
                 }
+                parts.push_back(std::format("{}|{}", row.owner_id, ids));
             }
             std::ranges::sort(parts);
             std::string joined;
@@ -2137,10 +2140,9 @@ export namespace cg::graph
             /** @brief 本批脏文件（重写/新增/失败/缺失；收敛批由 stale meta
              * 解析）。 */
             const std::unordered_set<cg::db::FileId>* dirty_files = nullptr;
-            /** @brief 脏文件被删站点行的旧 (owner_key, var)
-             * 槽键（被删行下游）。 */
-            const std::vector<std::pair<std::string, std::string>>* prev_slots =
-                nullptr;
+            /** @brief 脏文件被删站点行的旧槽（槽的稳定编号：属主唯一键编号
+             *          加变量名编号；被删行下游）。 */
+            const std::vector<cg::db::SlotId>* prev_slots = nullptr;
             /** @brief 脏文件被删站点行的旧被调用者键（评审红线）。 */
             const std::vector<std::string>* prev_callees = nullptr;
             /** @brief 脏文件已删除符号的 unique_key。 */
@@ -2159,11 +2161,7 @@ export namespace cg::graph
         };
 
         /** @brief unique_key -> sym_id 的预解析投影（循环内免逐键查库）。 */
-        using KeyIdMap = std::unordered_map<
-            std::string,
-            cg::db::SymId,
-            cg::util::string_hash,
-            std::equal_to<>>;
+        using KeyIdMap = cg::util::StringMap<cg::db::SymId>;
 
         /**
          * @brief 键预解析查找：快查投影优先，miss 兜底 ctx.owner_of
@@ -2234,7 +2232,7 @@ export namespace cg::graph
          */
         inline void push_bridge_ext(
             const std::string&                        tk,
-            std::unordered_set<std::string>&          seen,
+            cg::util::StringSet&                      seen,
             std::vector<std::pair<std::string, int>>& stack)
         {
             const std::size_t h = tk.rfind('#');
@@ -2257,14 +2255,13 @@ export namespace cg::graph
         }
 
         inline void resolve_bridge_targets(
-            const std::unordered_map<
-                std::string,
+            const cg::util::StringMap<
                 std::vector<const cg::db::ExternalParamArgRow*>>& by_param,
             const std::string&                                    key,
             std::vector<std::string>&                             out_targets)
         {
             std::vector<std::pair<std::string, int>> stack;
-            std::unordered_set<std::string>          seen;
+            cg::util::StringSet                      seen;
             push_bridge_ext(key, seen, stack);
             for (int iter = 0; iter < 16 && !stack.empty(); ++iter)
             {
@@ -2312,9 +2309,7 @@ export namespace cg::graph
                 store.all_external_param_args();
             const std::vector<cg::db::ExternalInvokeRow> invs =
                 store.all_external_invokes();
-            std::unordered_map<
-                std::string,
-                std::vector<const cg::db::ExternalParamArgRow*>>
+            cg::util::StringMap<std::vector<const cg::db::ExternalParamArgRow*>>
                 by_param;
             for (const auto& a : args)
             {
@@ -2512,8 +2507,7 @@ export namespace cg::graph
             const cg::analysis::PropagationState& state,
             const KeyIdMap*                       id_of_key)
         {
-            std::unordered_map<std::string, std::vector<std::string>>
-                slot_types;
+            cg::util::StringMap<std::vector<std::string>> slot_types;
             for (const cg::analysis::PropagatedHint& h : state.hints)
             {
                 bool has_fn = false;
@@ -2657,19 +2651,20 @@ export namespace cg::graph
          */
         struct AnalysisSlotsResidency
         {
-            bool        inited = false;
-            std::string db_path;
-            std::string holder;
-            std::unordered_map<std::string, cg::db::AnalysisSlotRow> rows;
+            bool               inited = false;
+            std::string        db_path;
+            std::string        holder;
+            cg::db::SlotRowMap rows;
         };
 
         /**
          * @brief dispatch_commit 的提交后输出（调用方在事务提交成功后消费）。
          *
-         * @internal 快照字节在事务内序列化（身份戳 snapshot_seq 已含本批递
-         *           增值），落盘必须等 tx.commit() 成功——先库后快照，崩溃窗
-         *           口全安全（库提交快照未写则下一批 seq 失配自弃）。空字节
-         *           = 本批无快照可写（内存库/装配失败）。
+         * @internal 快照字节在事务内序列化并算出整体哈希，哈希与字节数随
+         *           写回同一事务进库；落盘必须等 tx.commit() 成功——先库后
+         *           快照，崩溃窗口全安全（库提交快照未写则下一批哈希对不
+         *           上自弃）。空字节 = 本批无快照可写（内存库/装配失败，
+         *           库里的哈希键已清除）。
          */
         struct DispatchCommitOut
         {
@@ -2739,7 +2734,7 @@ export namespace cg::graph
             cg::db::GraphStore&                                    store,
             cg::db::FileId                                         f,
             const std::unordered_map<cg::db::FileId, std::string>& path_of,
-            std::unordered_set<std::string>&                       dirty_paths)
+            cg::util::StringSet&                                   dirty_paths)
         {
             store.erase_vd_edges_of_file(f);
             if (const auto it = path_of.find(f); it != path_of.end())
@@ -2795,23 +2790,24 @@ export namespace cg::graph
         }
 
         /**
-         * @brief 槽键对的增量捕获落盘：(owner, var) 先经 compose_key 折
-         *        成组合键行。
+         * @brief 槽的增量捕获落盘：每行是"属主编号、0x1f、变量名编号"两
+         *        个十进制数（槽的稳定编号；批与批之间传递的临时清单，
+         *        不是事实来源，所以不为了它反查文本）。
          */
         inline void persist_meta_lines(
-            cg::db::GraphStore&                                  store,
-            const char*                                          key,
-            std::span<const std::pair<std::string, std::string>> extra)
+            cg::db::GraphStore&             store,
+            const char*                     key,
+            std::span<const cg::db::SlotId> extra)
         {
             std::set<std::string> merged;
-            for (const auto& item : extra)
+            for (const cg::db::SlotId& slot : extra)
             {
-                merged.insert(cg::util::compose_key(item.first, item.second));
+                merged.insert(detail::slot_id_line(slot));
             }
             merge_meta_lines(store, key, std::move(merged));
         }
 
-        /** @brief 纯行序列的增量捕获落盘（同槽键对重载的直通行集）。 */
+        /** @brief 纯行序列的增量捕获落盘（同槽编号重载的直通行集）。 */
         inline void persist_meta_lines(
             cg::db::GraphStore&          store,
             const char*                  key,
@@ -2829,8 +2825,8 @@ export namespace cg::graph
         {
             /** @brief 本批脏文件（重写/新增/失败/缺失）。 */
             std::unordered_set<cg::db::FileId> dirty_fids;
-            /** @brief 脏文件被删站点行的旧 (owner_key, var) 槽键。 */
-            std::vector<std::pair<std::string, std::string>> prev_slots;
+            /** @brief 脏文件被删站点行的旧槽（槽的稳定编号）。 */
+            std::vector<cg::db::SlotId> prev_slots;
             /** @brief 脏文件被删站点行的旧被调用者键。 */
             std::vector<std::string> prev_callees;
             /** @brief 脏文件已删除符号的 unique_key。 */
@@ -2849,7 +2845,7 @@ export namespace cg::graph
          * @internal 边变化检测是升级制的前提：extends/overrides/
          *           specializes 边集摘要与上次提交比对——变了则家族结
          *           构变化，dispatch 全站点升级。dispatch_prev_slots
-         *           行按 0x1f 分隔 (owner, var)。
+         *           行是槽的稳定编号（两个十进制数，见 parse_slot_id_line）。
          */
         [[nodiscard]]
         inline auto load_dispatch_inputs(
@@ -2882,12 +2878,10 @@ export namespace cg::graph
             for (const std::string& line :
                  read_meta_lines(store, "dispatch_prev_slots"))
             {
-                const std::size_t sep = line.find('\x1f');
-                if (sep != std::string::npos)
+                if (const auto id = detail::parse_slot_id_line(line);
+                    id.has_value())
                 {
-                    in.prev_slots.emplace_back(
-                        line.substr(0, sep),
-                        line.substr(sep + 1));
+                    in.prev_slots.push_back(*id);
                 }
             }
             for (const std::string& key :
@@ -3168,15 +3162,17 @@ export namespace cg::graph
          * @brief 槽终态落库（增量路径）与跨提交驻留接管。
          *
          * @internal 降级 = 整表重写；增量 = 值基 diff（写变化行 + 删消
-         *           失行）。type_set 用与 hints 物化一致的 JSON 形态。
-         *           本批 warm 的权威行集 = plan.warm_loaded（驻留命中时
-         *           是驻留，否则是装载的 warm）。增量形态
-         *           （state.incremental）蕴含 warm 装载成功，warm_rows
-         *           必非空；全量/降级形态不读它。驻留接管：claim 活着
-         *           且库身份有效即由本批终态接管（写回是新终态的唯一
-         *           权威）；否则弃驻留（下一批全表读）。快照形态的
-         *           warm（type_seg 区段引用）不接管——驻留协议以 SQL
-         *           行形态为唯一语汇，跨批由快照路径自持。
+         *           失行）。行里全是编号：键是槽的稳定编号，类型集是类
+         *           型编号数组（存储层编码成字节块）；比较在传播收尾做
+         *           完（PropagatedHint::unchanged，基准是槽记录里的上一
+         *           轮结果），这里只按标记免写。驻留与整表读两条路径的
+         *           权威行集 = plan.warm_loaded（驻留命中时是驻留，否则
+         *           是装载的 warm），消失槽按"行集里有、本批结果里没有"
+         *           删；快照路径没有行集，消失槽按 plan.snap_vanished 删。
+         *           全量/降级形态不读它们。驻留接管：claim 活着且库身份
+         *           有效即由本批终态接管（写回是新终态的唯一权威）；否
+         *           则弃驻留（下一批全表读）。快照形态不接管——驻留协议
+         *           以 SQL 行形态为唯一语汇，跨批由快照路径自持。
          */
         inline void persist_slot_terminal(
             cg::db::GraphStore&                   store,
@@ -3187,8 +3183,7 @@ export namespace cg::graph
             const cg::analysis::PropagationState& state,
             const cg::analysis::IncrementalPlan&  plan)
         {
-            const std::unordered_map<std::string, cg::db::AnalysisSlotRow>*
-                       warm_rows = plan.warm_loaded;
+            const cg::db::SlotRowMap* warm_rows = plan.warm_loaded;
             const bool residency_sync = !ctx.db_path.empty() && claim_snap.live
                                         && !claim_snap.holder.empty()
                                         && !plan.warm_from_snap;
@@ -3219,88 +3214,73 @@ export namespace cg::graph
             {
                 store.erase_analysis_slots_all();
             }
-            std::unordered_set<std::string> live_slot_keys;
+            std::unordered_set<cg::db::SlotId, cg::db::SlotIdHash> live_slots;
             if (state.incremental)
             {
-                live_slot_keys.reserve(state.hints.size() * 2);
+                live_slots.reserve(state.hints.size() * 2);
             }
             for (const cg::analysis::PropagatedHint& h : state.hints)
             {
-                const std::string key =
-                    cg::util::compose_key(h.owner_key, h.var_name);
                 bool write = true;
                 if (state.incremental)
                 {
-                    live_slot_keys.insert(key);
+                    live_slots.insert(h.id);
                     if (h.from_warm)
                     {
-                        // warm 原值直通（未进脏闭包）：八列与既有行恒等
-                        // （论证见 PropagatedHint::from_warm），跳过 json
-                        // 物化与逐列比对。驻留保持基线行（首建基线/上
-                        // 批终态即该原值）。
-                        write = false;
+                        // warm 原值直通（未进脏闭包）：各载荷列与既有行恒等
+                        // （论证见 PropagatedHint::from_warm），跳过逐列
+                        // 比对。驻留保持基线行（首建基线/上一批终态即该
+                        // 原值）。
                         continue;
                     }
-                    const auto wit = warm_rows->find(key);
-                    if (wit != warm_rows->end()
-                        && wit->second.type_set
-                               == cg::analysis::json_string_array(h.types)
-                        && wit->second.confidence
-                               == static_cast<int>(h.confidence)
-                        && wit->second.source == static_cast<int>(h.source)
-                        && wit->second.reason == h.reason
-                        && wit->second.truncated == h.truncated_here
-                        && wit->second.alias_src == h.alias_src
-                        && wit->second.ret_src == h.ret_src)
+                    if (h.unchanged)
                     {
-                        // 八列全等：库行不动，驻留同样保持基线行。
+                        // 各载荷列与上一轮结果逐列相等（比较在传播收尾做，
+                        // 基准是槽记录里的上一轮结果）：库行不动，驻留同样
+                        // 保持基线行。
                         write = false;
                     }
                 }
                 if (write)
                 {
-                    const std::string type_json =
-                        cg::analysis::json_string_array(h.types);
-                    store.upsert_analysis_slot(
-                        {.owner_key = h.owner_key,
-                         .var_name = h.var_name,
-                         .type_set = type_json,
-                         .confidence = static_cast<int>(h.confidence),
-                         .source = static_cast<int>(h.source),
-                         .reason = h.reason,
-                         .truncated = h.truncated_here,
-                         .ver = cg::analysis::analysis_slots_ver,
-                         .alias_src = h.alias_src,
-                         .ret_src = h.ret_src});
+                    const cg::db::AnalysisSlotWrite slot{
+                        .id = h.id,
+                        .type_ids = h.type_ids,
+                        .confidence = static_cast<int>(h.confidence),
+                        .source = static_cast<int>(h.source),
+                        .reason = h.reason,
+                        .truncated = h.truncated_here,
+                        .ver = cg::analysis::analysis_slots_ver,
+                        .alias_src = h.alias_src,
+                        .ret_src = h.ret_src};
+                    store.upsert_analysis_slot(slot);
                     if (residency_sync)
                     {
-                        cg::db::AnalysisSlotRow& r = residency.rows[key];
-                        r.owner_key = h.owner_key;
-                        r.var_name = h.var_name;
-                        r.type_set = type_json;
-                        r.confidence = static_cast<int>(h.confidence);
-                        r.source = static_cast<int>(h.source);
-                        r.reason = h.reason;
-                        r.truncated = h.truncated_here;
-                        r.ver = cg::analysis::analysis_slots_ver;
-                        r.alias_src = h.alias_src;
-                        r.ret_src = h.ret_src;
+                        // 驻留行与整表读的行同形。
+                        residency.rows[slot.id] =
+                            cg::db::to_analysis_slot_row(slot);
                     }
                 }
             }
-            if (state.incremental && warm_rows != nullptr)
+            if (plan.warm_from_snap)
+            {
+                // 快照路径：上一轮结果在槽记录里，没有行集可扫；被剔除且
+                // 没被重建的记录就是消失的槽。
+                for (const cg::db::SlotId& id : plan.snap_vanished)
+                {
+                    store.erase_analysis_slot(id);
+                }
+            }
+            else if (state.incremental && warm_rows != nullptr)
             {
                 for (const auto& [key, row] : *warm_rows)
                 {
                     (void)row;
-                    if (live_slot_keys.contains(key))
+                    if (live_slots.contains(key))
                     {
                         continue;
                     }
-                    const std::size_t sep = key.find('\x1f');
-                    store.erase_analysis_slot(
-                        key.substr(0, sep),
-                        key.substr(sep + 1));
+                    store.erase_analysis_slot(key);
                     if (residency_sync)
                     {
                         residency.rows.erase(key);
@@ -3310,14 +3290,15 @@ export namespace cg::graph
         }
 
         /**
-         * @brief 快照序列化（事务内；落盘等调用方提交成功后）。
+         * @brief 快照序列化与整体哈希（事务内；落盘等调用方提交成功后）。
          *
-         * @internal 身份戳 snapshot_seq 在本事务内递增——读者失配即
-         *           弃，编辑批（延迟形态，不跑 dispatch 不递增）的库
-         *           改动由指纹基线比对兜住。指纹基线取本批提交后的全
-         *           表终态。观测键：恢复 hit/miss 原因、恢复墙钟、指
-         *           纹脏文件数、剔除重建槽数、序列化体积。空字节 =
-         *           本批无快照可写（内存库/装配失败）。
+         * @internal 指纹基线取本批提交后的全表指纹；哈希是带种子的 xxh3，
+         *           种子取自当前程序的身份串，哈希与字节数随写回同一事务
+         *           进库；序列化失败必须在同一事务里清除哈希键（只跳过不
+         *           写等于把旧文件当成这一代的结果接受）。观测键：恢复
+         *           hit/miss 原因、恢复墙钟、指纹脏文件数、剔除重建槽数、
+         *           序列化体积。空字节 = 本批无快照可写（内存库/装配失
+         *           败）。
          */
         [[nodiscard]]
         inline auto serialize_dispatch_snapshot(
@@ -3332,9 +3313,6 @@ export namespace cg::graph
             {
                 return out;
             }
-            const std::uint64_t next_seq = snap_request.snapshot_seq + 1;
-            store.set_meta("snapshot_seq", std::to_string(next_seq));
-            snap_data.snapshot_seq = next_seq;
             snap_data.fingerprints = cg::db::all_fingerprints(store);
             store.set_meta(
                 "analysis_snap_state",
@@ -3350,10 +3328,17 @@ export namespace cg::graph
                 "analysis_snap_rebuilt_slots",
                 std::to_string(
                     static_cast<std::int64_t>(plan.snap_rebuilt_slots)));
-            out.snapshot_bytes = cg::analysis::snap::serialize(snap_data);
+            const std::string identity = cg::analysis::snap::program_identity(
+                static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver));
+            out.snapshot_bytes =
+                cg::analysis::snap::serialize(snap_data, identity);
             if (!out.snapshot_bytes.empty())
             {
                 out.snapshot_path = snap_request.path;
+                const std::uint64_t hash = cg::analysis::snap::file_hash(
+                    std::as_bytes(std::span{out.snapshot_bytes}),
+                    identity);
+                store.set_meta("analysis_snapshot_hash", std::to_string(hash));
                 store.set_meta(
                     "analysis_snap_bytes",
                     std::to_string(
@@ -3363,8 +3348,43 @@ export namespace cg::graph
             {
                 store.set_meta("analysis_snap_state", "serialize-failed");
                 store.erase_meta("analysis_snap_bytes");
+                store.erase_meta("analysis_snapshot_hash");
             }
             return out;
+        }
+
+        /**
+         * @brief 提交成功后把快照落盘（临时文件加原子替换），并把结果记
+         *        进库（另起的小事务）。
+         *
+         * @internal 写失败只丢加速：库里的哈希是新值、文件还是旧的，下
+         *           一轮对不上号走冷启动。落盘结果记 analysis_snap_write_state
+         *           （ok 或 write-failed；只记最后一次完成的落盘尝试，
+         *           落盘中途被杀时仍是上一轮的值），耗时记
+         *           analysis_snap_write_us。
+         */
+        inline void persist_dispatch_snapshot(
+            cg::db::GraphStore&      store,
+            const DispatchCommitOut& commit_out)
+        {
+            if (commit_out.snapshot_bytes.empty())
+            {
+                return;
+            }
+            const auto t_snapw0 = std::chrono::steady_clock::now();
+            const bool written = cg::util::platform::atomic_write_file(
+                commit_out.snapshot_path,
+                std::string_view{commit_out.snapshot_bytes});
+            store.set_meta(
+                "analysis_snap_write_state",
+                written ? "ok" : "write-failed");
+            store.set_meta(
+                "analysis_snap_write_us",
+                std::to_string(
+                    static_cast<std::int64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t_snapw0)
+                            .count())));
         }
 
         inline auto dispatch_commit(const DispatchCommitCtx& ctx)
@@ -3430,7 +3450,8 @@ export namespace cg::graph
             }
             // ---- 槽侧快照装配：文件库恒开（读侧资格在 run 内部逐项校验，
             // hierarchy_changed 批不尝试恢复；写侧任何成功提交的批都拍快照，
-            // 包括降级/全量——终态一律正确）。----
+            // 包括降级/全量——终态一律正确）。读侧：库里没有哈希键就不装
+            // 恢复请求，连文件都不打开。----
             cg::analysis::snap::SnapshotData   snap_data;
             cg::analysis::snap::RestoreRequest snap_request;
             const bool                         snap_file_ok =
@@ -3439,15 +3460,21 @@ export namespace cg::graph
             {
                 snap_request.path =
                     cg::analysis::snap::snapshot_path(ctx.db_path);
-                if (const auto seq = store.meta("snapshot_seq");
-                    seq.has_value() && !seq->empty())
+                // 顺手清扫上次崩溃留下的临时文件（提交之后、改名之前）。
+                cg::analysis::snap::sweep_temp_files(snap_request.path);
+                const auto hash = store.meta("analysis_snapshot_hash");
+                const auto bytes = store.meta("analysis_snap_bytes");
+                if (hash.has_value() && bytes.has_value())
                 {
-                    // meta 值由本工具写（to_string 形态）；atoll 容忍外部篡改的
-                    // 非数字串（解析为 0 → seq 失配自弃，不抛异常打断提交段）。
-                    snap_request.snapshot_seq =
-                        static_cast<std::uint64_t>(std::atoll(seq->c_str()));
+                    // meta 值由本工具写（to_string 形态）；strtoull 容忍外部
+                    // 篡改的非数字串（解析为 0 → 哈希失配自弃，不抛异常打断
+                    // 提交段）。
+                    snap_request.expected_hash =
+                        std::strtoull(hash->c_str(), nullptr, 10);
+                    snap_request.expected_bytes =
+                        std::strtoull(bytes->c_str(), nullptr, 10);
+                    plan.snap_request = &snap_request;
                 }
-                plan.snap_request = &snap_request;
                 plan.snap_dump = &snap_data;
             }
             const cg::analysis::PropagationState state =
@@ -3721,14 +3748,9 @@ export namespace cg::graph
         struct PathLookup
         {
             /** @brief 精确拼写 → 行（键为库内拼写原样）。 */
-            const std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>* exact = nullptr;
+            const cg::util::StringMap<cg::db::FileRow>* exact = nullptr;
             /** @brief 小写折叠键 → 行（键由 path_compare_key 产生）。 */
-            const std::unordered_map<std::string, cg::db::FileRow>* folded =
-                nullptr;
+            const cg::util::StringMap<cg::db::FileRow>* folded = nullptr;
 
             /** @brief 路径 → 文件行 id；无行或折叠拼写不符时为 0。 */
             [[nodiscard]]
@@ -3779,14 +3801,11 @@ export namespace cg::graph
          *           漏解析一只 TU 是正确性缺口，宁可前者。
          */
         inline void add_import_edge(
-            const std::string& module_name,
-            cg::db::FileId     consumer,
-            const std::unordered_map<
-                std::string,
-                std::unordered_set<std::string>>& pcms_of_module,
-            const std::unordered_map<std::string, std::string>&
-                              interface_of_pcm,
-            const PathLookup& fid_of,
+            const std::string&                              module_name,
+            cg::db::FileId                                  consumer,
+            const cg::util::StringMap<cg::util::StringSet>& pcms_of_module,
+            const cg::util::StringMap<std::string>&         interface_of_pcm,
+            const PathLookup&                               fid_of,
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FileId>>&
                              rev,
             ImportEdgeStats& st)
@@ -3841,8 +3860,8 @@ export namespace cg::graph
          */
         struct SimIdIssuer
         {
-            std::unordered_map<std::string, cg::db::FileId> ids;
-            cg::db::FileId                                  next = -1;
+            cg::util::StringMap<cg::db::FileId> ids;
+            cg::db::FileId                      next = -1;
 
             /** @brief 路径 → 模拟 id（库内身份复用，库外发放新负 id）。 */
             [[nodiscard]]
@@ -3982,16 +4001,12 @@ export namespace cg::graph
             IndexSummary&          sum;
             std::vector<MainPlan>& plans;
             const std::map<std::pair<std::string, std::string>, std::size_t>&
-                                                dedup;
-            std::vector<StaleTu>&               jobs;
-            std::vector<TuResult>&              results;
-            const std::vector<cg::db::FileRow>& existing_files;
-            std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>&                             row_by_path;
-            std::unordered_map<std::string, cg::db::FileRow>& fold_row;
+                                                  dedup;
+            std::vector<StaleTu>&                 jobs;
+            std::vector<TuResult>&                results;
+            const std::vector<cg::db::FileRow>&   existing_files;
+            cg::util::StringMap<cg::db::FileRow>& row_by_path;
+            cg::util::StringMap<cg::db::FileRow>& fold_row;
             const std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FingerprintRow>>& fp_by_file;
@@ -4017,12 +4032,12 @@ export namespace cg::graph
              * @internal 根集失守信号：头形态主文件离开编译库时不进抹除集
              *           也无人包含，行还在、根已失——在场则不可跳过清扫。
              */
-            bool                                   main_entries_retired = false;
-            const std::unordered_set<std::string>& main_paths;
-            std::unordered_set<cg::db::FileId>&    ok_entries;
-            std::unordered_set<cg::db::FileId>&    failed_entries;
-            std::unordered_set<cg::db::FileId>&    all_failed_fids;
-            std::unordered_set<cg::db::SymId>&     doomed;
+            bool                                main_entries_retired = false;
+            const cg::util::StringSet&          main_paths;
+            std::unordered_set<cg::db::FileId>& ok_entries;
+            std::unordered_set<cg::db::FileId>& failed_entries;
+            std::unordered_set<cg::db::FileId>& all_failed_fids;
+            std::unordered_set<cg::db::SymId>&  doomed;
             /**
              * @brief 重写集（首遍解析的包含闭包 ∪
              * 配置变更域第二遍种子的闭包）。
@@ -4331,13 +4346,9 @@ export namespace cg::graph
             RunSnapshot snap = load_run_snapshot_(commands, folded_damage);
             const std::vector<cg::db::FileRow>& existing_files =
                 snap.existing_files;
-            std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>& row_by_path = snap.row_by_path;
-            std::unordered_map<std::string, cg::db::FileRow>& fold_row =
-                snap.fold_row;
+            cg::util::StringMap<cg::db::FileRow>& row_by_path =
+                snap.row_by_path;
+            cg::util::StringMap<cg::db::FileRow>& fold_row = snap.fold_row;
             const std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FingerprintRow>>& fp_by_file =
@@ -4361,7 +4372,7 @@ export namespace cg::graph
                 batch.dedup;
 
             FileGraph graph = build_file_graph_(plans, commands, snap, fid_of);
-            std::unordered_set<std::string>& main_paths = graph.main_paths;
+            cg::util::StringSet& main_paths = graph.main_paths;
             std::unordered_map<cg::db::FileId, std::string>& path_of =
                 graph.path_of;
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FileId>>&
@@ -4408,7 +4419,7 @@ export namespace cg::graph
                 }
             }
 
-            const std::unordered_map<std::string, std::string> producer_std_of =
+            const cg::util::StringMap<std::string> producer_std_of =
                 collect_producer_std_of_(commands);
             prepare_wave_and_headcache_(
                 snap,
@@ -4718,7 +4729,7 @@ export namespace cg::graph
                 // 延迟批的脏文件集（规范化路径）：本批行发生替换/新增/
                 // 清除/抹除的文件并入 meta dispatch_stale_files。fid 形态的
                 // 同一集合供增量消费（非延迟批的 dispatch_commit 直接消费）。
-                std::unordered_set<std::string>    dirty_paths;
+                cg::util::StringSet                dirty_paths;
                 std::vector<std::string>           erased_paths;
                 std::unordered_set<cg::db::FileId> dirty_fids;
                 // 提交后待写的槽侧快照（延迟分支不产生；dispatch 分支在事
@@ -4891,7 +4902,7 @@ export namespace cg::graph
             std::unordered_map<std::size_t, std::pair<std::size_t, std::string>>
                 last_upd;
             {
-                std::unordered_map<std::string, std::string_view> record_key;
+                cg::util::StringMap<std::string_view> record_key;
                 for (std::size_t i = 0; i < ex.symbols.size(); ++i)
                 {
                     const cg::extract::SymbolRec& s = ex.symbols[i];
@@ -4986,12 +4997,12 @@ export namespace cg::graph
          *           result_base_ 基线只跑尾部。
          */
         void run_parse_pool_(
-            const std::vector<StaleTu>&                         jobs,
-            std::vector<TuResult>&                              results,
-            IndexSummary&                                       sum,
-            const std::string&                                  engine_token,
-            const std::unordered_map<std::string, std::string>& producer_std_of,
-            const detail::PathLookup&                           fid_of)
+            const std::vector<StaleTu>&             jobs,
+            std::vector<TuResult>&                  results,
+            IndexSummary&                           sum,
+            const std::string&                      engine_token,
+            const cg::util::StringMap<std::string>& producer_std_of,
+            const detail::PathLookup&               fid_of)
         {
             if (jobs.empty() || results.size() != jobs.size())
             {
@@ -5155,18 +5166,18 @@ export namespace cg::graph
          */
         // ccg-out-param: 并发解析池的工作线程共享槽位（thread_local 传话对）
         void parse_pool_task_(
-            std::unique_ptr<cg::clang::Index>&                  index_slot,
-            std::unique_ptr<cg::util::PathCaseCache>&           cache_slot,
-            std::size_t                                         job_i,
-            int                                                 wid,
-            const std::vector<StaleTu>&                         jobs,
-            std::vector<TuResult>&                              results,
-            const std::string&                                  engine_token,
-            const std::unordered_map<std::string, std::string>& producer_std_of,
-            PoolCounters&                                       counters,
-            std::mutex&                                         stderr_mx,
-            int&                                                progress_wid,
-            std::string&                                        progress_body)
+            std::unique_ptr<cg::clang::Index>&        index_slot,
+            std::unique_ptr<cg::util::PathCaseCache>& cache_slot,
+            std::size_t                               job_i,
+            int                                       wid,
+            const std::vector<StaleTu>&               jobs,
+            std::vector<TuResult>&                    results,
+            const std::string&                        engine_token,
+            const cg::util::StringMap<std::string>&   producer_std_of,
+            PoolCounters&                             counters,
+            std::mutex&                               stderr_mx,
+            int&                                      progress_wid,
+            std::string&                              progress_body)
         {
             if (!index_slot)
             {
@@ -5520,7 +5531,7 @@ export namespace cg::graph
             cg::extract::ExtractOptions extract_opt;
             extract_opt.roots = opt_.roots;
             {
-                std::unordered_map<std::string, bool> taught;
+                cg::util::StringMap<bool> taught;
                 for (const std::string& root : opt_.roots)
                 {
                     detail::teach_spelling(root, taught, extract_opt.spellings);
@@ -5636,24 +5647,19 @@ export namespace cg::graph
          */
         struct RunSnapshot
         {
-            std::vector<cg::db::FileRow> existing_files;
-            std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>
-                                                             row_by_path;
-            std::unordered_map<std::string, cg::db::FileRow> fold_row;
+            std::vector<cg::db::FileRow>         existing_files;
+            cg::util::StringMap<cg::db::FileRow> row_by_path;
+            cg::util::StringMap<cg::db::FileRow> fold_row;
             std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FingerprintRow>>
                 fp_by_file;
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FailureRow>>
-                                                             fail_by_file;
-            std::vector<cg::db::IncludeLink>                 include_links;
-            std::unordered_map<std::string, cg::db::FileRow> drift_row;
-            bool                                             force_all = false;
-            std::unordered_set<std::string>                  seed_fold;
+                                                 fail_by_file;
+            std::vector<cg::db::IncludeLink>     include_links;
+            cg::util::StringMap<cg::db::FileRow> drift_row;
+            bool                                 force_all = false;
+            cg::util::StringSet                  seed_fold;
         };
 
         /**
@@ -5856,7 +5862,7 @@ export namespace cg::graph
          */
         struct FileGraph
         {
-            std::unordered_set<std::string>                 main_paths;
+            cg::util::StringSet                             main_paths;
             std::unordered_set<cg::db::FileId>              main_file_ids;
             detail::IncludeResolver                         resolver;
             std::unordered_map<cg::db::FileId, std::string> path_of;
@@ -5948,13 +5954,12 @@ export namespace cg::graph
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FileId>>&
                 rev)
         {
-            std::unordered_map<std::string, std::string> interface_of_pcm;
+            cg::util::StringMap<std::string> interface_of_pcm;
             // 名字 → pcm 集合：同名多 pcm（外部投喂与库内自建并存、多配
             // 置同名异源）时任一 pcm 命中产出条目即成边——按名首写胜出会
             // 让命令序在先的外部条目遮蔽库内自建 pcm，整模块的 import 边
             // 静默转 unmapped（消费者不进闭包、增量库≠全量库）。
-            std::unordered_map<std::string, std::unordered_set<std::string>>
-                pcms_of_module;
+            cg::util::StringMap<cg::util::StringSet> pcms_of_module;
             for (const cg::clang::CompileCommand& cmd : commands)
             {
                 if (!cmd.module_output.empty())
@@ -6455,10 +6460,10 @@ export namespace cg::graph
          * @brief 模块生产者的标准版本映射（module_output 路径 → std）。
          */
         [[nodiscard]]
-        std::unordered_map<std::string, std::string> collect_producer_std_of_(
+        cg::util::StringMap<std::string> collect_producer_std_of_(
             const std::vector<cg::clang::CompileCommand>& commands)
         {
-            std::unordered_map<std::string, std::string> out;
+            cg::util::StringMap<std::string> out;
             for (const cg::clang::CompileCommand& cmd : commands)
             {
                 if (!cmd.module_output.empty())
@@ -6746,7 +6751,7 @@ export namespace cg::graph
                             continue;
                         }
                     }
-                    std::unordered_set<std::string> fresh;
+                    cg::util::StringSet fresh;
                     for (const cg::extract::SymbolRec& s :
                          results[i].ex.symbols)
                     {
@@ -7002,8 +7007,7 @@ export namespace cg::graph
                     }
                 }
             }
-            std::unordered_map<std::string, std::vector<std::string>>
-                fresh_by_path;
+            cg::util::StringMap<std::vector<std::string>> fresh_by_path;
             if (fb_.fb_active_)
             {
                 // 波式分解：包含差原料在账本（搬运序=现状 jobs 序）。
@@ -7160,12 +7164,11 @@ export namespace cg::graph
          * @internal 新死者收进 stale 供级联 frontier（同文件级联保留）。
          */
         void reconcile_fresh_file_(
-            const std::unordered_map<
-                cg::db::FileId,
-                std::unordered_set<std::string>>& fresh_union,
-            cg::db::FileId                        f,
-            std::unordered_set<cg::db::SymId>&    doomed,
-            std::vector<cg::db::SymId>&           stale)
+            const std::unordered_map<cg::db::FileId, cg::util::StringSet>&
+                                               fresh_union,
+            cg::db::FileId                     f,
+            std::unordered_set<cg::db::SymId>& doomed,
+            std::vector<cg::db::SymId>&        stale)
         {
             for (const cg::db::FileSymbolKey& k :
                  cg::db::file_symbol_keys(store_, f))
@@ -7200,8 +7203,7 @@ export namespace cg::graph
             const detail::PathLookup&          fid_of,
             std::unordered_set<cg::db::SymId>& doomed)
         {
-            std::unordered_map<cg::db::FileId, std::unordered_set<std::string>>
-                fresh_union;
+            std::unordered_map<cg::db::FileId, cg::util::StringSet> fresh_union;
             if (!fb_.fb_active_)
             {
                 for (std::size_t i = 0; i < jobs.size(); ++i)
@@ -7269,8 +7271,8 @@ export namespace cg::graph
             bool                               name_lift_escalation = false;
             std::unordered_set<cg::db::FileId> edited_fids;
             std::unordered_set<cg::db::FileId> rewrite_will;
-            std::unordered_set<std::string>    successful_tu_fresh_keys;
-            std::unordered_set<std::string>    failed_entry_revived_keys;
+            cg::util::StringSet                successful_tu_fresh_keys;
+            cg::util::StringSet                failed_entry_revived_keys;
         };
 
         /**
@@ -7978,7 +7980,7 @@ export namespace cg::graph
             }
 
             {
-                std::unordered_set<std::string> covered;
+                cg::util::StringSet covered;
                 covered.reserve(reached.size() + jobs.size());
                 for (const cg::db::FileId f : reached)
                 {
@@ -8824,8 +8826,8 @@ export namespace cg::graph
         /** @brief 提交段的文件行注册表（路径 → id 的写侧缓存状态）。 */
         struct FileIdCtx
         {
-            std::unordered_map<std::string, cg::db::FileId> file_ids;
-            std::unordered_set<cg::db::FileId> new_files; // 首次索引运行
+            cg::util::StringMap<cg::db::FileId> file_ids;
+            std::unordered_set<cg::db::FileId>  new_files; // 首次索引运行
             /** @brief 快路径输入：大小写漂移折叠重拼次数（重拼改变
              *         IncludeResolver 注册表里的路径，既有包含行的解析
              *         可能漂移——在场不可跳过）。 */
@@ -8998,7 +9000,7 @@ export namespace cg::graph
         /** @brief 阶段 A 的发射产物：键→id 映射与逐文件新鲜键集。 */
         struct PhaseAOut
         {
-            std::unordered_map<std::string_view, cg::db::SymId> key_id;
+            cg::util::StringViewMap<cg::db::SymId> key_id;
             std::unordered_map<cg::db::FileId, std::vector<cg::db::StrId>>
                 fresh_keys;
             /** @brief 本批符号写入触及的文件（含 PCH 装载域：影子 PCH
@@ -9044,13 +9046,12 @@ export namespace cg::graph
                     std::size_t      last_sym = 0;
                     std::string_view parent_key; // 末次载荷的父记录键
                 };
-                std::vector<SymSlot>                              slots;
-                std::unordered_map<std::string_view, std::size_t> slot_of;
+                std::vector<SymSlot>                 slots;
+                cg::util::StringViewMap<std::size_t> slot_of;
                 for (std::size_t t = 0; t < batch.size(); ++t)
                 {
                     lease_beat_(beat);
-                    std::unordered_map<std::string, std::string_view>
-                                                               record_key;
+                    cg::util::StringMap<std::string_view>      record_key;
                     const std::vector<cg::extract::SymbolRec>& symbols =
                         batch[t].ex.symbols;
                     for (std::size_t i = 0; i < symbols.size(); ++i)
@@ -9254,8 +9255,7 @@ export namespace cg::graph
             std::vector<RunTu>&                 batch = views.batch;
             std::vector<TuView>&                tu_views = views.tu_views;
             std::unordered_set<cg::db::FileId>& rewrite = views.rewrite;
-            std::unordered_map<std::string_view, cg::db::SymId>& key_id =
-                phase_a.key_id;
+            cg::util::StringViewMap<cg::db::SymId>& key_id = phase_a.key_id;
             std::unordered_map<cg::db::FileId, std::vector<cg::db::StrId>>&
                 fresh_keys = phase_a.fresh_keys;
             for (std::size_t t = 0; t < entry_votes.size(); ++t)
@@ -9438,8 +9438,8 @@ export namespace cg::graph
          */
         [[nodiscard]]
         std::optional<cg::db::SymId> analysis_owner_id_(
-            const std::unordered_map<std::string_view, cg::db::SymId>& key_id,
-            std::string_view                                           key)
+            const cg::util::StringViewMap<cg::db::SymId>& key_id,
+            std::string_view                              key)
         {
             if (const auto it = key_id.find(key); it != key_id.end())
             {
@@ -9520,21 +9520,17 @@ export namespace cg::graph
                         }
                         const bool declared =
                             hint.source == cg::analysis::HintSource::Declared;
-                        std::vector<std::string> types =
+                        // 类型键直接交文本：驻留成编号、排序去重、编码
+                        // 字节块都在存储层做。
+                        const std::vector<std::string>& types =
                             declared ? hint.static_types : hint.type_keys;
-                        std::ranges::sort(types);
-                        types.erase(
-                            std::unique(types.begin(), types.end()),
-                            types.end());
-                        const std::string json =
-                            cg::analysis::json_string_array(types);
                         store_.upsert_type_hint(
                             {.owner_id = *owner,
                              .var_name = hint.var_name,
                              .file_id = file_id_of_(reg, st, hint.file),
                              .line = hint.line,
                              .col = hint.col,
-                             .type_set = json,
+                             .type_keys = types,
                              .source = static_cast<int>(hint.source),
                              .confidence = static_cast<int>(hint.confidence),
                              .fallback_reason = hint.fallback_reason,
@@ -9743,20 +9739,17 @@ export namespace cg::graph
                 }
                 const bool declared =
                     hint.source == cg::analysis::HintSource::Declared;
-                std::vector<std::string> types =
+                // 类型键直接交文本：驻留成编号、排序去重、编码字节块都
+                // 在存储层做。
+                const std::vector<std::string>& types =
                     declared ? hint.static_types : hint.type_keys;
-                std::ranges::sort(types);
-                types.erase(
-                    std::unique(types.begin(), types.end()),
-                    types.end());
-                const std::string json = cg::analysis::json_string_array(types);
                 store_.upsert_type_hint(
                     {.owner_id = *owner,
                      .var_name = hint.var_name,
                      .file_id = file_id_of_(reg, st, hint.file),
                      .line = hint.line,
                      .col = hint.col,
-                     .type_set = json,
+                     .type_keys = types,
                      .source = static_cast<int>(hint.source),
                      .confidence = static_cast<int>(hint.confidence),
                      .fallback_reason = hint.fallback_reason,
@@ -9884,13 +9877,10 @@ export namespace cg::graph
             const std::string&                  now,
             std::unordered_set<cg::db::FileId>& missing_fids)
         {
-            std::vector<StaleTu>&  jobs = st.jobs;
-            std::vector<TuResult>& results = st.results;
-            const std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>& row_by_path = st.row_by_path;
+            std::vector<StaleTu>&                       jobs = st.jobs;
+            std::vector<TuResult>&                      results = st.results;
+            const cg::util::StringMap<cg::db::FileRow>& row_by_path =
+                st.row_by_path;
             const std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FileId>>&                      fwd = st.fwd;
@@ -9959,7 +9949,7 @@ export namespace cg::graph
                         auto [keep, last] = std::ranges::unique(extra_deps);
                         extra_deps.erase(keep, last);
                     }
-                    std::unordered_set<std::string_view> encoded;
+                    cg::util::StringViewSet encoded;
                     for (const std::string& extra : extra_deps)
                     {
                         if (const auto row = row_by_path.find(extra);
@@ -10128,20 +10118,34 @@ export namespace cg::graph
                 int              site_line = 0;
                 bool             operator==(const Key&) const = default;
             };
+
+            /**
+             * @brief 站点键的哈希：五个整数字段原样逐个经 mix_hash 揉进
+             *        种子（不过标准库哈希：有的标准库对整数做逐字节的
+             *        乘法，慢好几倍）。
+             *
+             * 调用运算符在 GCC 编译器下不承诺不抛出，原因见
+             * cg::util::is_gcc。
+             */
             struct KeyHash
             {
-                auto operator()(const Key& k) const noexcept -> std::size_t
+                [[nodiscard]]
+                auto operator()(const Key& k) const noexcept(!cg::util::is_gcc)
+                    -> std::size_t
                 {
-                    std::size_t h = std::hash<std::int64_t>{}(k.src);
-                    detail::mix_hash(h, std::hash<std::int64_t>{}(k.dst));
-                    detail::mix_hash(
+                    std::size_t h = cg::util::mix_hash(
+                        static_cast<std::size_t>(k.src),
+                        static_cast<std::size_t>(k.dst));
+                    h = cg::util::mix_hash(h, static_cast<std::size_t>(k.type));
+                    h = cg::util::mix_hash(
                         h,
-                        std::hash<int>{}(static_cast<int>(k.type)));
-                    detail::mix_hash(h, std::hash<std::int64_t>{}(k.site_file));
-                    detail::mix_hash(h, std::hash<int>{}(k.site_line));
-                    return h;
+                        static_cast<std::size_t>(k.site_file));
+                    return cg::util::mix_hash(
+                        h,
+                        static_cast<std::size_t>(k.site_line));
                 }
             };
+
             /** @brief 落库行（首写胜出载荷 + occurrences 累加器）。 */
             struct Row
             {
@@ -10155,7 +10159,7 @@ export namespace cg::graph
                 std::int64_t     occurrences = 0;
             };
             std::vector<Row>                              slots;
-            std::unordered_map<Key, std::size_t, KeyHash> slot_of;
+            std::unordered_map<Key, std::size_t, KeyHash> slot_of{8};
 
             /**
              * @brief 解析后站点键的喂入器（emit_edge_observation_ 的
@@ -10213,10 +10217,9 @@ export namespace cg::graph
             LeaseBeat&   beat,
             EdgeFeed&    feed)
         {
-            std::vector<RunTu>& batch = views.batch;
-            IndexSummary&       sum = st.sum;
-            std::unordered_map<std::string_view, cg::db::SymId>& key_id =
-                phase_a.key_id;
+            std::vector<RunTu>&                     batch = views.batch;
+            IndexSummary&                           sum = st.sum;
+            cg::util::StringViewMap<cg::db::SymId>& key_id = phase_a.key_id;
             const auto site_writable = [&](cg::db::FileId f)
             { return site_writable_(views, reg, f); };
             const auto votes_of_tu =
@@ -10381,11 +10384,10 @@ export namespace cg::graph
             LeaseBeat&      beat,
             const EdgeFeed& feed)
         {
-            IndexSummary&        sum = st.sum;
-            std::vector<TuView>& tu_views = views.tu_views;
-            std::unordered_map<std::string_view, cg::db::SymId>& key_id =
-                phase_a.key_id;
-            std::unordered_set<cg::db::SymId> known_symbol_ids;
+            IndexSummary&                           sum = st.sum;
+            std::vector<TuView>&                    tu_views = views.tu_views;
+            cg::util::StringViewMap<cg::db::SymId>& key_id = phase_a.key_id;
+            std::unordered_set<cg::db::SymId>       known_symbol_ids;
             for (const auto& [_, id] : key_id)
             {
                 if (store_.symbol_exists(id))
@@ -10471,12 +10473,9 @@ export namespace cg::graph
             std::vector<TuResult>& results = st.results;
             std::vector<MainPlan>& plans = st.plans;
             const std::map<std::pair<std::string, std::string>, std::size_t>&
-                dedup = st.dedup;
-            const std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>& row_by_path = st.row_by_path;
+                                                        dedup = st.dedup;
+            const cg::util::StringMap<cg::db::FileRow>& row_by_path =
+                st.row_by_path;
             const std::unordered_map<cg::db::FileId, std::string>& hash_writes =
                 st.hash_writes;
             std::unordered_set<cg::db::FileId> hashed_now;
@@ -10602,7 +10601,7 @@ export namespace cg::graph
                                                 dedup = st.dedup;
             const std::vector<cg::db::FileRow>& existing_files =
                 st.existing_files;
-            const std::unordered_set<std::string>& main_paths = st.main_paths;
+            const cg::util::StringSet& main_paths = st.main_paths;
             const std::vector<cg::db::FingerprintRow>& fp_writes = st.fp_writes;
             const std::unordered_map<
                 cg::db::FileId,
@@ -10739,9 +10738,7 @@ export namespace cg::graph
                 cg::db::FileId,
                 std::vector<cg::db::StrId>>& fresh_keys) -> bool
         {
-            std::unordered_map<
-                cg::db::FileId,
-                std::unordered_set<std::string_view>>
+            std::unordered_map<cg::db::FileId, cg::util::StringViewSet>
                 fresh_targets;
             for (const TuView& tu : tu_views)
             {
@@ -10791,7 +10788,7 @@ export namespace cg::graph
             FileIdCtx&                                reg,
             LeaseBeat&                                beat,
             const std::unordered_set<cg::db::FileId>& missing_fids,
-            std::unordered_set<std::string>&          dirty_paths,
+            cg::util::StringSet&                      dirty_paths,
             std::vector<std::string>&                 erased_paths,
             std::unordered_set<cg::db::FileId>&       dirty_fids)
         {
@@ -11165,7 +11162,7 @@ export namespace cg::graph
             FileIdCtx&                                reg,
             LeaseBeat&                                beat,
             const std::unordered_set<cg::db::FileId>& missing_fids,
-            std::unordered_set<std::string>&          dirty_paths,
+            cg::util::StringSet&                      dirty_paths,
             const std::vector<std::string>&           erased_paths,
             const std::unordered_set<cg::db::FileId>& dirty_fids,
             detail::DispatchCommitOut&                commit_out)
@@ -11300,20 +11297,8 @@ export namespace cg::graph
         {
             // 先库后快照：提交成功后原子替换快照文件（tmp+rename 语义，
             // 旧 mmap 读者继续读旧字节）。写失败只丢加速无正确性影响——
-            // 下一批 seq 失配自弃快照。
-            if (!commit_out.snapshot_bytes.empty())
-            {
-                const auto t_snapw0 = std::chrono::steady_clock::now();
-                (void)cg::util::platform::atomic_write_file(
-                    commit_out.snapshot_path,
-                    std::string_view{commit_out.snapshot_bytes});
-                store_.set_meta(
-                    "analysis_snap_write_us",
-                    std::to_string(
-                        static_cast<std::int64_t>(detail::phase_us(
-                            t_snapw0,
-                            std::chrono::steady_clock::now()))));
-            }
+            // 下一批哈希对不上自弃快照。
+            persist_dispatch_snapshot(store_, commit_out);
             const auto t_commit1 = std::chrono::steady_clock::now();
             timing_.t_store_a_us_ += detail::phase_us(t_store0, t_a1);
             timing_.t_purge_us_ += detail::phase_us(t_a1, t_purge1);
@@ -11463,24 +11448,20 @@ export namespace cg::graph
          */
         [[nodiscard]]
         MainPlan plan_entry_(
-            const cg::clang::CompileCommand& cmd,
-            MainPlan                         p,
-            const std::unordered_map<
-                std::string,
-                cg::db::FileRow,
-                cg::util::string_hash,
-                std::equal_to<>>&                                   row_by_path,
-            const std::unordered_map<std::string, cg::db::FileRow>& drift_row,
+            const cg::clang::CompileCommand&            cmd,
+            MainPlan                                    p,
+            const cg::util::StringMap<cg::db::FileRow>& row_by_path,
+            const cg::util::StringMap<cg::db::FileRow>& drift_row,
             const std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FingerprintRow>>& fp_by_file,
             const std::unordered_map<
                 cg::db::FileId,
-                std::vector<cg::db::FailureRow>>&  fail_by_file,
-            bool                                   force_all,
-            const std::unordered_set<std::string>& seed_fold,
-            const std::string&                     engine_token,
-            const std::string&                     roots_digest) const
+                std::vector<cg::db::FailureRow>>& fail_by_file,
+            bool                                  force_all,
+            const cg::util::StringSet&            seed_fold,
+            const std::string&                    engine_token,
+            const std::string&                    roots_digest) const
         {
             const auto             row_it = row_by_path.find(cmd.file);
             const cg::db::FileRow* row =
@@ -11672,15 +11653,15 @@ export namespace cg::graph
          *           ex 之外的字段未重写时沿用其值）。
          */
         auto parse_attempt_(
-            const cg::clang::Index&                             index,
-            const StaleTu&                                      tu,
-            const std::vector<std::string>&                     argv,
-            const std::string&                                  engine_token,
-            const std::unordered_map<std::string, std::string>& producer_std_of,
-            cg::util::PathCaseCache&                            case_cache,
-            std::mutex&                                         stderr_mx,
-            PoolCounters&                                       counters,
-            TuResult carry) -> AttemptOut
+            const cg::clang::Index&                 index,
+            const StaleTu&                          tu,
+            const std::vector<std::string>&         argv,
+            const std::string&                      engine_token,
+            const cg::util::StringMap<std::string>& producer_std_of,
+            cg::util::PathCaseCache&                case_cache,
+            std::mutex&                             stderr_mx,
+            PoolCounters&                           counters,
+            TuResult                                carry) -> AttemptOut
         {
             TuResult    out = std::move(carry);
             bool        did_parse = false;
@@ -11787,7 +11768,7 @@ export namespace cg::graph
                         // stat/内容哈希盯守， 跳过不记。
                         if (cg::clang::is_module_tu(*tu.cmd))
                         {
-                            std::unordered_set<std::string> blamed;
+                            cg::util::StringSet blamed;
                             for (const cg::clang::Diagnostic& d : parsed.errors)
                             {
                                 if (d.location.file.empty())
@@ -12081,17 +12062,16 @@ export namespace cg::graph
             typename ScopeOf,
             typename FeedEdge>
         void emit_edge_observation_(
-            const EdgeObservation&                                     obs,
-            const std::unordered_map<std::string_view, cg::db::SymId>& key_id,
-            IndexSummary&                                              sum,
-            const WritableOf& writable_of,
-            const VotesOfTu&  votes_of_tu,
-            const ScopeOf&    scope_of,
-            const FeedEdge&   feed_edge)
+            const EdgeObservation&                        obs,
+            const cg::util::StringViewMap<cg::db::SymId>& key_id,
+            IndexSummary&                                 sum,
+            const WritableOf&                             writable_of,
+            const VotesOfTu&                              votes_of_tu,
+            const ScopeOf&                                scope_of,
+            const FeedEdge&                               feed_edge)
         {
             const bool writable = writable_of(obs.site);
-            std::unordered_map<std::string_view, cg::db::SymId>::const_iterator
-                src{};
+            cg::util::StringViewMap<cg::db::SymId>::const_iterator src{};
             if (writable)
             {
                 src = key_id.find(obs.src_key);
@@ -12226,13 +12206,8 @@ export namespace cg::graph
                 }
             }
         } bulk{store};
-        cg::db::GraphStore::Tx tx{store, /*immediate=*/true};
-        std::unordered_map<
-            std::string,
-            cg::db::FileId,
-            cg::util::string_hash,
-            std::equal_to<>>
-            file_of_map;
+        cg::db::GraphStore::Tx              tx{store, /*immediate=*/true};
+        cg::util::StringMap<cg::db::FileId> file_of_map;
         file_of_map.reserve(1024);
         for (const cg::db::FileRow& fr : cg::db::all_files(store))
         {
@@ -12274,21 +12249,8 @@ export namespace cg::graph
         // 真正跑过阶段 B 的运行）。
         store.set_meta("edges_unresolved_dropped", "0");
         // 先库后快照：提交成功后原子替换（协议见 dispatch_commit 的落盘注
-        // 释；写失败只丢加速，下一批 seq 失配自弃）。
-        if (!commit_out.snapshot_bytes.empty())
-        {
-            const auto t_snapw0 = std::chrono::steady_clock::now();
-            (void)cg::util::platform::atomic_write_file(
-                commit_out.snapshot_path,
-                std::string_view{commit_out.snapshot_bytes});
-            store.set_meta(
-                "analysis_snap_write_us",
-                std::to_string(
-                    static_cast<std::int64_t>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t_snapw0)
-                            .count())));
-        }
+        // 释；写失败只丢加速，下一批哈希对不上自弃）。
+        persist_dispatch_snapshot(store, commit_out);
         const cg::db::Stats st = cg::db::stats(store);
         sum.symbols = st.symbols;
         sum.edges = st.edges;

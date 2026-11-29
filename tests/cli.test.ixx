@@ -24,6 +24,7 @@ import cg.util;
 import cg.util.cstd;
 import cg.db;
 import cg.clang;
+import cg.analysis;
 import cg.graph;
 import cg.cli;
 import cg.test.harness;
@@ -2327,6 +2328,13 @@ namespace
             db::GraphStore store{schema_db.string()};
             store.set_meta("schema_version", "11"); // 模拟旧代库
         }
+        // 旧库的快照一并清掉：新库里没有它的哈希键，留着只是占地方。
+        const fs::path stale_snap =
+            cg::analysis::snap::snapshot_path(schema_db.string());
+        {
+            std::ofstream out{stale_snap, std::ios::binary};
+            out << "stale";
+        }
         Invocation msbuild_inv = make_inv({"msbuild", "p"});
         msbuild_inv.db_path = schema_db.string();
         bool msbuild_recovered = false;
@@ -2344,6 +2352,10 @@ namespace
             r,
             msbuild_recovered,
             "ccg msbuild recreates a schema-mismatched db by default");
+        cg::test::check(
+            r,
+            !fs::exists(stale_snap, ec),
+            "recreating the db removes the stale snapshot beside it");
         // 重建后再老化一次：index 无 --force 必须拒绝（既有契约不回退）。
         {
             db::GraphStore store{schema_db.string()};

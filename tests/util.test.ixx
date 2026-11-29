@@ -1,6 +1,6 @@
 export module cg.test.util;
 
-// cg.util 的单元测试：FNV-1a 参考向量、限定名
+// cg.util 的单元测试：xxh3 参考向量、组合键混合步的分布、限定名
 // 拆分/拼接往返、路径规范化、Interner 去重/稳定性。
 
 import std;
@@ -13,24 +13,273 @@ namespace
 
     using R = cg::test::Result;
 
-    void fnv1a64_known_vectors(R& r)
+    /**
+     * @brief 哈希库自带测试向量所用的输入缓冲：伪随机字节，递推式照抄库
+     *        的测试程序（每步乘一个奇常数，取乘积的最高位字节）。
+     */
+    [[nodiscard]]
+    auto sanity_bytes(std::size_t len) -> std::vector<std::byte>
     {
+        constexpr std::uint32_t prime32 = 2654435761U;
+        constexpr std::uint64_t prime64 = 11400714785074694797ULL;
+        std::uint64_t           gen = prime32;
+        std::vector<std::byte>  out(len);
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            out[i] = static_cast<std::byte>(gen >> 56);
+            gen *= prime64;
+        }
+        return out;
+    }
+
+    /** @brief 文本视图的只读字节视图（文本不拥有，调用方保证存活）。 */
+    [[nodiscard]]
+    auto bytes_of(std::string_view text) -> std::span<const std::byte>
+    {
+        return std::as_bytes(std::span{text});
+    }
+
+    void xxh3_known_vectors(R& r)
+    {
+        using cg::util::xxhash::hash128;
+        using cg::util::xxhash::hash64;
+        using cg::util::xxhash::Xxh128;
+
+        // 参考值抄录自哈希库自带的测试向量文件（sanity_test_vectors.h，
+        // 种子为零的行）：输入是对应长度的伪随机缓冲；长度取遍各条分支
+        // （空、1 到 3、4 到 8、9 到 16、17 到 128、129 到 240、更长）。
+        struct Vector
+        {
+            std::size_t   len;
+            std::uint64_t h64;
+            std::uint64_t low;
+            std::uint64_t high;
+        };
+        constexpr Vector vectors[] = {
+            {0,
+             0x2D06800538D394C2ULL,
+             0x6001C324468D497FULL,
+             0x99AA06D3014798D8ULL},
+            {1,
+             0xC44BDFF4074EECDBULL,
+             0xC44BDFF4074EECDBULL,
+             0xA6CD5E9392000F6AULL},
+            {3,
+             0x54247382A8D6B94DULL,
+             0x54247382A8D6B94DULL,
+             0x20EFC49FF02422EAULL},
+            {8,
+             0x24CCC9ACAA9F65E4ULL,
+             0x64C69CAB4BB21DC5ULL,
+             0x47A7F080D82BB456ULL},
+            {16,
+             0x981B17D36C7498C9ULL,
+             0x562980258A998629ULL,
+             0xC68C368ECF8A9C05ULL},
+            {17,
+             0x796F5ACD3A60F862ULL,
+             0xABBC12D11973D7DBULL,
+             0x955FA78643ED3669ULL},
+            {100,
+             0x93CD95432B7D483FULL,
+             0x5FCBC2E3295F2476ULL,
+             0x9B50B05817AB158EULL},
+            {128,
+             0xFCFF24126754D861ULL,
+             0xEBB15E34A7FB5AB1ULL,
+             0x39992220E045260AULL},
+            {129,
+             0x98F1B0A679A2CA29ULL,
+             0x86C9E3BC8F0A3B5CULL,
+             0x03815FC91F1B30B6ULL},
+            {240,
+             0x81C3C2B67F568CCFULL,
+             0x5C9AAE94C8EBE5A0ULL,
+             0xAA4202DAA2769DC8ULL},
+            {241,
+             0xC5A639ECD2030E5EULL,
+             0xC5A639ECD2030E5EULL,
+             0x99A80ECF0ECFC647ULL},
+            {1000,
+             0xACA2DDE0F1951B9AULL,
+             0xACA2DDE0F1951B9AULL,
+             0x9B857ABF662E5A25ULL},
+            {4160,
+             0x4F323B15321E94E1ULL,
+             0x4F323B15321E94E1ULL,
+             0x67140711C1E3E335ULL},
+        };
+        for (const Vector& v : vectors)
+        {
+            const std::vector<std::byte> bytes = sanity_bytes(v.len);
+            const std::string            what =
+                std::format("library vector, length {}", v.len);
+            cg::test::check(r, hash64(bytes) == v.h64, what + ": 64-bit");
+            const Xxh128 wide = hash128(bytes);
+            cg::test::check(
+                r,
+                wide == Xxh128{.low = v.low, .high = v.high},
+                what + ": 128-bit");
+        }
+
+        // 文本串的参考值是哈希库自己对同样字节给出的结果（种子为零）。
+        struct TextVector
+        {
+            std::string_view text;
+            std::uint64_t    h64;
+            std::uint64_t    low;
+            std::uint64_t    high;
+        };
+        constexpr TextVector texts[] = {
+            {"",
+             0x2D06800538D394C2ULL,
+             0x6001C324468D497FULL,
+             0x99AA06D3014798D8ULL},
+            {"a",
+             0xE6C632B61E964E1FULL,
+             0xE6C632B61E964E1FULL,
+             0xA96FAF705AF16834ULL},
+            {"ab",
+             0xA873719C24D5735CULL,
+             0xA873719C24D5735CULL,
+             0x89C65EBC828EEBACULL},
+            {"ba",
+             0xA7F09059A74517B4ULL,
+             0xA7F09059A74517B4ULL,
+             0xB26FCC573C3D06BAULL},
+            {"foobar",
+             0xD78FDA63144C5C84ULL,
+             0xAC87B0B131C6992DULL,
+             0x3C9E102628997F44ULL},
+            {"int,char const*",
+             0xB62A414D1F699F77ULL,
+             0x6F4F0DCC7695140CULL,
+             0xF8AAB36689220664ULL},
+            {"char const*,int",
+             0x22811583C855F361ULL,
+             0x785610990E555C4DULL,
+             0x5116E214C87A6F79ULL},
+            {"const std::vector<int>&,std::size_t",
+             0x102C321AFB1C6CA8ULL,
+             0x853C9C5727408C5DULL,
+             0x78082A440A0F064DULL},
+        };
+        for (const TextVector& v : texts)
+        {
+            const std::span<const std::byte> bytes = bytes_of(v.text);
+            const std::string                what =
+                std::format("library output for [{}]", v.text);
+            cg::test::check(r, hash64(bytes) == v.h64, what);
+            cg::test::check(
+                r,
+                hash64(v.text) == static_cast<std::size_t>(v.h64),
+                what + ": text overload");
+            cg::test::check(
+                r,
+                hash128(bytes) == Xxh128{.low = v.low, .high = v.high},
+                what + ": 128-bit");
+        }
         cg::test::check(
             r,
-            cg::util::fnv1a64("") == 0xcbf29ce484222325ULL,
-            "empty input hashes to the FNV offset basis");
-        cg::test::check(
-            r,
-            cg::util::fnv1a64("a") == 0xaf63dc4c8601ec8cULL,
-            "reference vector for \"a\"");
-        cg::test::check(
-            r,
-            cg::util::fnv1a64("foobar") == 0x85944171f73967e8ULL,
-            "reference vector for \"foobar\"");
-        cg::test::check(
-            r,
-            cg::util::fnv1a64("ab") != cg::util::fnv1a64("ba"),
+            hash64(bytes_of(texts[2].text)) != hash64(bytes_of(texts[3].text)),
             "hash is byte-order sensitive");
+    }
+
+    /**
+     * @brief 组合键的混合步：字段的顺序与取值都影响结果；五个整数组成的
+     *        键经它逐个合并、两个整数组成的键经 pair_hash 合并后分布均
+     *        匀（不同键不撞；按低位取桶时各桶长度接近）。
+     */
+    void mix_hash_cases(R& r)
+    {
+        using cg::util::mix_hash;
+        using cg::util::pair_hash;
+
+        const std::size_t seed = mix_hash(3, 9);
+        cg::test::check(r, seed != mix_hash(9, 3), "field order matters");
+        cg::test::check(
+            r,
+            mix_hash(seed, 0) != seed,
+            "a zero field still changes the seed");
+        cg::test::check(r, mix_hash(0, 0) != 0, "all-zero input is mixed");
+
+        // 五个整数组成的键（站点键的形态），整数逐个揉进去：三十万个随
+        // 机键不撞；取低 10 位当桶号时，最长的一桶不到平均值的两倍。
+        constexpr int                   keys = 300'000;
+        constexpr std::size_t           buckets = 1024;
+        std::mt19937_64                 rng(20261129);
+        std::unordered_set<std::size_t> seen;
+        std::vector<std::size_t>        load(buckets, 0);
+        for (int i = 0; i < keys; ++i)
+        {
+            const std::size_t src = rng() % 76'673;
+            const std::size_t dst = rng() % 76'673;
+            const std::size_t type = rng() % 10;
+            const std::size_t file = rng() % 1'558;
+            const std::size_t line = rng() % 98'802;
+            std::size_t       h = mix_hash(src, dst);
+            h = mix_hash(h, type);
+            h = mix_hash(h, file);
+            h = mix_hash(h, line);
+            seen.insert(h);
+            ++load[h % buckets];
+        }
+        cg::test::check(
+            r,
+            seen.size() == keys,
+            "random site keys do not collide");
+        const auto longest = std::ranges::max(load);
+        cg::test::check(
+            r,
+            longest < 2 * (keys / buckets),
+            "bucket lengths stay near the average");
+
+        // 连续编号的小范围数据（三十万个键挤在很小的取值里）：混合步对
+        // 个别键对不是单射，极少量成对相撞（实测万分之二，链长不超过
+        // 2），上限千分之一。随机数据与真实库里的键不撞。
+        std::unordered_set<std::size_t> dense;
+        for (std::size_t src = 0; src < 50; ++src)
+        {
+            for (std::size_t dst = 0; dst < 50; ++dst)
+            {
+                for (std::size_t line = 0; line < 120; ++line)
+                {
+                    std::size_t h = mix_hash(src, dst);
+                    h = mix_hash(h, src % 10);
+                    h = mix_hash(h, dst % 200);
+                    h = mix_hash(h, line);
+                    dense.insert(h);
+                }
+            }
+        }
+        cg::test::check(
+            r,
+            dense.size() * 1000 >= 999 * 50 * 50 * 120,
+            "dense site keys barely collide");
+
+        // 两个整数组成的键（槽键的形态）用 pair_hash：随机的与连续的两种
+        // 取法，不同键的个数都等于不同哈希值的个数。
+        std::unordered_set<std::size_t>               pairs;
+        std::set<std::pair<std::size_t, std::size_t>> pair_keys;
+        for (int i = 0; i < keys; ++i)
+        {
+            const std::size_t owner = rng() % 76'673;
+            const std::size_t var = rng() % 132'426;
+            pair_keys.emplace(owner, var);
+            pairs.insert(pair_hash(owner, var));
+        }
+        for (std::size_t owner = 0; owner < 600; ++owner)
+        {
+            for (std::size_t var = 0; var < 500; ++var)
+            {
+                pair_keys.emplace(owner, var);
+                pairs.insert(pair_hash(owner, var));
+            }
+        }
+        cg::test::check(
+            r,
+            pairs.size() == pair_keys.size(),
+            "slot keys do not collide");
     }
 
     void qualified_round_trip(R& r)
@@ -498,7 +747,12 @@ namespace
     }
 
     const cg::test::Registrar reg_file_lock{"util.file_lock", &file_lock_cases};
-    const cg::test::Registrar reg_fnv{"util.fnv1a64", &fnv1a64_known_vectors};
+    const cg::test::Registrar reg_xxh3{
+        "util.xxh3.known_vectors",
+        &xxh3_known_vectors};
+    const cg::test::Registrar reg_mix_hash{
+        "util.mix_hash.spread",
+        &mix_hash_cases};
 
     /// 文本视图按字节形态求 sha256（十六进制拼写）。
     [[nodiscard]]
@@ -1549,12 +1803,7 @@ namespace
     // string_hash：unordered_map 配 equal_to<> 后的 string_view 异构直查。
     void string_hash_cases(R& r)
     {
-        std::unordered_map<
-            std::string,
-            int,
-            cg::util::string_hash,
-            std::equal_to<>>
-            table;
+        cg::util::StringMap<int> table;
         table.emplace("e:/a/b.hpp", 1);
         table.emplace("e:/c/d.hpp", 2);
         const std::string_view key{"e:/a/b.hpp"};

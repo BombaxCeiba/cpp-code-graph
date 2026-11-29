@@ -423,7 +423,7 @@ export namespace cg::cli
                         300'000);
                     const auto fold = [](std::string_view path)
                     { return cg::util::path_compare_key(path); };
-                    std::unordered_set<std::string> tracked_fold;
+                    cg::util::StringSet tracked_fold;
                     for (const cg::clang::CompileCommand& c : commands)
                     {
                         tracked_fold.insert(fold(c.file));
@@ -493,8 +493,7 @@ export namespace cg::cli
                             }
                             if (!tu_files.empty())
                             {
-                                std::unordered_map<std::string, std::string>
-                                    snapshot;
+                                cg::util::StringMap<std::string> snapshot;
                                 for (const std::string& f : tu_files)
                                 {
                                     if (tracked_fold.contains(fold(f)))
@@ -540,7 +539,7 @@ export namespace cg::cli
                                     "llvm_engine_path",
                                     engine.path);
                                 store->set_meta("llvm_version", engine.version);
-                                std::unordered_set<std::string> covered_fold;
+                                cg::util::StringSet covered_fold;
                                 covered_fold.reserve(dsum.covered_files.size());
                                 for (const std::string& path :
                                      dsum.covered_files)
