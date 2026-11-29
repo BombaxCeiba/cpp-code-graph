@@ -1057,7 +1057,7 @@ export namespace cg::util::platform
      * @brief 非阻塞地获取 `lock_path` 上的跨进程独占锁。
      *
      * @internal
-     * 写者永不取这把锁（它只保护"一次触发只发一条合并结论"的消费者
+     * 调用方自己保证写者不取这把锁（它只保护"同一时刻只有一个消费者"的
      * 互斥），所以失败路径必须即时返回空句柄。创建是原子的 O_EXCL /
      * CREATE_NEW：并发争抢恰有一个赢家。
      *
@@ -1912,6 +1912,9 @@ export namespace cg::util::platform
         // 3 号以上全部 fd）。false 表示走了旧的全继承回退——诊断与测试
         // 据此识别宿主管道泄漏风险，而不是把失败静默成"看起来正常"。
         bool restricted_handles = false;
+        // 子进程的进程号；0 表示没派生出来或取不到。超时分支里它也有效，
+        // 调用方据此记下还在后台跑的那个进程。
+        std::int64_t child_pid = 0;
     };
 
     /**
@@ -2178,6 +2181,7 @@ export namespace cg::util::platform
             const handle::Owned process = handle::Owned::adopt(pi.hProcess);
             const handle::Owned main_thread = handle::Owned::adopt(pi.hThread);
             result.started = true;
+            result.child_pid = static_cast<std::int64_t>(pi.dwProcessId);
 
             const DWORD wait_ms = static_cast<DWORD>(std::min<std::int64_t>(
                 timeout.count(),
@@ -2396,6 +2400,7 @@ export namespace cg::util::platform
                 return result;
             }
             result.started = true;
+            result.child_pid = static_cast<std::int64_t>(pid);
             // exec 前的关闭循环保证子进程只拿到 0/1/2。
             result.restricted_handles = true;
 
@@ -2458,6 +2463,7 @@ export namespace cg::util::platform
                 result.started = false;
                 result.timed_out = false;
                 result.exit_code = -1;
+                result.child_pid = 0;
                 result.out.clear();
                 result.err.clear();
             }

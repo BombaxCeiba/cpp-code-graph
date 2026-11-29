@@ -587,7 +587,7 @@ namespace
     // FileLock：独占创建、活持有者排斥，与孤儿
     // 恢复。CREATE_NEW 与第一次 WriteFile 之间崩溃会留下
     // 零字节锁；恢复绝不依赖从未写出的内容，
-    // 否则摘要积压永远卡死。
+    // 否则被这把锁护住的采集永远卡死。
     void file_lock_cases(R& r)
     {
         namespace fs = std::filesystem;
@@ -604,7 +604,7 @@ namespace
             cg::test::check(r, true, "file lock test skipped: no base dir");
             return;
         }
-        const fs::path lock = dir / "flush.lock";
+        const fs::path lock = dir / "capture.lock";
         // 锁内容时间戳与被测锁实现同源：cg::util::cstd::epoch_ms 单点。
 
         {

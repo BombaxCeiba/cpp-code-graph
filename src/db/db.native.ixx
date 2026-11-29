@@ -208,6 +208,11 @@ export namespace cg::db
          *          参数序号从 1 起。 */
         auto bind_int64(int index, std::int64_t value) noexcept -> int;
 
+        /** @brief 给第 index 个参数绑定一段文本，返回库的结果码；参数序号
+         *          从 1 起。文本按字节数原样绑定（中间的零字符也保留），
+         *          库自己拷一份，调用方的缓冲随后可以释放。 */
+        auto bind_text(int index, std::string_view value) noexcept -> int;
+
         /** @brief 复位语句以便重新执行，返回最近一次执行的结果码。 */
         auto reset() noexcept -> int;
 
@@ -305,6 +310,23 @@ export namespace cg::db
             return SQLITE_MISUSE;
         }
         return sqlite3_bind_int64(stmt_.get(), index, value);
+    }
+
+    auto NativeStatement::bind_text(int index, std::string_view value) noexcept
+        -> int
+    {
+        if (!stmt_.valid())
+        {
+            return SQLITE_MISUSE;
+        }
+        // 空视图的 data() 可能是空指针，直接传过去会被绑成空值，所以空串
+        // 给一个非空指针；长度显式给出，中间的零字符照常保留。
+        return sqlite3_bind_text(
+            stmt_.get(),
+            index,
+            value.empty() ? "" : value.data(),
+            static_cast<int>(value.size()),
+            SQLITE_TRANSIENT);
     }
 
     auto NativeStatement::reset() noexcept -> int

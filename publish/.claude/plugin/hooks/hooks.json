@@ -2,13 +2,26 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|Update",
+        "matcher": "Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search",
         "hooks": [
           {
             "type": "command",
             "command": "ccg hook posttooluse",
             "timeout": 10,
-            "statusMessage": "ccg: 正在刷新代码图..."
+            "statusMessage": "ccg: 正在处理代码图..."
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Grep|Bash|PowerShell|Search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ccg hook posttooluse",
+            "timeout": 10,
+            "statusMessage": "ccg: 正在处理代码图..."
           }
         ]
       }

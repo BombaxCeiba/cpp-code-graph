@@ -1,7 +1,7 @@
 # Injection byte-lock fixture
 
 `byte-lock.json` pins the exact `additionalContext` bytes the real
-`ccg hook pretooluse` processor must render for fifteen lock forms.
+`ccg hook pretooluse` processor must render for sixteen lock forms.
 The synthetic corpus sources live in `corpus/` beside this file
 (namespaced same-name functions split across `alpha/` and `beta/`,
 a family of eight `note_*` functions under `gamma/`, and under
@@ -17,6 +17,15 @@ very long name and a few names carrying fragments):
   the ambiguity back to the unique five-line branch;
 - `regex-unique` — a restricted-regex pattern whose full match is one
   symbol name answers with the five-line branch;
+- `regex-cjk-comment` — the same pattern with a comment group that
+  carries non-ASCII bytes (`note_cr(?#注释)\w+`). The engine compiles
+  patterns byte-wise without the Unicode option, so the comment is
+  just a byte run and the pattern hits the same name as
+  `regex-unique`; its locked bytes are therefore identical to that
+  entry's. It proves the pattern comes back byte for byte from its
+  round trip through the hook journal and the lookup worker (the
+  request travels in the journal row, never on the worker's command
+  line, where the system code page would transcode it);
 - `regex-overmatch` — a pattern matching more names than the list
   cap answers with the graded envelope (hit total, the five
   lexicographically smallest names that can be re-queried verbatim,
@@ -63,12 +72,33 @@ paths stay relative and the gate cannot drift across machines.
 A schema bump is therefore not a problem either: the database is
 rebuilt from scratch on every run.
 
+## Two shapes of the restricted regex path
+
+The restricted regex path runs in two shapes when the payload carries
+a tool call id. In the **launcher** shape the hook writes the request
+into the hook journal beside the database, spawns a lookup worker
+process, waits for it (the runner pins `CCG_HOOK_LOOKUP_WAIT_MS=5000`
+so a loaded machine cannot make it detach), then claims and injects
+the worker's result. In the **in-place** shape the lookup worker is
+switched off (`CCG_PRETOOLUSE_LOOKUP_WORKER=0`) and the hook answers
+in one process. The runner feeds every entry a `session_id` and a
+deterministic `tool_use_id`, runs every regex-mode entry (all but the
+three identifier-chain entries `unique-qualified`, `same-name-list` and
+`path-narrowed`)
+through both shapes, and requires both outputs to equal the locked
+bytes; the identifier-chain entries never take the regex path and run
+once. The raw stdout bytes are asserted as well: an answer is exactly
+one line ending in the platform line terminator (carriage return plus
+line feed on Windows), with no other line break anywhere in it.
+
 ## Regenerating the lock
 
 Any intentional change to the renderer or the corpus sources turns
 the `ccg_injection_bytelock` gate red. After review, re-lock by
 setting one environment variable and re-running the gate once —
-the live output is written back into each entry's `expect` field:
+the live output of the **in-place** shape is written back into each
+entry's `expect` field (re-locking never goes through the launcher;
+that shape only has to reproduce the same bytes):
 
 ```sh
 # via ctest (index + regen in one shot):

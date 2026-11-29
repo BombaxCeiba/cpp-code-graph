@@ -2704,6 +2704,17 @@ namespace
                 && !hk::is_our_command("echo user-hook", ptu),
             "needle rejects foreign and sibling-event commands");
 
+        // 搜索后条目（下标 0）在四种编辑工具之外还监听四种搜索工具：它们
+        // 跑完之后由同一个处理器补送晚到的正则结果；文案对两种用途都
+        // 如实。
+        cg::test::check(
+            r,
+            std::string_view{ptu.matcher}
+                    == "Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search"
+                && std::string_view{ptu.status_message}
+                       == "ccg: 正在处理代码图...",
+            "the PostToolUse entry also watches the four search tools");
+
         // 第三个受管事件与前两个动作无前缀
         // 碰撞（install/uninstall 必须认得两种拼写且只认
         // 自己的事件）。
@@ -2738,6 +2749,27 @@ namespace
                 && !hk::is_our_command("ccg hook posttooluse", ptu_grep)
                 && !hk::is_our_command("ccg hook pretooluse", ptu),
             "needle handles the PreToolUse trampoline and matcher");
+
+        // 第五个受管事件（搜索类工具失败）与搜索后条目共用处理器动作与
+        // 蹦床脚本：探针认同一组命令，匹配器只有四种搜索工具，文案相
+        // 同；卸载按它自己的事件数组清扫。
+        const hk::HookSpec& ptu_fail = hk::HOOK_SPECS[4];
+        cg::test::check(
+            r,
+            std::size(hk::HOOK_SPECS) == 5
+                && std::string_view{ptu_fail.event} == "PostToolUseFailure"
+                && std::string_view{ptu_fail.matcher}
+                       == "Grep|Bash|PowerShell|Search"
+                && std::string_view{ptu_fail.script}
+                       == std::string_view{ptu.script}
+                && std::string_view{ptu_fail.action}
+                       == std::string_view{ptu.action}
+                && ptu_fail.timeout_seconds == 10
+                && std::string_view{ptu_fail.status_message}
+                       == std::string_view{ptu.status_message}
+                && hk::is_our_command("ccg hook posttooluse", ptu_fail)
+                && !hk::is_our_command("ccg hook sessionstart", ptu_fail),
+            "the tool-failure entry shares the PostToolUse handler");
 
         // 语料闸门：C/C++ 源刷新图，其余一切
         // 沉默。大写 .CPP 同样命中（修复：旧表字节精确比较把
@@ -2809,11 +2841,14 @@ namespace
 
         // 对用户维护文档的安装/卸载往返：
         // 注释、键序与邻居用户钩子必须幸存。
+        // 五个受管事件对应五条命令；工具失败条目与搜索后条目是同一个蹦
+        // 床脚本。
         const std::vector<std::string> commands{
             "\"/opt/ccg-home/.ccg/hooks/ccg-posttooluse.cmd\"",
             "\"/opt/ccg-home/.ccg/hooks/ccg-sessionstart.cmd\"",
             "\"/opt/ccg-home/.ccg/hooks/ccg-userpromptsubmit.cmd\"",
-            "\"/opt/ccg-home/.ccg/hooks/ccg-pretooluse.cmd\""};
+            "\"/opt/ccg-home/.ccg/hooks/ccg-pretooluse.cmd\"",
+            "\"/opt/ccg-home/.ccg/hooks/ccg-posttooluse.cmd\""};
         const std::string user = R"({
   // user settings with comments
   "model": "sonnet",
@@ -2844,7 +2879,7 @@ namespace
         cg::test::check(
             r,
             count_own_entries(parse_settings(once))
-                == std::vector<int>{1, 1, 1, 1},
+                == std::vector<int>{1, 1, 1, 1, 1},
             "install lands exactly one entry per managed event");
 
         // 收敛：往已安装的文档上再安装是替换
@@ -2862,7 +2897,7 @@ namespace
         cg::test::check(
             r,
             count_own_entries(parse_settings(twice))
-                == std::vector<int>{1, 1, 1, 1},
+                == std::vector<int>{1, 1, 1, 1, 1},
             "re-install does not accumulate own entries");
 
         // 零残留：卸载逐字节恢复用户文档
@@ -2875,7 +2910,7 @@ namespace
         cg::test::check(
             r,
             count_own_entries(parse_settings(back))
-                == std::vector<int>{0, 0, 0, 0},
+                == std::vector<int>{0, 0, 0, 0, 0},
             "uninstall leaves no own entries behind");
 
         // 只装过自家条目的文档回归其安装前的
@@ -2887,7 +2922,7 @@ namespace
         cg::test::check(
             r,
             count_own_entries(parse_settings(grown))
-                == std::vector<int>{1, 1, 1, 1},
+                == std::vector<int>{1, 1, 1, 1, 1},
             "install scaffolds the hooks member into a bare doc");
         const std::string reverted = sim_hook_uninstall(grown);
         cg::test::check(
@@ -2898,9 +2933,9 @@ namespace
     }
 
     // hook 摘要单元：批次结论装配器待在其字节
-    // 预算内且 UTF-8 合法、日志按规范化路径一组
-    // 存最新编辑 span，且 claim_snapshot 是纯读器
-    // （lease + pid 存活 + 有序待处理队列）。
+    // 预算内且 UTF-8 合法、去重以规范化路径为键，
+    // 且 claim_snapshot 是纯读器（lease + pid 存活 + 有序待处理队列）。
+    // 积压记录的存取与认领在钩子库单元的测试里覆盖。
     void hook_digest_units(R& r)
     {
         namespace fsn = std::filesystem;
@@ -3022,67 +3057,14 @@ namespace
                 "a repeated summary within one file collapses");
         }
 
-        // 日志：同一规范化路径的两次编辑折叠成一组，
-        // 携带两个文件与最新 span；不同路径保持
-        // 隔离分组；坏文件被丢弃，绝不注入。
-        std::error_code      ec;
-        cg::test::ScratchDir scratch{
-            fsn::temp_directory_path(ec) / "ccg-digest-unit"};
-        const fsn::path&  base = scratch.base;
-        const std::string db_path = (base / "ccg.db").generic_string();
-        hk::DigestEntry   first;
-        first.path = "a.cpp";
-        first.norm = "e:/proj/a.cpp";
-        first.span.have_line = true;
-        first.span.line = 3;
-        first.span.lines = 1;
-        first.ts = 1;
-        hk::write_digest_entry(db_path, first);
-        hk::DigestEntry newer = first;
-        newer.span.line = 9;
-        newer.ts = 2;
-        newer.need_drain = true;
-        hk::write_digest_entry(db_path, newer);
-        hk::DigestEntry other;
-        other.path = "b.cpp";
-        other.norm = "e:/proj/b.cpp";
-        other.span.have_line = true;
-        other.span.line = 5;
-        other.ts = 3;
-        hk::write_digest_entry(db_path, other);
-        scratch.put(base / "hook-digest" / "pending-bad.json", "{ truncated");
-        const fsn::path                    dir = hk::digest_dir_for(db_path);
-        const std::vector<hk::DigestGroup> groups = hk::load_digest_groups(dir);
-        std::size_t                        a_files = 0;
-        bool                               a_newest = false;
-        bool                               a_drain = false;
-        bool                               b_seen = false;
-        for (const hk::DigestGroup& group : groups)
-        {
-            if (group.norm == "e:/proj/a.cpp")
-            {
-                a_files = group.files.size();
-                a_newest = group.span.line == 9;
-                a_drain = group.need_drain;
-            }
-            else if (group.norm == "e:/proj/b.cpp")
-            {
-                b_seen = true;
-            }
-        }
-        cg::test::check(
-            r,
-            groups.size() == 2 && a_files == 2 && a_newest && a_drain && b_seen,
-            "journal groups by normalized path, keeps every file, "
-            "and uses the newest span");
-        cg::test::check(
-            r,
-            !fsn::exists(dir / "pending-bad.json", ec),
-            "an unreadable journal entry is removed (never injected)");
-
         // claim_snapshot：pending 按路径排序、过期 lease 判死、
         // 孤儿 pid 判死，活 claim 点名其 pid。
         {
+            std::error_code      ec;
+            cg::test::ScratchDir scratch{
+                fsn::temp_directory_path(ec) / "ccg-digest-unit"};
+            const std::string db_path =
+                (scratch.base / "ccg.db").generic_string();
             db::GraphStore store{db_path};
             cg::test::check(
                 r,
@@ -3115,47 +3097,6 @@ namespace
                 r,
                 live.live && live.pid == cg::util::platform::current_pid(),
                 "claim_snapshot: a live holder is live");
-        }
-
-        // 投递标记：捎带投递完成后落一个 flushed-<来源>- 空标记，
-        // 计数只认整前缀（别的来源/畸形名不计），status 的
-        // digest.preToolUseFlushes 与老化清理都锚定它。
-        {
-            hk::record_digest_delivery(db_path, "pretooluse");
-            hk::record_digest_delivery(db_path, "pretooluse");
-            hk::record_digest_delivery(db_path, "posttooluse");
-            std::ofstream foreign{
-                hk::digest_dir_for(db_path) / "flushed-garbage",
-                std::ios::binary | std::ios::trunc};
-            (void)foreign;
-            cg::test::check(
-                r,
-                hk::count_digest_deliveries(
-                    hk::digest_dir_for(db_path),
-                    "pretooluse")
-                    == 2,
-                "delivery markers are counted per source prefix");
-            cg::test::check(
-                r,
-                hk::count_digest_deliveries(
-                    hk::digest_dir_for(db_path),
-                    "posttooluse")
-                    == 1,
-                "delivery markers keep sources isolated");
-            cg::test::check(
-                r,
-                hk::count_digest_deliveries(
-                    fsn::temp_directory_path(ec) / "ccg-no-such-digest-dir",
-                    "pretooluse")
-                    == 0,
-                "a missing journal directory counts zero deliveries");
-            cg::test::check(
-                r,
-                hk::count_digest_deliveries(
-                    hk::digest_dir_for(db_path),
-                    "garbage")
-                    == 0,
-                "a bare prefix does not swallow longer source names");
         }
     }
 
@@ -5380,6 +5321,37 @@ namespace
     const cg::test::Registrar reg_scanner_golden{
         "cli.hook.scanner_golden",
         &hook_scanner_golden};
+
+    /** @brief 钩子库与旧版积压目录的路径推导：与库文件同居配置目录，走
+     *        同一套规范化（正斜杠、小写盘符）。 */
+    void layout_hook_db_paths(R& r)
+    {
+        namespace lay = cg::cli::layout;
+        cg::test::check(
+            r,
+            lay::hook_db_file_name == "ccg-hook.db"
+                && lay::legacy_digest_dir_name == "hook-digest",
+            "the file names are fixed");
+        cg::test::check(
+            r,
+            lay::hook_db_for("E:/proj/.ccg/t/ccg.db")
+                == "e:/proj/.ccg/t/ccg-hook.db",
+            "the hook journal lives beside the main database");
+        cg::test::check(
+            r,
+            lay::hook_db_under("E:/proj/.ccg/t/")
+                == "e:/proj/.ccg/t/ccg-hook.db",
+            "the hook journal path under a config dir is normalized");
+        cg::test::check(
+            r,
+            lay::legacy_digest_dir_for("E:/proj/.ccg/t/ccg.db")
+                == "e:/proj/.ccg/t/hook-digest",
+            "the legacy digest dir is derived from the same config dir");
+    }
+
+    const cg::test::Registrar reg_layout_hook_db{
+        "cli.layout.hook_db_paths",
+        &layout_hook_db_paths};
 
 } // namespace
 

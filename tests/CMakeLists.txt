@@ -59,6 +59,26 @@ set_tests_properties(cg_test_util PROPERTIES ENVIRONMENT
 # 是本程序自身；崩溃转储的武装在子进程里做（它挂进程级处理器），父进
 # 程读回计数。
 ccg_add_test(cg_test_handle handle.test.ixx)
+# 钩子摘要积压的存放库（主库旁边可丢弃的小库）的接口测试：读写两条打开
+# 路径与结构处理（版本号比对新旧、垃圾字节、零字节文件）、写记录、认领
+# （至多一次、上限、至多八组、组内取编号最大的行）、放回与删除、清标记
+# 只看上限之内、编号永不重用、老化边界（差一毫秒的两侧）、库代号核对、
+# 事务被拒不回滚不重试、投递计数与认领者记号。临时目录现场建库，不依赖
+# 夹具库；时刻全部由用例给定。绕开接口改库、读写整份文件的助手在
+# hookjournal.raw.ixx，与下面的启动器测试程序共用。
+ccg_add_test(cg_test_hookjournal hookjournal.test.ixx hookjournal.raw.ixx)
+# 搜索前钩子"启动器加工进程"的接口测试，三个模块单元连同共用的裸连接
+# 助手编成一个测试程序：
+# 钩子库里正则查询的票与记录的语句（写票、读票、补写进程号、落记录、认领
+# 恰好一次、老化边界、键重复、含汉字与引号换行的往返）；启动器的五个结局
+# 与三种钩子库故障（经假工作进程注入缝，绝不真的派生）、工作进程的协议、
+# 搜索后钩子的记录分支、分支判定；两者共用的沙盒与公共件。临时目录现场建
+# 库；环境变量经夹具的作用域保存恢复。
+ccg_add_test(cg_test_hook_lookup
+    hook.lookup.test.ixx
+    hook.lookup.journal.test.ixx
+    hook.lookup.sandbox.ixx
+    hookjournal.raw.ixx)
 ccg_add_test(cg_test_db db.test.ixx)
 ccg_add_test(cg_test_clang clang.test.ixx)
 ccg_add_test(cg_test_extract extract.test.ixx)
@@ -185,6 +205,21 @@ include(e2e.cmake)
 # 注入规格逐字节比对。语料源与锁定字节入库，参考库测试期
 # 现场构建；唯一 SKIP 是无 Python 解释器。
 include(injection-bytelock.cmake)
+
+# 钩子库的脚本闸门：真实 ccg.exe 加 Python 自带的数据库模块，对着主
+# 库旁边可丢弃的钩子库（ccg-hook.db）先重放金标清单（注入文本逐字
+# 节不变），再跑要手工往钩子库里写行的端到端用例（并发、崩溃、老化、
+# 坏库重建、写锁被占、让路判定等）。夹具源与金标清单入库，主库与钩
+# 子库测试期现场构建；唯一 SKIP 是无 Python 解释器。
+include(hook-journal.cmake)
+
+# 搜索前钩子"启动器加工进程"的脚本闸门：真实 ccg.exe 加 Python 自带的
+# 数据库模块，对着钩子库里的正则查询记录表验脱离与补送（晚到的记录与
+# 原地查询逐字节相同、认领恰好一次、已退出的工作进程立刻放弃、等待上
+# 限、钩子库被占或版本更新或文件损坏时的回退、工作进程的预算、老化的
+# 边界、插件清单与安装结果对照）。夹具源入库，主库与钩子库测试期现场
+# 构建；唯一 SKIP 是没有 Python 解释器。
+include(hook-lookup.cmake)
 
 # 调用图导出 e2e：dot/JSON 形态、--output、
 # 用法路径；本机存在 dot 可执行文件时做 graphviz 渲染冒烟。

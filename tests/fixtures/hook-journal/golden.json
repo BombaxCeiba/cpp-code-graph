@@ -1,0 +1,414 @@
+{
+ "items": [
+  {
+   "tag": "01",
+   "kind": "status",
+   "label": "日志目录不存在时",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":0,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "02",
+   "kind": "hook",
+   "action": "userpromptsubmit",
+   "label": "一条积压（幽灵文件）",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "go"
+   },
+   "records": [
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 1,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"[ccg] 批次完成：1 个文件\\nghost_one.cpp: 未被索引\"}}\r\n"
+  },
+  {
+   "tag": "03",
+   "kind": "status",
+   "label": "一条积压投递之后",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":0,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "04",
+   "kind": "status",
+   "label": "恰好八组：写入记录之后、跑钩子之前",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":8,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "05",
+   "kind": "hook",
+   "action": "userpromptsubmit",
+   "label": "恰好八组",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "go"
+   },
+   "records": [
+    {
+     "norm": "{SRC}/circle.cpp",
+     "path": "circle.cpp",
+     "have_line": true,
+     "line": 14,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/shape.hpp",
+     "path": "shape.hpp",
+     "have_line": true,
+     "line": 13,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/canvas.hpp",
+     "path": "canvas.hpp",
+     "have_line": true,
+     "line": 17,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/tmpl.hpp",
+     "path": "tmpl.hpp",
+     "have_line": true,
+     "line": 10,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/main.cpp",
+     "path": "main.cpp",
+     "have_line": true,
+     "line": 30,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/circle.hpp",
+     "path": "circle.hpp",
+     "have_line": true,
+     "line": 20,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 3,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/canvas.cpp",
+     "path": "canvas.cpp",
+     "have_line": true,
+     "line": 14,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"[ccg] 批次完成：8 个文件\\ncircle.cpp: 文件级 直接 5 / 传递 0 / 风险 MEDIUM；最相关：shape.hpp:12 shape::Shape::~Shape, shape.hpp:13 shape::Shape::area\\ncircle.hpp: 文件级 直接 4 / 传递 0 / 风险 MEDIUM；最相关：canvas.hpp:20 render::Canvas::circles_, canvas.cpp:9 render::Canvas::add\\nshape.hpp: 文件级 直接 4 / 传递 0 / 风险 MEDIUM；最相关：circle.hpp:12 shape::Circle, circle.cpp:12 shape::Circle::~Circle\\ncanvas.hpp: 文件级 直接 3 / 传递 0 / 风险 MEDIUM；最相关：main.cpp:10 app::area_all, main.cpp:15 app::render_all\\ncanvas.cpp: 文件级 直接 2 / 传递 0 / 风险 LOW；最相关：main.cpp:10 app::area_all, main.cpp:19 main\\ntmpl.hpp: 文件级 直接 1 / 传递 0 / 风险 LOW；最相关：main.cpp:19 main\\nghost_one.cpp: 未被索引\\nmain.cpp: 文件级 直接 0 / 传递 0 / 风险 无\"}}\r\n"
+  },
+  {
+   "tag": "06",
+   "kind": "hook",
+   "action": "userpromptsubmit",
+   "label": "十三行十组，带'等 N 项'，风险档位混排，含同一文件两条记录、无行号、纯注释",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "go"
+   },
+   "records": [
+    {
+     "norm": "{SRC}/circle.cpp",
+     "path": "circle.cpp",
+     "have_line": true,
+     "line": 14,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/shape.hpp",
+     "path": "shape.hpp",
+     "have_line": true,
+     "line": 13,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/canvas.hpp",
+     "path": "canvas.hpp",
+     "have_line": true,
+     "line": 17,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/tmpl.hpp",
+     "path": "tmpl.hpp",
+     "have_line": true,
+     "line": 10,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/main.cpp",
+     "path": "main.cpp",
+     "have_line": true,
+     "line": 30,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/circle.hpp",
+     "path": "circle.hpp",
+     "have_line": true,
+     "line": 20,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 3,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/canvas.cpp",
+     "path": "canvas.cpp",
+     "have_line": true,
+     "line": 14,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/circle.cpp",
+     "path": "circle.cpp",
+     "have_line": true,
+     "line": 8,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/circle.hpp",
+     "path": "circle.hpp",
+     "have_line": true,
+     "line": 29,
+     "nlines": 1,
+     "comment_only": true,
+     "need_queue": false
+    },
+    {
+     "norm": "{SRC}/main.cpp",
+     "path": "main.cpp",
+     "have_line": false,
+     "line": 0,
+     "nlines": 0,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "e:/nowhere/ghost_two.cpp",
+     "path": "ghost_two.cpp",
+     "have_line": false,
+     "line": 0,
+     "nlines": 0,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "e:/nowhere/ghost_three.cpp",
+     "path": "ghost_three.cpp",
+     "have_line": true,
+     "line": 7,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"[ccg] 批次完成：8 个文件\\ncircle.cpp: 文件级 直接 5 / 传递 0 / 风险 MEDIUM；最相关：shape.hpp:12 shape::Shape::~Shape, shape.hpp:13 shape::Shape::area\\ncircle.hpp: 文件级 直接 4 / 传递 0 / 风险 MEDIUM；最相关：canvas.hpp:20 render::Canvas::circles_, canvas.cpp:9 render::Canvas::add\\nshape.hpp: 文件级 直接 4 / 传递 0 / 风险 MEDIUM；最相关：circle.hpp:12 shape::Circle, circle.cpp:12 shape::Circle::~Circle\\ncanvas.hpp: 文件级 直接 3 / 传递 0 / 风险 MEDIUM；最相关：main.cpp:10 app::area_all, main.cpp:15 app::render_all\\ncanvas.cpp: 文件级 直接 2 / 传递 0 / 风险 LOW；最相关：main.cpp:10 app::area_all, main.cpp:19 main\\ntmpl.hpp: 文件级 直接 1 / 传递 0 / 风险 LOW；最相关：main.cpp:19 main\\nghost_one.cpp: 未被索引\\nmain.cpp: 文件级 直接 0 / 传递 0 / 风险 无 等 2 项\"}}\r\n"
+  },
+  {
+   "tag": "07",
+   "kind": "status",
+   "label": "十三行十组汇报之后（应剩两个没轮到的记录）",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":2,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "08",
+   "kind": "hook",
+   "action": "pretooluse",
+   "label": "搜索前钩子捎带（Read 载体）",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Read",
+    "tool_input": {
+     "file_path": "{SRC}/circle.cpp"
+    }
+   },
+   "records": [
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 1,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    },
+    {
+     "norm": "e:/nowhere/ghost_two.cpp",
+     "path": "ghost_two.cpp",
+     "have_line": true,
+     "line": 2,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"additionalContext\":\"[ccg] 批次完成：2 个文件\\nghost_one.cpp: 未被索引\\nghost_two.cpp: 未被索引\"}}\r\n"
+  },
+  {
+   "tag": "09",
+   "kind": "status",
+   "label": "搜索前钩子捎带之后（应有一个投递标记）",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":0,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":1,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "10",
+   "kind": "hook",
+   "action": "sessionstart",
+   "label": "会话开始",
+   "compare": "digest",
+   "payload": {
+    "hook_event_name": "SessionStart",
+    "source": "startup"
+   },
+   "records": [
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 1,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "[ccg] 批次完成：1 个文件\\nghost_one.cpp: 未被索引\"}}\r\n"
+  },
+  {
+   "tag": "11",
+   "kind": "status",
+   "label": "带'还没进队列'标记的积压，第一次提示（并入队列，静默）：写入记录之后、跑钩子之前",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":1,\"claimed\":0,\"needDrain\":1,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":1,\"run-start\":1},\"lastRun\":{\"tsMs\":1795940414323,\"reason\":\"done\",\"actorPid\":52188,\"detail\":\"{\\\"durationMs\\\":336,\\\"files\\\":3,\\\"exit\\\":0,\\\"summary\\\":\\\"full mode, 0 rounds drained\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "12",
+   "kind": "hook",
+   "action": "userpromptsubmit",
+   "label": "带'还没进队列'标记的积压，第一次提示（并入队列，静默）",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "go"
+   },
+   "records": [
+    {
+     "norm": "e:/nowhere/ghost_flag.cpp",
+     "path": "ghost_flag.cpp",
+     "have_line": true,
+     "line": 5,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": true
+    }
+   ],
+   "expect": ""
+  },
+  {
+   "tag": "13",
+   "kind": "hook",
+   "action": "userpromptsubmit",
+   "label": "带标记的积压，排空之后的提示（汇报）",
+   "compare": "whole",
+   "payload": {
+    "hook_event_name": "UserPromptSubmit",
+    "prompt": "go"
+   },
+   "records": [],
+   "expect": "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"[ccg] 批次完成：1 个文件\\nghost_flag.cpp: 未被索引\"}}\r\n"
+  },
+  {
+   "tag": "14",
+   "kind": "status",
+   "label": "带标记的积压汇报之后",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":0,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":2,\"run-start\":2},\"lastRun\":{\"tsMs\":1795940415159,\"reason\":\"done\",\"actorPid\":59872,\"detail\":\"{\\\"durationMs\\\":329,\\\"files\\\":0,\\\"exit\\\":0,\\\"summary\\\":\\\"1 run, claim_lost=false\\\"}\"}}}\r\n"
+  },
+  {
+   "tag": "15",
+   "kind": "hook",
+   "action": "posttooluse",
+   "label": "编辑后钩子的合并信封（编辑 circle.cpp，另有一条积压）",
+   "compare": "digest",
+   "payload": {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+     "file_path": "{SRC}/circle.cpp",
+     "old_string": "int dg_alpha_old() { return 1; }",
+     "new_string": "int dg_alpha() { return 1; }"
+    }
+   },
+   "records": [
+    {
+     "norm": "e:/nowhere/ghost_one.cpp",
+     "path": "ghost_one.cpp",
+     "have_line": true,
+     "line": 1,
+     "nlines": 1,
+     "comment_only": false,
+     "need_queue": false
+    }
+   ],
+   "expect": "[ccg] 批次完成：1 个文件\\nghost_one.cpp: 未被索引\"}}\r\n"
+  },
+  {
+   "tag": "16",
+   "kind": "status",
+   "label": "编辑折入库之后",
+   "expect": "{\"settings\":\".claude/settings.json\",\"exists\":false,\"entries\":[{\"event\":\"PostToolUse\",\"entries\":0},{\"event\":\"SessionStart\",\"entries\":0},{\"event\":\"UserPromptSubmit\",\"entries\":0},{\"event\":\"PreToolUse\",\"entries\":0}],\"digest\":{\"pending\":0,\"claimed\":0,\"needDrain\":0,\"preToolUseFlushes\":0,\"coordEvents\":{\"run-finish\":3,\"run-start\":3},\"lastRun\":{\"tsMs\":1795940416889,\"reason\":\"done\",\"actorPid\":36356,\"detail\":\"{\\\"durationMs\\\":338,\\\"files\\\":1,\\\"exit\\\":0,\\\"summary\\\":\\\"1 run, claim_lost=false\\\"}\"}}}\r\n"
+  }
+ ]
+}

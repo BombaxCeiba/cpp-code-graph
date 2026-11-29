@@ -1,20 +1,21 @@
 module;
-#if defined(_MSC_VER)
-// _dupenv_s / gmtime_s 是微软 CRT 扩展名，不随 import std 的 std 模块
-// 可达（实测 MSVC 14.51：C3861 找不到标识符），必须在全局模块片段
-// 直接引入。非微软分支只用 std::getenv / std::gmtime（标准名，
-// import std 已覆盖），无需任何 include。
+// <cstdlib> 无条件引入：读环境变量在微软编译器下走 _dupenv_s，写环境变量
+// 在 Windows 上一律走 _putenv_s，两者都是运行库的扩展名，不随 import std
+// 的 std 模块可达（实测 MSVC 14.51：C3861 找不到标识符；clang 配微软运行
+// 库时同样不保证）；其余平台的 setenv / unsetenv 由系统头文件声明，也不在
+// std 模块里。<ctime> 只为微软编译器的 gmtime_s，一并无条件引入，省得两段
+// 条件各管一个头。
 #include <cstdlib>
 #include <ctime>
-#endif
 
 /**
  * @module cg.util.cstd
  *
- * @brief C 标准库平台差异的唯一封装点：get_env / gmtime_utc /
- *        iso8601_utc_timestamp。MSVC 把 getenv / gmtime 家族标记为
- *        C4996 弃用（仅提示，行为不变），其余工具链无此标记。调用方
- *        一律经由本模块，不再直接触碰 std::getenv / std::gmtime。
+ * @brief C 标准库平台差异的唯一封装点：get_env / set_env / unset_env /
+ *        ScopedEnv / gmtime_utc / iso8601_utc_timestamp / epoch_ms。MSVC 把
+ *        getenv / gmtime 家族标记为 C4996 弃用（仅提示，行为不变），其余
+ *        工具链无此标记。调用方一律经由本模块，不再直接触碰 std::getenv /
+ *        std::gmtime / _putenv_s / setenv。
  *
  * @internal
  * 微软侧走安全变体：_dupenv_s（把值拷进运行库堆上的自有缓冲，缓冲由
@@ -25,7 +26,10 @@ module;
  * 两个扩展名不随 import std 可达（C3861），故微软分支在全局模块片段
  * 回退 include（见文件头）。删除器取自 cg.util.handle（同为封装单元）。
  * 与 cg.util.platform 的分工：那边是操作系统探针，这边是 C 运行库差异。
- * 现有站点全部是启动期一次性读取，无线程顾虑。
+ * 写环境变量只有一处生产用途：启动器派工作进程前改两个预算变量、派生后改
+ * 回，所以配了一个按作用域恢复的守卫 ScopedEnv。Windows 上写走 _putenv_s
+ * （运行库内部同步进程环境块，子进程继承到的就是新值；空值等于删除），其余
+ * 平台走 setenv / unsetenv。读现有站点全部是启动期一次性读取，无线程顾虑。
  */
 export module cg.util.cstd;
 
@@ -61,6 +65,105 @@ export namespace cg::util::cstd
         return std::string{raw};
 #endif
     }
+
+    /**
+     * @brief 写环境变量，返回是否成功。
+     *
+     * @internal
+     * Windows 走 _putenv_s：运行库会同步进程环境块，之后派生的子进程继承
+     * 到的就是新值。值按 UTF-8 原样写入。
+     */
+    inline auto set_env(const char* name, std::string_view value) -> bool
+    {
+#ifdef _WIN32
+        return _putenv_s(name, std::string{value}.c_str()) == 0;
+#else
+        return ::setenv(name, std::string{value}.c_str(), 1) == 0;
+#endif
+    }
+
+    /**
+     * @brief 删掉一个环境变量，返回是否成功。
+     *
+     * @internal
+     * Windows 走 _putenv_s 传空值：运行库把空值当作删除，get_env 随后读
+     * 回"未设置"。
+     */
+    inline auto unset_env(const char* name) -> bool
+    {
+#ifdef _WIN32
+        return _putenv_s(name, "") == 0;
+#else
+        return ::unsetenv(name) == 0;
+#endif
+    }
+
+    /**
+     * @brief 按作用域改环境变量的守卫：构造时记下原值（含"未设置"）并写
+     *        入新值，析构时恢复。
+     *
+     * @internal
+     * 启动器派工作进程前把总预算与预留改成工作进程的取值，派生并等完之后
+     * 必须改回本进程自己的取值（后面算截止余量还要用）：守卫保证中途返回
+     * 或异常都恢复。只能移动；被移动走的对象不再恢复任何东西。
+     */
+    class ScopedEnv
+    {
+    public:
+        /** @brief 记下 name 的当前值，再写入 value。 */
+        ScopedEnv(const char* name, std::string_view value) : name_{name}
+        {
+            saved_ = get_env(name);
+            static_cast<void>(set_env(name, value));
+            active_ = true;
+        }
+
+        ScopedEnv(const ScopedEnv&) = delete;
+        auto operator=(const ScopedEnv&) -> ScopedEnv& = delete;
+
+        ScopedEnv(ScopedEnv&& other) noexcept
+            : name_{std::move(other.name_)}, saved_{std::move(other.saved_)},
+              active_{std::exchange(other.active_, false)}
+        {
+        }
+
+        auto operator=(ScopedEnv&& other) noexcept -> ScopedEnv&
+        {
+            if (this != &other)
+            {
+                restore_();
+                name_ = std::move(other.name_);
+                saved_ = std::move(other.saved_);
+                active_ = std::exchange(other.active_, false);
+            }
+            return *this;
+        }
+
+        ~ScopedEnv() { restore_(); }
+
+    private:
+        /** @brief 恢复原值；没改过（或已经恢复过）就什么都不做。 */
+        auto restore_() noexcept -> void
+        {
+            if (!active_)
+            {
+                return;
+            }
+            active_ = false;
+            if (saved_.has_value())
+            {
+                static_cast<void>(set_env(name_.c_str(), *saved_));
+            }
+            else
+            {
+                static_cast<void>(unset_env(name_.c_str()));
+            }
+        }
+
+        std::string                name_;
+        std::optional<std::string> saved_;
+        bool                       active_ = false;
+    };
 
     /**
      * @brief UTC 日历换算（值返回）。输入来自系统时钟恒有效；零初始化

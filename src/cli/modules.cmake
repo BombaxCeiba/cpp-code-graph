@@ -31,5 +31,6 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     cli.update.ixx
     cli.msbuild.ixx
     cli.config.ixx
+    cli.hook.lookup.ixx
     cli.hook.ixx
     cli.ixx)

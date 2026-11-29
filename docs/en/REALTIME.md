@@ -180,8 +180,8 @@ background.
 
 **This repository ships the sample only — but the CLI now wires hooks
 for you:** `ccg hook install --project` (or `--user`) merges the
-PostToolUse / SessionStart / UserPromptSubmit / PreToolUse entries
-below into a
+entries of five events (PostToolUse, SessionStart, UserPromptSubmit,
+PreToolUse, PostToolUseFailure) into a
 Claude Code `settings.json` element-wise (own entries recognizable,
 uninstall clean; CLI.md § *ccg hook*). The manual shape remains
 for other editors and for understanding what gets written. Note that
@@ -220,18 +220,33 @@ an optional manual tail-convergence configuration for other clients:
 
 How the hooks cooperate:
 
+The block above is the manual shape (the sample script only accepts
+editing tools, so its matcher needs no widening). The post-tool entry
+the installer registers differs: its matcher is
+`Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search`, and a
+`PostToolUseFailure` entry (matcher `Grep|Bash|PowerShell|Search`) sits
+beside it — the built-in handler delivers a late regex lookup result
+after either of these events (§3.2).
+
 - **PostToolUse** fires after every file-editing tool call. The script
   filters by `tool_name` and the corpus extensions, then spawns
   `ccg update <file>` detached. If a refresh is already running, the
   built-in handler takes the fast path instead: it enqueues the file
-  into `pending_updates` and records one journal entry, with no spawn
-  and no impact query — the hook never blocks the editor.
+  into `pending_updates` and writes one record into the hook journal
+  (the discardable `ccg-hook.db` beside the main database), with no
+  spawn and no impact query — the hook never blocks the editor. The
+  post-tool entry the installer registers is also invoked after the
+  four search tools (Grep, Bash, PowerShell, Search) finish: the
+  built-in handler only looks into the hook journal for a late regex
+  result, claims and injects it when there is one, and refreshes
+  nothing and piggybacks no digest; the tool-failure event
+  `PostToolUseFailure` does only that.
 - **UserPromptSubmit** fires before the user's next input. When no
-  refresh is running and the queue is empty, it claims the journal
-  entries accumulated during the batch, recomputes their impact
-  surfaces against the refreshed database, and injects one merged,
-  bounded `additionalContext`; it is silent (zero stdout) while a
-  batch still runs. The next PostToolUse uses the same flush
+  refresh is running and the queue is empty, it claims the records
+  accumulated in the hook journal during the batch, recomputes their
+  impact surfaces against the refreshed database, and injects one
+  merged, bounded `additionalContext`; it is silent (zero stdout) while
+  a batch still runs. The next PostToolUse uses the same flush
   opportunistically, and so does every silent exit of the PreToolUse
   handler (zero hits, gate declines, deadlines — and every Read/Glob
   call, which are delivery-only carriers): in an unattended session
@@ -253,8 +268,14 @@ How the hooks cooperate:
   and every silent exit of the handler opportunistically delivers the
   digest backlog — in an unattended session (no user prompt, no
   further edits) the last batch reaches the model through these query
-  and read events. Upgrading an
-  older installation to the widened matcher takes a re-run of `ccg
+  and read events. When the payload carries a tool call id, the
+  restricted regex path is run by a lookup worker process started by a
+  launcher, which waits at most 300 ms; after the tool call (whether it
+  succeeded or failed) the post-tool hook delivers a late result
+  (section 3.2). Upgrading an
+  older installation to the widened matchers (the pre-tool entry's
+  listening surface; the post-tool entry's search tools and the
+  tool-failure event) takes a re-run of `ccg
   hook install` plus a session restart (CLI.md § *ccg hook*,
   upgrade path).
 
@@ -262,33 +283,96 @@ How the hooks cooperate:
 
 While a batch holds the SQLite write lock, an edit cannot insert into
 `pending_updates` without waiting for the writer. The fast path bounds
-that wait (150 ms), and when it loses it records
-`need_drain = true` in `<ccg.db dir>/hook-digest/pending-*.json`.
-Once the claim is released and `pending_updates` is empty, the flush:
+that wait (150 ms). Whether or not the enqueue succeeded, it records
+the edit (display path, normalized path, edit span) in the **hook
+journal** — the discardable little database beside the main one,
+`<ccg.db dir>/ccg-hook.db`, one row per edit; a row whose enqueue did
+not go through carries a "not yet queued" flag (`need_queue`). The hook
+journal is only created when something really has to be written into
+it — a record, a delivery record, or the launcher's ticket on the
+restricted regex path (section 3.2); every path that reads it opens it
+read-write without create and stops as soon as the file is absent, so a
+hook call with no backlog pays one file probe. The hook journal never touches the main
+database's write path: that write lock is held for minutes by
+background indexing batches while the hook has a hard ten-second
+limit, and there is no transaction spanning the two databases. Once
+the claim is released and `pending_updates` is empty, the flush:
 
-1. takes a consumer-only lock (`flush.lock`), so concurrent triggers
-   cannot each emit half a report. An orphan is reclaimed when its pid
-   is dead, its timestamp is older than the stale window, or (empty or
-   truncated by a crash between create and first write) its file mtime
-   exceeds that window; on Windows an empty but readable lock proves
-   the creator is gone and is reclaimed immediately;
-2. merges `need_drain` paths back into `pending_updates` (idempotent)
-   and drains; until the queue is empty it stays silent — reporting an
-   index that is still catching up would be wrong;
-3. renames journal entries to `claimed-*` (atomic claim, exactly one
-   consumer wins), recomputes each file's impact surface, deduplicates
-   by path / symbol uid / rendered summary (summary dedup is keyed by
-   the normalized path, so distinct files never collapse into one
-   conclusion), and assembles one message capped at 1200 bytes (ending
-   in `等 N 项` when truncated);
-4. emits, then deletes the claimed files. A crash after the claim but
-   before the emit loses that round's conclusion; claimed leftovers are
-   never replayed, only aged out (one hour). Pending entries age out
-   after 24 hours; corrupt entries are dropped and reported on stderr.
+1. removes the legacy digest directory (`hook-digest/`) wholesale
+   without reading a single file (backlog not yet reported at upgrade
+   time is dropped with it — see the end of this section), then probes
+   for the hook journal file and stays silent when it is absent;
+2. opens the hook journal and reads the five entry numbers (id upper
+   bound, pending, flagged, claims within the last minute, claimed
+   total) and the journal epoch. With nothing pending it returns
+   silently (aging opportunistically when claimed rows exist) without
+   opening the main database at all; a claim by someone else within
+   the last minute whose process is still alive makes it yield
+   silently — a dead claimant means the remaining backlog is processed
+   as usual, and process liveness is only probed here at the entry;
+3. reads the read-only snapshot of the main database: a live lease
+   means silence; an unconverged queue, or rows inside the upper bound
+   still flagged "not yet queued", merges those paths into
+   `pending_updates` idempotently, clears the flags only after the
+   enqueue succeeded, and stays silent until the queue is empty —
+   reporting an index that is still catching up would be wrong;
+4. claims in one immediate transaction: aging, epoch check (a changed
+   epoch means another process deleted and recreated the journal —
+   roll back), a re-check for a claim the entry has not seen (any
+   means roll back and yield), counting the total groups, marking the
+   earliest up to eight groups inside the upper bound as claimed and
+   reading them back; when groups were claimed, the time of this
+   claim is recorded in the journal's key-value table. The entry reads
+   that recorded time together with its counts; finding it later
+   inside the transaction means someone claimed after the entry — the
+   claimant deletes its own rows after emitting, but the record
+   stays, so a process that entered before the claim yet reached its
+   claim transaction after the rows were gone is stopped too. The
+   claim time is the clock read inside the transaction, so a later
+   commit never carries an earlier time. Order follows each group's
+   smallest id (ids are never reused); rows written by other
+   processes after the entry wait for the next round and are never
+   consumed early;
+5. recomputes the impact surface of the claimed groups (groups not
+   reached before the deadline go back to pending for the next round),
+   deduplicates by path / symbol uid / rendered summary (summary dedup
+   is keyed by the normalized path, so distinct files never collapse
+   into one conclusion), and assembles one message capped at 1200
+   bytes (ending in `等 N 项` when truncated);
+6. emits, then deletes its own claimed rows. A crash after the claim
+   but before the emit loses that round's conclusion; claimed leftovers
+   are never replayed and age out after one hour. Pending rows and
+   delivery records age out after 24 hours — aging happens inside the
+   record write and the claim transaction, there is no separate aging
+   pass.
 
 The journal stores only the path and edit span — never impact numbers
 captured at edit time — so the report always reflects the database as
-of batch completion.
+of batch completion. When the hook journal cannot be written, opened,
+or does not match the expected structure, the flush is silent: the
+hook still exits 0 and prints nothing to stderr. Only the record write
+and the delivery record delete and recreate a file that is not a
+database or whose schema version is older than its own; the launcher's
+ticket write creates the file but never rebuilds a bad one — it
+reports the error as is and the lookup falls back in place as a
+"ticket that cannot be written"; a newer version is always left alone
+and treated as unavailable for that round. To
+get rid of the hook journal, delete `ccg-hook.db` together with any
+leftover `ccg-hook.db-journal`; nothing heavier than a round of
+conclusions is lost.
+
+**Upgrading and downgrading.** Upgrading from a version whose digest
+backlog still lived in the file directory drops whatever that
+directory still held, and the new version starts fresh in the hook
+journal. The other way round, a downgrade makes the hook journal's
+backlog invisible to the old binary — again nothing is replayed, but
+more than conclusions is lost: nobody enqueues the rows flagged "not
+yet queued", so those edits are indexed only by the next edit to the
+same file or by a manual `ccg update`. Upgrading to the version whose
+regex lookups run in a worker process takes a re-run of `ccg hook
+install` plus a session restart: the post-tool entry's matcher changed
+(it gained the four search tools) and a tool-failure event was added
+(CLI.md § *ccg hook*, upgrade path).
 
 ### 3.2 Grep-time injection (PreToolUse, I1/V7.1)
 
@@ -349,7 +433,21 @@ design rules:
   matched names render the multi-term list; more than 5 answer with a
   graded envelope — the hit total, the five lexicographically smallest
   names that can be re-queried verbatim, and one narrowing hint,
-  inside the same 1400-byte budget.
+  inside the same 1400-byte budget. When the payload carries a tool
+  call id, this path is run by a launcher plus a lookup worker: the
+  launcher writes the request (the pattern verbatim, the path filter)
+  as one row into the hook journal's lookup table (the request travels
+  in that row, never on a command line, so a pattern with non-ASCII
+  bytes is never transcoded), starts a worker process (an internal
+  action of the same executable) to compute it, and waits at most
+  300 ms; the worker writes the text to inject back into the same row.
+  When the worker finishes in time the launcher claims and injects the
+  text; otherwise the launcher returns silently and deletes nothing,
+  and the post-tool hook claims and injects the record after the tool
+  call (on both the success and the failure event). When the launcher
+  cannot be taken (the switch is off, there is no tool call id, the
+  ticket cannot be written, the worker cannot start) the lookup runs
+  in place.
 - **Selector semantics (2026-10-24).** The stripped pattern runs as a
   selector over the symbol table; only what it selects **uniquely**
   pins the five-line format. Several hits mean the query itself does
@@ -389,41 +487,52 @@ design rules:
   display field (pattern 64 B, qualified name 96 B, path 64 B,
   UTF-8-sequence-safe) plus a hard truncation fuse so the byte ceiling
   holds mechanically.
-- **Read-only, in-process, deadline-guarded.** The handler opens the
+- **Read-only, deadline-guarded.** The handler opens the
   database directly (300 ms busy timeout — a writer holding the lock
-  makes it skip silently) instead of spawning query children, and
+  makes it skip silently) and
   probes the standard hook deadline before each expensive phase. The
+  identifier-chain and multi-term paths always query the database
+  read-only inside the hook process and spawn nothing; the restricted
+  regex path takes the launcher-plus-worker shape above when the
+  payload carries a tool call id, and runs in place otherwise. The
   regex path materializes the name table in segments (20 000 rows per
   segment; a probe between segments can abandon the rest) after a
   probe that precedes any scan SQL, and the in-memory scan loop probes
   again every 256 names — at most two logical full-table scans per
-  event, the second only when the first finds nothing, never more. No
-  dedup across events is needed because one search maps to at most one
-  injection; within a render, duplicate same-name/caller entries are
+  event, the second only when the first finds nothing, never more.
+  Every lookup record is claimed exactly once: a claim is one UPDATE
+  that moves the row from "ready" to "claimed" and only counts when it
+  affected that one row, and the launcher and the post-tool hook use
+  the same statement, so one record can never be injected twice; within
+  a render, duplicate same-name/caller entries are
   impossible by construction (they are keyed by symbol).
 - **Silent exits piggyback the digest (Opportunistic).** Every silent
   exit — zero hits, an extraction gate declining, a deadline probe, a
   malformed payload, the regex switch off or its guardrails declining,
   a pattern that matches the empty string held back by the empty-string
   probe, a first layer that found nothing while the second-layer switch
-  is off, any tool outside the four search arms, and every
+  is off, a regex lookup that detached (the launcher timed out, or the
+  worker crashed or stayed silent), any tool outside the four search
+  arms, and every
   Read/Glob call (delivery-only carriers: no intent extraction, no
   symbol query, the delivery check runs before anything the search
   arms pay) — attempts one `hook_digest_flush(Opportunistic)` with the
   same 900-byte/2.5-second PTU budget the PostToolUse piggyback uses.
-  The Opportunistic mode is what keeps this safe: a missing journal
-  directory (one stat), a contended `flush.lock`, a live claim lease,
-  an unconverged queue, or an empty backlog all return at zero cost,
-  and the drain child process is Poll-mode-only behavior that never
-  happens here. Any exit that produces an injection envelope — the
-  five-line block, the candidate list, the multi-term list, the
-  over-match count line, or the graded over-match envelope — does not
-  piggyback: the 1400-byte injection envelope stays unmixed and the
-  backlog waits for the next silent exit. Successful deliveries leave a
-  `flushed-pretooluse-*` marker (24 h aging) whose count surfaces as
+  The Opportunistic mode is what keeps this safe: a missing hook
+  journal file (one stat), someone else's claim within the last
+  minute, a live claim lease, an unconverged queue, or an empty
+  backlog all return at zero cost, and the drain child process is
+  Poll-mode-only behavior that never happens here. Any exit that
+  produces an injection envelope — the five-line block, the candidate
+  list, the multi-term list, the over-match count line, or the graded
+  over-match envelope — does not piggyback: the 1400-byte injection
+  envelope stays unmixed and the backlog waits for the next silent
+  exit. Successful deliveries record one delivery in the hook journal
+  (aged out after 24 hours) whose count surfaces as
   `digest.preToolUseFlushes` in `ccg hook status --json`; the only
-  relaxation of read-onlyness is claiming/deleting journal files on
-  the filesystem, never the database's write path.
+  relaxation of read-onlyness is reading and writing the discardable
+  hook journal beside the main database, never the main database's
+  write path.
 
 ### Built-in hook timeout: 10 s host limit, 9 s absolute deadline, detach not kill
 
@@ -432,7 +541,7 @@ reparse; no hook budget can bound that. The built-in `ccg hook
 posttooluse` handler therefore never lets the refresh block the session:
 
 - The installed `PostToolUse` entry carries `"timeout": 10` — the host's
-  hard limit.
+  hard limit (the `PostToolUseFailure` entry carries the same).
 - The handler works to an **absolute deadline measured from the
   process's real creation time**, not a fixed wait. Waiting for `ccg
   update` only gets what is left after the already-elapsed process age
@@ -507,6 +616,27 @@ posttooluse` handler therefore never lets the refresh block the session:
   the built-in default (enabled). It is read and cached exactly like
   `CCG_PRETOOLUSE_REGEX`, and it has no effect while that switch is
   off.
+- The switch and time limits of the launcher-plus-worker shape (§3.2);
+  each hook process reads them once or twice and caches nothing;
+  production leaves all five unset:
+  - `CCG_PRETOOLUSE_LOOKUP_WORKER`: `0` returns completely to a single
+    process (the restricted regex path always runs in place); unset or
+    any other value keeps it on;
+  - `CCG_HOOK_LOOKUP_WAIT_MS`: how long the launcher waits for the
+    worker, 300 ms by default (the smaller of this and the process's
+    remaining absolute budget; when not positive the lookup runs in
+    place);
+  - `CCG_HOOK_LOOKUP_POST_WAIT_MS`: the cap on the post-tool hook's
+    wait, 1500 ms by default (the effective cap is the smallest of this
+    cap, the worker's remaining budget plus 200 ms, and the process's
+    remaining absolute budget);
+  - `CCG_HOOK_LOOKUP_WORKER_BUDGET_MS`: the worker's total budget, 5000
+    ms by default (the launcher hands it down through
+    `CCG_HOOK_TOTAL_BUDGET_MS` and `CCG_HOOK_POST_RESERVE_MS` with the
+    reserve set to 0; the worker gives up at the total minus the
+    800 ms query margin);
+  - `CCG_HOOK_LOOKUP_POLL_MS`: the post-tool hook's polling interval
+    while only a ticket exists, 5 ms by default (1 ms at least).
 - On POSIX, `execv` failure in the spawned child is reported back
   through a close-on-exec sentinel pipe (and, absent the pipe, a
   conservative `exit 127 + empty output` check). The handler then takes

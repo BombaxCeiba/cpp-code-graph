@@ -751,10 +751,15 @@ ccg hook status --project|--user [--json]
 ```
 
 Registers or removes ccg's entries in a Claude Code `settings.json`:
-a `PostToolUse` hook (matcher `Edit|Write|MultiEdit|Update`)
+a `PostToolUse` hook (matcher
+`Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search`)
 refreshes the
-database through `ccg update` after every edit and answers with a
-one-line blast-radius summary; a `SessionStart` hook answers with a
+database through `ccg update` after every edit, answers with a
+one-line blast-radius summary, and delivers a late regex lookup result
+after the four search tools (Grep, Bash, PowerShell, Search) finish; a
+`PostToolUseFailure` hook (matcher `Grep|Bash|PowerShell|Search`) does
+the same delivery after such a tool fails; a
+`SessionStart` hook answers with a
 one-line database status; a `UserPromptSubmit` hook reports the
 conclusions of edits that piled up while a refresh batch was running;
 a `PreToolUse` hook (matcher `Grep|Bash|PowerShell|Search|Read|Glob`)
@@ -767,11 +772,15 @@ intent at all: they are delivery-only carriers — the handler skips
 intent extraction and the symbol query entirely and runs only the
 backlog-delivery check described below. Every silent exit of the
 PreToolUse handler (zero hits, an extraction gate declining, a deadline,
-or any Read/Glob call) opportunistically delivers the hook digest
+a regex lookup that detached, or any Read/Glob call) opportunistically
+delivers the hook digest
 backlog through the same `hook_digest_flush(Opportunistic)` the next
-PostToolUse edit uses — no journal directory, a contended lock, a live
-claim lease, an unconverged queue, or an empty backlog all return at
-zero cost, and no child process is ever spawned. This is what makes the
+PostToolUse edit uses — no hook journal file, someone else's claim
+within the last minute, a live claim lease, an unconverged queue, or an
+empty backlog all return at
+zero cost, and the piggyback itself never spawns a child process (a
+restricted regex lookup may be run by a worker process, see below).
+This is what makes the
 last batch of a batch-editing session reach the model even after it
 switches to pure querying/reading with no further edits and no user
 prompt; a hit that injects symbol facts does not piggyback (the
@@ -821,7 +830,18 @@ no slot, and when there is no such name no name is listed. When some
 names were left undecided by the step limit, every injection exit
 discloses their count (right after the total in the envelope's first
 line, as a trailing line elsewhere); zero hits in both layers stay
-silent as before. Bash and PowerShell commands funnel their extracted
+silent as before. When the payload carries a tool call id, the
+restricted regex path is run by a launcher plus a lookup worker: the
+launcher writes the request (the pattern verbatim, the path filter)
+into the hook journal's lookup table, starts a worker process to
+compute it, and waits at most 300 ms; when the worker finishes in time
+the launcher claims and injects the text, otherwise it returns silently
+and the PostToolUse (or PostToolUseFailure) hook delivers the record
+after the tool call. When the launcher cannot be taken (the switch is
+off, there is no tool call id, the ticket cannot be written, the worker
+cannot start) the lookup runs in place; both shapes share the rendering
+code, so the injected text is byte-identical. Bash and PowerShell
+commands funnel their extracted
 `rg`/`Select-String` pattern through this same gate: a multi-request
 or wildcard-path command stays silent, and a `-F`/`-SimpleMatch`
 literal only passes when it is itself a bare identifier chain (a
@@ -846,10 +866,12 @@ into the five-line form. Both formats obey the 1400-byte budget with
 their fixed degrade rules.
 
 Runtime environment switch of the Grep-time injection (hook runtime,
-not the index diagnostics table above; read once per process and cached
+not the index diagnostics table above; the two regex switches are read
+once per process and cached
 — the hook is a fresh process per tool event, so this is at most one
 parse per event, and repeated checks on the hot path are pure memory
-reads):
+reads; the five launcher variables are read every time and not cached,
+and production leaves them unset):
 
 | switch | effect |
 |---|---|
@@ -858,6 +880,11 @@ reads):
 | `CCG_PRETOOLUSE_REGEX_PARTIAL=1` | enables the second layer of the restricted regex path: when the full-match scan finds nothing and the pattern cannot match the empty string, the table is scanned once more with partial-match semantics (the pattern covers a fragment of a name, under the same step limit and deadline probes) and the hits take the same three exits |
 | `CCG_PRETOOLUSE_REGEX_PARTIAL=0` | disables the second layer (the path stops after the full-match scan) |
 | unset or any other value | either switch falls back to its built-in default (both currently enabled — the closed-book paired evaluation found the regex path harmless, so it ships on), documented here and in REALTIME.md |
+| `CCG_PRETOOLUSE_LOOKUP_WORKER=0` | back to a single process: the restricted regex path always runs in place and no worker is started; unset or any other value keeps it on |
+| `CCG_HOOK_LOOKUP_WAIT_MS=<ms>` | how long the launcher waits for the worker, 300 by default (the smaller of this and the process's remaining absolute budget; when not positive the lookup runs in place) |
+| `CCG_HOOK_LOOKUP_POST_WAIT_MS=<ms>` | the cap on the post-tool hook's wait, 1500 by default (the effective cap is the smallest of this cap, the worker's remaining budget plus 200 ms, and the process's remaining absolute budget) |
+| `CCG_HOOK_LOOKUP_WORKER_BUDGET_MS=<ms>` | the worker's total budget, 5000 by default (handed down through `CCG_HOOK_TOTAL_BUDGET_MS` and `CCG_HOOK_POST_RESERVE_MS` with a zero reserve; the worker gives up at the total minus the 800 ms query margin) |
+| `CCG_HOOK_LOOKUP_POLL_MS=<ms>` | the post-tool hook's polling interval while only a ticket exists, 5 by default (1 at least) |
 
 The first switch gates only the regex path — alternation splitting and
 multi-pattern lookup are always on. The second gates only the second
@@ -870,27 +897,32 @@ case variants.
 **Fast path.** When an edit arrives while another `ccg update` holds a
 live claim lease, the PostToolUse hook does not spawn a refresh and does
 not query the impact surface: it enqueues the file into
-`pending_updates` (primary-key deduplicated) and writes one journal
-entry under `<ccg.db dir>/hook-digest/`, returning immediately (well
-under a second). If SQLite's single writer is busy (the batch holds the
-write lock), the enqueue falls back to a `need_drain` journal entry that
-is merged into the queue once the batch converges — it never claims a
-file was queued when it was not.
+`pending_updates` (primary-key deduplicated) and writes one record into
+the hook journal (`<ccg.db dir>/ccg-hook.db`, the discardable little
+database beside the main one), returning immediately (well under a
+second). If SQLite's single writer is busy (the batch holds the
+write lock), that record carries a "not yet queued" flag and is merged
+into the queue by the next flush once the batch converges — it never
+claims a file was queued when it was not. The hook journal never
+touches the main database's write path; when the record cannot be
+written it is dropped silently.
 
 **Batch conclusion.** Once no live claim remains and
 `pending_updates` is empty, the next `UserPromptSubmit` (or the next
 PostToolUse edit, any silent exit of the PreToolUse handler — including
-every Read and Glob call — or SessionStart as a crash fallback) claims the
-journal entries, recomputes each file's impact surface against the
-*refreshed* database (symbol, direct/transitive consumers, risk grade,
-top consumers), and injects one merged `additionalContext` capped at
-1200 bytes. Duplicate paths, symbols, and rendered summaries are
-collapsed; injected entries are deleted and never replayed. A crash
+every Read and Glob call — or SessionStart as a crash fallback) claims
+the records in the hook journal, recomputes each file's impact surface
+against the *refreshed* database (symbol, direct/transitive consumers,
+risk grade, top consumers), and injects one merged `additionalContext`
+capped at 1200 bytes. Duplicate paths, symbols, and rendered summaries
+are collapsed; injected records are deleted and never replayed. A crash
 between claim and send loses one round rather than ever double
-reporting. Each delivery via a PreToolUse silent exit leaves a
-`flushed-pretooluse-*` marker in the journal directory (aged out after
-24 h); `ccg hook status --json` reports their count as
-`digest.preToolUseFlushes`.
+reporting. Each delivery via a PreToolUse silent exit records one
+delivery in the hook journal (aged out after 24 h); `ccg hook
+status --json` reports their count as `digest.preToolUseFlushes`.
+Upgrading from a version whose digest backlog still lived in the file
+directory removes the old `hook-digest/` directory wholesale without
+reading a single file; whatever it still held is dropped with it.
 
 - `--project` targets `./.claude/settings.json` (run from the target
   repository's root); `--user` targets the home directory's
@@ -907,7 +939,9 @@ reporting. Each delivery via a PreToolUse silent exit leaves a
   rewritten. Re-running `install` converges (own entries are replaced,
   not duplicated).
 - **Upgrade path for an existing installation** — e.g. after the
-  PreToolUse matcher grew from `Grep` to `Grep|Bash|PowerShell|Search`:
+  PreToolUse matcher grew from `Grep` to `Grep|Bash|PowerShell|Search`,
+  or after the PostToolUse matcher gained the four search tools and the
+  `PostToolUseFailure` event appeared:
   re-run `ccg hook install` (own entries are recognized by their
   command, whatever matcher they carry, and rewritten to the current
   spec), then RESTART the Claude Code session — the host snapshots
@@ -931,7 +965,11 @@ reporting. Each delivery via a PreToolUse silent exit leaves a
   stdin-JSON entry points those scripts forward to (they take no scope
   flags; `-o DIR`/`$CCG_DB`/`--config` select the database like
   everywhere else). `ccg hook status --json` additionally reports a
-  `digest: {dir, pending, claimed, needDrain}` summary for operators.
+  `digest: {db, pending, claimed, needDrain, preToolUseFlushes}`
+  summary for operators: `db` is the hook journal file's path (reported
+  even when the file is absent), the other four are counts from the
+  hook journal and are all 0 when it is missing, cannot be opened, or
+  does not match the expected structure.
 
 Exit codes: 0 ok (including "nothing to uninstall"), 1 runtime error
 (missing script, unreadable/writable-but-refused settings), 2 usage

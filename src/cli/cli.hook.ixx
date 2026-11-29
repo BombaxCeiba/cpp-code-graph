@@ -1,8 +1,8 @@
 /**
  * @module cg.cli.hook
  *
- * @brief `ccg hook` 家族：Claude Code 集成管理加上随附蹦床脚本调用的
- *        三个钩子事件入口。
+ * @brief `ccg hook` 家族：Claude Code 集成管理加上随附蹦床脚本转发的
+ *        四个处理器动作，再加启动器派生的工作进程动作。
  *
  * 三张面孔：
  * - `ccg hook install|uninstall|status --project|--user` 编辑
@@ -26,6 +26,7 @@ import cg.util;
 import cg.util.cstd;
 import cg.util.shellscan;
 import cg.util.regex;
+import cg.db.hookjournal;
 import cg.db.schema;
 import cg.db.store;
 import cg.db.query.lookup;
@@ -43,6 +44,7 @@ import cg.cli.render.base;
 import cg.cli.render.disclose;
 import cg.cli.scan.names;
 import cg.cli.layout;
+import cg.cli.hook.lookup;
 
 export namespace cg::cli
 {
@@ -587,12 +589,15 @@ export namespace cg::cli
             // kill——后台 update 继续跑完（租约协议保证 detach
             // 后独立完成）。因此这里
             // 必须略大于 9s：hook 仍要先于宿主返回并注入那行"后台继续"。
+            // 匹配器在四种编辑工具之外还有四种搜索工具：它们跑完之后处理
+            // 器只去钩子库看一眼有没有晚到的正则结果（有就认领、注入），
+            // 不刷新库、不捎带摘要。文案对编辑与搜索两种用途都如实。
             {"PostToolUse",
              "ccg-posttooluse",
              "posttooluse",
-             "Edit|Write|MultiEdit|Update",
+             "Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search",
              10,
-             "ccg: 正在刷新代码图..."},
+             "ccg: 正在处理代码图..."},
             {"SessionStart",
              "ccg-sessionstart",
              "sessionstart",
@@ -607,8 +612,10 @@ export namespace cg::cli
              nullptr,
              8,
              "ccg: 正在汇总索引结论..."},
-            // Grep 期注入（五行注入口径）：命中才注入，
-            // 处理器全程进程内查库（无子进程派发），典型耗时毫秒级。
+            // Grep 期注入（五行注入口径）：命中才注入。标识符链与多词
+            // 路径全程进程内查库，典型耗时毫秒级；受限正则路径在拿得到工具
+            // 调用编号时由启动器派工作进程去查，启动器最多等一段时限，超
+            // 时由搜索后钩子补送，每条记录只认领一次。
             // 监听面六工具（Grep 原生 + Bash/PowerShell 命令行里的 rg 与
             // Select-String + Search 载荷直读 + Read/Glob 纯投递载体）：
             // Bash/PowerShell 先过微秒级触发词预筛，非查找命令不付解析
@@ -622,6 +629,17 @@ export namespace cg::cli
              "Grep|Bash|PowerShell|Search|Read|Glob",
              10,
              "ccg: 正在查代码图..."},
+            // 搜索类工具失败时也补送晚到的正则结果：处理器动作与蹦床脚本
+            // 和上面的搜索后条目是同一个（蹦床脚本按脚本名就能定位，不需要
+            // 新脚本文件），只是事件不同；它的负载没有编辑，处理器只走记
+            // 录分支。追加在表的末尾：既有条目的下标不变（单元测试按下标
+            // 取条目）。
+            {"PostToolUseFailure",
+             "ccg-posttooluse",
+             "posttooluse",
+             "Grep|Bash|PowerShell|Search",
+             10,
+             "ccg: 正在处理代码图..."},
         };
 
         /** @brief 命令文本是否属于本规格（按两种拼写之一的针匹配）。 */
@@ -986,7 +1004,7 @@ export namespace cg::cli
         inline constexpr std::size_t SESSION_START_CONTEXT_BUDGET = 600;
 
         // --------------------------------------------------------- hook 摘要
-        // -- 批次期间积压的编辑结论：快速标脏只写 journal
+        // -- 批次期间积压的编辑结论：快速标脏只往钩子库写一条记录，
         // 立即返回；批次收敛后由 UserPromptSubmit（主通道）或下一次
         // PostToolUse（机会式）一次性汇报。
         inline constexpr std::size_t DIGEST_BUDGET = 1200;
@@ -1009,10 +1027,6 @@ export namespace cg::cli
             std::chrono::milliseconds{800};
         inline constexpr auto DIGEST_IMPACT_TIMEOUT_PTU =
             std::chrono::milliseconds{700};
-        inline constexpr auto DIGEST_ENTRY_MAX_AGE = std::chrono::hours{24};
-        inline constexpr auto DIGEST_CLAIMED_MAX_AGE = std::chrono::hours{1};
-        inline constexpr auto DIGEST_FLUSH_LOCK_STALE =
-            std::chrono::seconds{60};
 
         /**
          * @brief 把视图裁到 max 字节，裁剪时补省略号。
@@ -1909,32 +1923,45 @@ export namespace cg::cli
         inline constexpr auto HOOK_POST_RESERVE =
             std::chrono::milliseconds{1000};
 
-        /** @brief 读取毫秒环境变量；缺失或非法时用回退值。 */
-        [[nodiscard]]
-        auto env_millis(const char* name, std::chrono::milliseconds fallback)
-            -> std::chrono::milliseconds
-        {
-            if (const auto env = cg::util::cstd::get_env(name))
-            {
-                const long long ms = std::atoll(env->c_str());
-                if (ms >= 0)
-                {
-                    return std::chrono::milliseconds{ms};
-                }
-            }
-            return fallback;
-        }
-
+        // 环境变量读法（毫秒数与三态开关）住在启动器单元里，这里不抄第二
+        // 份：下面的预算函数与两个正则开关都经 lookup:: 调它。
         [[nodiscard]]
         auto hook_total_budget() -> std::chrono::milliseconds
         {
-            return env_millis("CCG_HOOK_TOTAL_BUDGET_MS", HOOK_TOTAL_BUDGET);
+            return lookup::env_millis(
+                "CCG_HOOK_TOTAL_BUDGET_MS",
+                HOOK_TOTAL_BUDGET);
         }
 
         [[nodiscard]]
         auto hook_post_reserve() -> std::chrono::milliseconds
         {
-            return env_millis("CCG_HOOK_POST_RESERVE_MS", HOOK_POST_RESERVE);
+            return lookup::env_millis(
+                "CCG_HOOK_POST_RESERVE_MS",
+                HOOK_POST_RESERVE);
+        }
+
+        /**
+         * @brief 本进程绝对截止的剩余余量：总预算 − 进程已存活 − 预留，不为负。
+         *
+         * @internal
+         * 给要等一段时间的步骤当上限（更新子进程的等待、启动器等工作进程、
+         * 搜索后钩子轮询），任何一步都不能把进程推过宿主的硬超时。为 0 时
+         * 调用方各自决定：原地查询照常（它自己的截止探针会处理），派生工作
+         * 进程则不派、回原地。
+         */
+        [[nodiscard]]
+        auto hook_remaining_budget() -> std::chrono::milliseconds
+        {
+            const auto elapsed =
+                cg::util::platform::process_elapsed_since_creation();
+            const auto budget = hook_total_budget();
+            auto       remaining = budget - elapsed - hook_post_reserve();
+            if (remaining < std::chrono::milliseconds{0})
+            {
+                remaining = std::chrono::milliseconds{0};
+            }
+            return remaining;
         }
 
         /**
@@ -1953,17 +1980,10 @@ export namespace cg::cli
         [[nodiscard]]
         auto hook_update_timeout() -> std::chrono::milliseconds
         {
-            const auto elapsed =
-                cg::util::platform::process_elapsed_since_creation();
-            auto remaining =
-                hook_total_budget() - elapsed - hook_post_reserve();
-            if (remaining < std::chrono::milliseconds{0})
-            {
-                remaining = std::chrono::milliseconds{0};
-            }
+            const auto remaining = hook_remaining_budget();
             return std::min(
                 remaining,
-                env_millis("CCG_HOOK_UPDATE_TIMEOUT_MS", remaining));
+                lookup::env_millis("CCG_HOOK_UPDATE_TIMEOUT_MS", remaining));
         }
 
         /**
@@ -2001,6 +2021,10 @@ export namespace cg::cli
             std::chrono::milliseconds{2000};
         inline constexpr auto HOOK_CHANGES_TIMEOUT =
             std::chrono::milliseconds{1500};
+        /** @brief 各查询阶段前给截止探针留的余量（毫秒）。搜索后钩子用它
+         *        算工作进程的放弃线（工作进程总预算减去它），所以声明在预
+         *        算量这一组里。 */
+        inline constexpr auto PTU_QUERY_MARGIN = std::chrono::milliseconds{800};
 
         /**
          * @brief 进程内查询会话的忙等待上限（毫秒）。
@@ -2026,6 +2050,8 @@ export namespace cg::cli
          * stdout/stderr 被重定向到平台层的临时文件（子进程在父进程退出后
          * 继续写并继续完成更新）。子进程的 stderr 在完成时转回本进程的
          * stderr——与 capture_exec 的可见性一致；超时分支没有已捕获字节。
+         * 派生本身（含拒收带引号的参数与句柄白名单的提示）经启动器单元的
+         * run_self_timed，与派工作进程共用一处。
          */
         [[nodiscard]]
         auto run_child_json_timed(
@@ -2046,35 +2072,10 @@ export namespace cg::cli
                 out.timed_out = *stall > timeout;
                 return out;
             }
-            const fs::path exe = cg::util::platform::executable_path();
-            if (exe.empty())
-            {
-                return out;
-            }
-            for (const std::string& arg : args)
-            {
-                if (arg.find('"') != std::string::npos)
-                {
-                    return out;
-                }
-            }
-            cg::util::platform::TimedExecResult result =
-                cg::util::platform::capture_exec_timed(exe, args, timeout);
+            const cg::util::platform::TimedExecResult result =
+                lookup::run_self_timed(args, timeout);
             out.started = result.started;
             out.timed_out = result.timed_out;
-            if (result.started && !result.restricted_handles)
-            {
-                // 平台层的句柄白名单没建立起来，只能退回全继承：记录事实，
-                // 别让宿主 stdio 被后台子进程拖住的回归无声无息。
-                std::println(
-                    std::cerr,
-                    "ccg: note: child handle whitelist unavailable - "
-                    "fell back to inherited-handle mode");
-            }
-            if (!result.err.empty())
-            {
-                std::print(std::cerr, "{}", result.err);
-            }
             if (result.started && !result.timed_out)
             {
                 // Document 只可移动构造（没有可用的赋值运算符）：emplace 而不是
@@ -5339,23 +5340,13 @@ export namespace cg::cli
         }
 
         // ------------------------------------------------------- 摘要积压 --
-        // 批次期间的编辑结论不走"边等边算"：快速路径只把（路径 + 编辑落点）写进
-        // 每个编辑一个的 journal 文件（唯一名 +
-        // 原子替换，写者之间零共享改写）， 消费者在"无活租约 + pending_updates
-        // 为空"之后认领、基于最新库重算
-        // 影响面，并一次性汇报。认领是改名，恰好一个消费者能成功；发送前已
-        // 认领，故任何崩溃都只会丢一轮结论，绝不重复注入（需求 3）。不改 db
-        // schema：全部状态在 <ccg.db 所在目录>/hook-digest/ 下的文件里。
-
-        /** @brief 一次快路径编辑在 journal 里的一行。 */
-        struct DigestEntry
-        {
-            std::string  path; // 展示用路径（工具载荷原样）
-            std::string  norm; // 去重键：绝对 + 词典序规范化 + norm_path
-            EditSpan     span; // 从 tool_input/tool_response 纯 JSON 解析
-            bool         need_drain = false; // pending_updates 的 INSERT 没成功
-            std::int64_t ts = 0; // system_clock 毫秒，仅用于排序/老化
-        };
+        // 批次期间的编辑结论不走"边等边算"：快速路径只把（路径 + 编辑落点）
+        // 写进主库旁边的钩子库（一个可以随时丢弃的小数据库，一次编辑一行），
+        // 消费者在"无活租约 + pending_updates 为空"之后认领、基于最新库重算
+        // 影响面，并一次性汇报。认领是钩子库里的一个短事务，恰好一个消费者
+        // 能成功；发送前已认领，故任何崩溃都只会丢一轮结论，绝不重复注入。
+        // 不改主库的表结构，也不写主库的写路径：主库的写锁会被后台索引批次
+        // 长时间占着，伤不到钩子库。
 
         /** @brief 一个文件的最终结论（渲染与预算的输入）。 */
         struct DigestRow
@@ -5375,26 +5366,11 @@ export namespace cg::cli
             std::int64_t dispatch_stale = 0;
         };
 
-        /** @brief 一次 flush 的产物：文本 + 待删除的 claimed 文件。 */
-        struct DigestFlushResult
-        {
-            std::string           text;
-            std::vector<fs::path> claimed;
-        };
-
         enum class FlushMode
         {
             Poll,
             Opportunistic
         };
-
-        /** @brief `<ccg.db 的父目录>/hook-digest`：与库同卷、同配置，天然隔离。
-         */
-        [[nodiscard]]
-        inline auto digest_dir_for(const std::string& db) -> fs::path
-        {
-            return fs::path{db}.parent_path() / "hook-digest";
-        }
 
         /**
          * @brief 裁剪到至多 max 字节（UTF-8 码点安全，绝不产生非法序列）。
@@ -5417,454 +5393,15 @@ export namespace cg::cli
             return clip(s, max - 3);
         }
 
-        /** @brief 从 JSON 成员读整数；缺失/非数字返回 0。 */
-        [[nodiscard]]
-        inline auto digest_number(
-            const json::ValueView& object,
-            std::string_view       key) -> std::int64_t
-        {
-            const auto value = object.get(key);
-            return value.has_value() && value->is_number()
-                       ? value->as_int().value_or(0)
-                       : 0;
-        }
-
-        /** @brief 从 JSON 成员读布尔；缺失/非布尔返回 false。 */
-        [[nodiscard]]
-        inline auto digest_bool(
-            const json::ValueView& object,
-            std::string_view       key) -> bool
-        {
-            const auto value = object.get(key);
-            return value.has_value() && value->is_bool()
-                       ? value->as_bool().value_or(false)
-                       : false;
-        }
-
-        /** @brief journal 条目的九字段原样值（读写两侧的单一事实源）。 */
-        struct DigestEntryFields
-        {
-            std::int64_t v = 1;
-            std::string  path;
-            std::string  norm;
-            bool         have_line = false;
-            std::int64_t line = 0;
-            std::int64_t lines = 0;
-            bool         comment_only = false;
-            bool         need_drain = false;
-            std::int64_t ts = 0;
-        };
-
-        /**
-         * @brief journal 条目 JSON 的唯一书写点。
-         *
-         * @internal 写侧（write_digest_entry）与改写侧（clear_need_drain）共用
-         * 同一字段清单：增删字段只改这里，杜绝一边加了字段、另一边改写时丢掉
-         * 的半套漂移。字段顺序即落盘顺序，与既有文件逐字节兼容。
-         */
-        [[nodiscard]]
-        inline auto digest_entry_to_json(DigestEntryFields fields)
-            -> std::string
-        {
-            json::Object o;
-            o.set("v", fields.v);
-            o.set("path", std::move(fields.path));
-            o.set("norm", std::move(fields.norm));
-            o.set("have_line", fields.have_line);
-            o.set("line", fields.line);
-            o.set("lines", fields.lines);
-            o.set("comment_only", fields.comment_only);
-            o.set("need_drain", fields.need_drain);
-            o.set("ts", fields.ts);
-            return json::stringify(std::move(o));
-        }
-
-        /** @brief journal 条目 JSON 的唯一读取点（缺失/类型不符取中性默认值）。
-         */
-        [[nodiscard]]
-        inline auto digest_entry_from_json(const json::ValueView& root)
-            -> DigestEntryFields
-        {
-            DigestEntryFields f;
-            f.v = digest_number(root, "v");
-            f.path = member_string(root, "path");
-            f.norm = member_string(root, "norm");
-            f.have_line = digest_bool(root, "have_line");
-            f.line = digest_number(root, "line");
-            f.lines = digest_number(root, "lines");
-            f.comment_only = digest_bool(root, "comment_only");
-            f.need_drain = digest_bool(root, "need_drain");
-            f.ts = digest_number(root, "ts");
-            return f;
-        }
-
-        /**
-         * @brief 把一条快路径编辑写成唯一的 journal 文件。
-         *
-         * @internal 每个 hook 进程每次调用一个唯一名（pid + steady 滴答 +
-         * 进程内 单调序），`atomic_write_file` 用同目录 tmp +
-         * 原子替换，故并发写者之间
-         * 无需任何共享读改写，读者永远看不到半写文件。目录不可写时静默放弃：
-         * digest 只是汇报，索引入队可能已经成功。
-         */
-        inline void write_digest_entry(
-            const std::string& db,
-            const DigestEntry& entry)
-        {
-            std::error_code ec;
-            const fs::path  dir = digest_dir_for(db);
-            fs::create_directories(dir, ec);
-            if (ec)
-            {
-                return;
-            }
-            DigestEntryFields fields;
-            fields.path = entry.path;
-            fields.norm = entry.norm;
-            fields.have_line = entry.span.have_line;
-            fields.line = static_cast<std::int64_t>(entry.span.line);
-            fields.lines = static_cast<std::int64_t>(entry.span.lines);
-            fields.comment_only = entry.span.comment_only;
-            fields.need_drain = entry.need_drain;
-            fields.ts = entry.ts;
-            const std::string text = digest_entry_to_json(std::move(fields));
-            if (text.empty())
-            {
-                return;
-            }
-            const fs::path file =
-                dir
-                / std::format(
-                    "pending-{}-{}.json",
-                    cg::util::platform::current_pid(),
-                    cg::util::platform::make_nonce() & 0xFFFFFFFFFFFFULL);
-            (void)cg::util::platform::atomic_write_file(file, text);
-        }
-
-        // 投递标记：一次捎带投递完成后落一个空标记文件
-        // （`flushed-<来源>-<pid>-<nonce>`，与 claimed- 认领、pending-
-        // journal 同目录同构）。没有共享读改写，并发消费者各写各的
-        // 唯一名；`ccg hook status --json` 的 digest 节点按前缀计数，
-        // 24h 老化后清零——观测口径与 pending/claimed 完全一致。
-
-        /** @brief 投递标记文件名的固定前缀（status 计数与老化都锚定它）。 */
-        inline constexpr std::string_view DIGEST_FLUSHED_PREFIX = "flushed-";
-
-        /**
-         * @brief 记一次经某事件捎带完成的 digest 投递（空标记文件）。
-         *
-         * @internal 计数是观测性状态而非正确性状态：目录不可写/创建失败
-         * 一律静默（丢一个标记只是少计数，绝不影响投递本身）。文件名带
-         * pid + 单调 nonce，并发投递者之间零碰撞、零共享。
-         */
-        inline void record_digest_delivery(
-            const std::string& db,
-            std::string_view   source)
-        {
-            std::error_code ec;
-            fs::create_directories(digest_dir_for(db), ec);
-            if (ec)
-            {
-                return;
-            }
-            const fs::path marker =
-                digest_dir_for(db)
-                / std::format(
-                    "{}{}-{}-{}",
-                    DIGEST_FLUSHED_PREFIX,
-                    source,
-                    cg::util::platform::current_pid(),
-                    cg::util::platform::make_nonce() & 0xFFFFFFFFFFFFULL);
-            std::ofstream out{marker, std::ios::binary | std::ios::trunc};
-            (void)out;
-        }
-
-        /**
-         * @brief 数出某来源的投递标记数（status 的 digest 观测节点）。
-         *
-         * @internal 只认 `flushed-<source>-` 整前缀，别的来源（或畸形名）
-         * 不计入；目录不存在计 0。
-         */
-        [[nodiscard]]
-        inline auto count_digest_deliveries(
-            const fs::path&  dir,
-            std::string_view source) -> std::int64_t
-        {
-            const std::string prefix =
-                std::format("{}{}-", DIGEST_FLUSHED_PREFIX, source);
-            std::error_code ec;
-            std::int64_t    count = 0;
-            for (const auto& item : fs::directory_iterator(dir, ec))
-            {
-                if (ec)
-                {
-                    break;
-                }
-                if (item.path().filename().string().starts_with(prefix))
-                {
-                    ++count;
-                }
-            }
-            return count;
-        }
-
-        /** @brief 同一规范化路径的全部 journal 文件合并成的一组。 */
+        /** @brief 同一规范化路径的全部待处理记录合并成的一组：展示路径与
+         *        编辑落点取组内编号最大的一行（同一文件被多次编辑时，最新
+         *        落点最可能对应读者关心的符号）。 */
         struct DigestGroup
         {
-            std::string           display;
-            std::string           norm;
-            EditSpan              span;
-            bool                  need_drain = false;
-            std::int64_t          first_ts = 0;
-            std::int64_t          ts = 0;
-            std::vector<fs::path> files;
+            std::string display;
+            std::string norm;
+            EditSpan    span;
         };
-
-        /**
-         * @brief 读全部 pending journal，按 norm 分组；损坏文件删除并写
-         * stderr。
-         *
-         * @internal 解析失败绝不把垃圾拼进注入（也绝不留下永远重试的坏文件）。
-         * 每组的展示路径与编辑落点取 ts 最大的一条（同一文件被多次编辑时，最新
-         * 落点最可能对应读者关心的符号）；该组**全部**文件都记下来，认领时
-         * 一起移走，避免旧条目下次又被读到。
-         */
-        [[nodiscard]]
-        inline auto load_digest_groups(const fs::path& dir)
-            -> std::vector<DigestGroup>
-        {
-            std::vector<DigestGroup>         groups;
-            cg::util::StringMap<std::size_t> index;
-            std::error_code                  ec;
-            for (const auto& item : fs::directory_iterator(dir, ec))
-            {
-                if (ec)
-                {
-                    break;
-                }
-                const std::string name = item.path().filename().string();
-                if (!name.starts_with("pending-") || !name.ends_with(".json"))
-                {
-                    continue;
-                }
-                std::string text;
-                {
-                    std::ifstream in{item.path(), std::ios::binary};
-                    if (!in)
-                    {
-                        continue;
-                    }
-                    text.assign(std::istreambuf_iterator<char>{in}, {});
-                }
-                std::string  norm;
-                std::string  path_field;
-                EditSpan     span;
-                bool         need_drain = false;
-                std::int64_t ts = 0;
-                bool         ok = false;
-                try
-                {
-                    const json::Document doc = json::Document::parse(text);
-                    const auto           root = doc.root();
-                    if (root.is_object())
-                    {
-                        // 行号在落盘值上钳到 >=1（脏数据不给渲染层出怪题）。
-                        const DigestEntryFields f =
-                            digest_entry_from_json(root);
-                        path_field = std::move(f.path);
-                        norm = std::move(f.norm);
-                        span.have_line = f.have_line;
-                        span.line = static_cast<std::size_t>(
-                            std::max<std::int64_t>(f.line, 1));
-                        span.lines = static_cast<std::size_t>(
-                            std::max<std::int64_t>(f.lines, 1));
-                        span.comment_only = f.comment_only;
-                        need_drain = f.need_drain;
-                        ts = f.ts;
-                        ok = !path_field.empty() && !norm.empty();
-                    }
-                }
-                catch (const std::exception&)
-                {
-                    ok = false;
-                }
-                if (!ok)
-                {
-                    std::println(
-                        std::cerr,
-                        "ccg hook: dropping unreadable digest entry '{}'",
-                        name);
-                    cg::util::platform::remove_file(item.path());
-                    continue;
-                }
-                const auto found = index.find(norm);
-                if (found == index.end())
-                {
-                    DigestGroup group;
-                    group.display = path_field;
-                    group.norm = norm;
-                    group.span = span;
-                    group.need_drain = need_drain;
-                    group.first_ts = ts;
-                    group.ts = ts;
-                    group.files.push_back(item.path());
-                    index.emplace(norm, groups.size());
-                    groups.push_back(std::move(group));
-                    continue;
-                }
-                DigestGroup& group = groups[found->second];
-                group.files.push_back(item.path());
-                group.first_ts = std::min(group.first_ts, ts);
-                group.need_drain = group.need_drain || need_drain;
-                if (ts >= group.ts)
-                {
-                    group.ts = ts;
-                    group.display = path_field;
-                    group.span = span;
-                }
-            }
-            return groups;
-        }
-
-        /**
-         * @brief 把已合并进 pending_updates 的组标回 `need_drain = false`。
-         *
-         * @internal 不这样做，下一次 flush 会永远看到"仍有未合并的旁路条目"，
-         * 于是每轮都重新入队却永远不报告结论。重写是整个文件的原子替换；
-         * 只在 enqueue 成功之后调用（失败保留脏标记，下一次重试）。
-         */
-        inline void clear_need_drain(const std::vector<DigestGroup>& groups)
-        {
-            for (const DigestGroup& group : groups)
-            {
-                if (!group.need_drain)
-                {
-                    continue;
-                }
-                for (const fs::path& file : group.files)
-                {
-                    std::string text;
-                    {
-                        std::ifstream in{file, std::ios::binary};
-                        if (!in)
-                        {
-                            continue;
-                        }
-                        text.assign(std::istreambuf_iterator<char>{in}, {});
-                    }
-                    try
-                    {
-                        const json::Document doc = json::Document::parse(text);
-                        const auto           root = doc.root();
-                        if (!root.is_object())
-                        {
-                            continue;
-                        }
-                        DigestEntryFields fields = digest_entry_from_json(root);
-                        fields.need_drain = false;
-                        (void)cg::util::platform::atomic_write_file(
-                            file,
-                            digest_entry_to_json(std::move(fields)));
-                    }
-                    catch (const std::exception&)
-                    {
-                    }
-                }
-            }
-        }
-
-        /**
-         * @brief 老化清理：pending 24h、claimed 1h、tmp 1h、投递标记 24h、
-         *        无主的 flush.lock stale 窗口（目录不无限增长，崩溃残留不
-         *        永久卡住注入）。
-         */
-        inline void digest_age_cleanup(const fs::path& dir)
-        {
-            const auto      now = fs::file_time_type::clock::now();
-            std::error_code ec;
-            for (const auto& item : fs::directory_iterator(dir, ec))
-            {
-                if (ec)
-                {
-                    break;
-                }
-                const std::string name = item.path().filename().string();
-                if (name == "flush.lock")
-                {
-                    // 兜底回收：pid/stamp 都无法解析的锁（崩溃残留）在超龄后
-                    // 删除。可读性本身就是 Windows 上的持有者探针（活持有者以
-                    // 共享模式 0 打开，读取必失败）；有效 pid
-                    // 仍存活的一律跳过。
-                    std::int64_t pid = 0;
-                    bool         readable = false;
-                    {
-                        std::ifstream in{item.path(), std::ios::binary};
-                        if (in)
-                        {
-                            readable = true;
-                            std::string line;
-                            if (std::getline(in, line))
-                            {
-                                try
-                                {
-                                    pid = std::stoll(line);
-                                }
-                                catch (...)
-                                {
-                                    pid = 0;
-                                }
-                            }
-                        }
-                    }
-                    if (!readable
-                        || (pid > 0 && cg::util::platform::process_alive(pid)))
-                    {
-                        continue;
-                    }
-                    std::error_code tec;
-                    const auto stamp = fs::last_write_time(item.path(), tec);
-                    if (!tec && now - stamp > DIGEST_FLUSH_LOCK_STALE)
-                    {
-                        cg::util::platform::remove_file(item.path());
-                    }
-                    continue;
-                }
-                std::chrono::seconds limit{0};
-                if (name.starts_with("claimed-"))
-                {
-                    limit = DIGEST_CLAIMED_MAX_AGE;
-                }
-                else if (name.starts_with(DIGEST_FLUSHED_PREFIX))
-                {
-                    // 投递标记比 claimed 活得久（24h 滑窗计数），但仍要
-                    // 老化：持续无投递的目录不该背着历史标记无限增长。
-                    limit = DIGEST_ENTRY_MAX_AGE;
-                }
-                else if (
-                    name.starts_with("pending-") && name.ends_with(".json"))
-                {
-                    limit = DIGEST_ENTRY_MAX_AGE;
-                }
-                else if (name.ends_with(".tmp"))
-                {
-                    limit = DIGEST_CLAIMED_MAX_AGE;
-                }
-                else
-                {
-                    continue;
-                }
-                std::error_code tec;
-                const auto      stamp = fs::last_write_time(item.path(), tec);
-                if (tec)
-                {
-                    continue;
-                }
-                if (now - stamp > limit)
-                {
-                    cg::util::platform::remove_file(item.path());
-                }
-            }
-        }
 
         /**
          * @brief 一条消费者标签：`file:line name`（名字中间省略保留套件）。
@@ -5980,7 +5517,7 @@ export namespace cg::cli
         /**
          * @brief 一个认领组的结论：符号级优先，定位失败退回文件级。
          *
-         * @internal 只在批次收敛后调用（最新 db）；journal 从不缓存编辑时的
+         * @internal 只在批次收敛后调用（最新 db）；钩子库从不缓存编辑时的
          * 影响面数字。符号级查询超时/失败也仍生成一行（note），消费掉该组，
          * 避免同一个文件被永久重试。
          */
@@ -6301,11 +5838,11 @@ export namespace cg::cli
          * @brief 延迟收敛的触发探针：队列已收敛但派发数据滞后时派生一次
          *        detach 的 `ccg update --drain`（其尾部跑收敛批）。
          *
-         * @internal 独立于 hook_digest_flush：digest journal 目录不存在时 flush
-         * 在入口就静默返回，而派发收敛的触发绝不能依赖 journal 目录是否曾经有
-         * 过 PostToolUse 事件。活租约在场（正在跑的 update/drain）即静默返回
-         * ——持有者无论如何会覆盖；重复派生至多浪费一次毫秒级的空转
-         * （claim_update 失败即退出 0）。所有失败路径静默（探针绝不阻塞会话）。
+         * @internal 独立于钩子摘要的冲刷：钩子库文件不存在时冲刷在入口就
+         * 静默返回，而派发收敛的触发绝不能依赖钩子库里是否曾经有过记录。
+         * 活租约在场（正在跑的 update/drain）即静默返回——持有者无论如何会
+         * 覆盖；重复派生至多浪费一次毫秒级的空转（claim_update 失败即退出
+         * 0）。所有失败路径静默（探针绝不阻塞会话）。
          */
         inline void maybe_detach_dispatch_drain(const LayoutChoice& choice)
         {
@@ -6316,6 +5853,16 @@ export namespace cg::cli
                 {
                     return;
                 }
+                // 协调事件的老化（7 天/万行）挂在活租约判断之后：有活租约时
+                // 老化下一轮再来。它在每次用户输入与会话开始都会走到，本来
+                // 就要开主库；无人值守的长会话里没有用户输入，这张表要到下
+                // 一次输入或会话开始才老化。复用本条探测连接，空扫描微秒级；
+                // 失败静默。
+                (void)probe.coord_events_age(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::hours{24 * 7})
+                        .count(),
+                    10'000);
                 const std::int64_t parsed =
                     cg::util::parse_bounded(probe.meta("dispatch_stale"), 0);
                 if (parsed <= 0)
@@ -6338,48 +5885,167 @@ export namespace cg::cli
         }
 
         /**
-         * @brief 积压 flush：认领 journal、基于最新库重算、组装一条结论。
+         * @brief 旧版积压目录还在就整个删掉：一个文件都不读，删不掉就留着
+         *        下次再试。只在冲刷入口做。
+         *
+         * @internal 升级那一刻还没汇报的旧记录就此丢弃，只丢不重：带"还没
+         *           进队列"标记的那些编辑要靠下一次编辑同一个文件或手动
+         *           跑一次更新补上。
+         */
+        inline void remove_legacy_digest_dir(const std::string& db)
+        {
+            std::error_code ec;
+            const fs::path  legacy = layout::legacy_digest_dir_for(db);
+            if (fs::exists(legacy, ec) && !ec)
+            {
+                std::error_code removed;
+                (void)fs::remove_all(legacy, removed);
+            }
+        }
+
+        /**
+         * @brief 让路判定：一分钟内最新的认领者不是自己、且它的进程还活着
+         *        就让路（"取不到消费者锁就立刻返回"的等价物）。
+         *
+         * @internal 进程探活只在冲刷入口做，认领事务里只复查"入口时有没
+         *           有没见过的别人的认领"。记号里解析不出进程号时不让路
+         *           （无信息不让路）；进程号被别的进程重用时最多让路一
+         *           分钟（时间窗兜住）。钩子库读不出认领者时按让路处理。
+         * @return true = 让路（本轮静默）。
+         */
+        [[nodiscard]]
+        inline auto digest_should_yield(
+            cg::db::hookjournal::Journal&          journal,
+            const cg::db::hookjournal::EntryState& entry,
+            std::int64_t                           now_ms) -> bool
+        {
+            if (entry.recent_claims == 0)
+            {
+                return false;
+            }
+            const auto claimant = journal.recent_claimant(
+                now_ms - cg::db::hookjournal::claim_window_ms);
+            if (!claimant)
+            {
+                return true;
+            }
+            if (!claimant->has_value())
+            {
+                return false;
+            }
+            const std::int64_t pid =
+                cg::db::hookjournal::claimant_pid(**claimant);
+            return pid > 0 && pid != cg::util::platform::current_pid()
+                   && cg::util::platform::process_alive(pid);
+        }
+
+        /**
+         * @brief 队列没收敛的这一轮：把上限之内带"还没进队列"标记的路径并
+         *        入主库队列，入队成功才清标记；轮询模式另外脱离派生一次
+         *        排空。
+         *
+         * @internal 与主库之间没有跨库的事务。入队成功而标记没清，下一轮
+         *           会再入一次队（按主键去重，无害）随后清标记；入队失败则
+         *           标记照旧，行留到下一轮重试。立即派生：不等待、不终止，
+         *           后台更新自己跑完。
+         */
+        inline void digest_merge_flagged(
+            const LayoutChoice&                    choice,
+            cg::db::hookjournal::Journal&          journal,
+            const cg::db::hookjournal::EntryState& entry,
+            FlushMode                              mode)
+        {
+            if (entry.flagged > 0)
+            {
+                const auto paths = journal.drain_paths(entry.upper_bound);
+                if (paths.has_value() && !paths->empty())
+                {
+                    try
+                    {
+                        cg::db::GraphStore store{choice.db, 300};
+                        store.enqueue_pending(*paths);
+                        (void)journal.clear_flags(
+                            entry.upper_bound,
+                            entry.epoch);
+                    }
+                    catch (const std::exception&)
+                    {
+                    }
+                }
+            }
+            if (mode == FlushMode::Poll)
+            {
+                std::vector<std::string> args{
+                    "update",
+                    "--drain",
+                    "--json",
+                    "-o",
+                    choice.root,
+                    "--config",
+                    choice.config};
+                (void)run_child_json_timed(args, std::chrono::milliseconds{0});
+            }
+        }
+
+        /**
+         * @brief 积压 flush：认领钩子库里的记录、基于最新库重算、组装一条
+         *        结论。
          *
          * @param shared 调用方已有的查询会话（posttooluse 传入，全处理器共用一
          *               次开库）；空则认领成功后自开一份。
          *
-         * @return nullopt = 静默返回（调用方必须零 stdout）。以下情形静默：
-         * 目录不存在、取不到消费者锁、仍有活租约、队列尚未收敛、没有积压。
+         * @return 注入的文本；nullopt = 静默返回（调用方必须零 stdout）。以下
+         *         情形静默：钩子库文件不存在、库打不开或结构不符、没有待处
+         *         理的记录、一分钟内有别人的认领且认领者进程还活着、仍有活
+         *         租约、队列尚未收敛。钩子库的任何失败都不向标准错误打印。
+         *         已认领的行在发出后由 digest_flush_done 删除。
          *
-         * @internal 步骤严格有序：取锁 → 快照 → 活租约即退出 → 读 journal →
-         * 队列未收敛则合并 need_drain 并（Poll）派生一次 drain 后退出 → 按 FIFO
-         * 认领至多 DIGEST_MAX_FILES 组（原子改名，恰好一个消费者赢）→ 在截止
-         * 前计算 → 去重 → 组装。认领先于发送，claimed 残留永不回读，只老化
-         * 删除：需求 3 的"绝不重复注入"优先于"绝不丢失"。
+         * @internal 步骤严格有序：旧目录在就删 → 探测库文件 → 入口取五个数
+         * → 没有待处理就返回（有已认领的行时顺手老化）→ 让路判定（进程探
+         * 活只在这一步做）→ 快照 → 活租约即退出 → 队列未收敛或上限之内有
+         * 没进队列的行：入队、清标记、（Poll）派生一次 drain 后退出 → 认领
+         * 事务取上限之内最早的至多 DIGEST_MAX_FILES 组 → 在截止前计算，没
+         * 算到的组放回 → 去重 → 组装。认领先于发送；认领后崩溃的行一小时
+         * 后老化，绝不重放："绝不重复注入"优先于"绝不丢失"。没有待处理与
+         * 让路两条分支全程不开主库。
          */
         [[nodiscard]]
         inline auto hook_digest_flush(
             const LayoutChoice& choice,
             FlushMode           mode,
             std::size_t         budget,
-            HookQueryDb* shared = nullptr) -> std::optional<DigestFlushResult>
+            HookQueryDb*        shared = nullptr) -> std::optional<std::string>
         {
             try
             {
-                const fs::path  dir = digest_dir_for(choice.db);
-                std::error_code ec;
-                if (!fs::is_directory(dir, ec) || ec)
+                remove_legacy_digest_dir(choice.db);
+                const std::string hook_db = layout::hook_db_for(choice.db);
+                std::error_code   ec;
+                if (!fs::is_regular_file(hook_db, ec) || ec)
                 {
                     return std::nullopt;
                 }
-                cg::util::platform::FileLock lock =
-                    cg::util::platform::try_acquire_file_lock(
-                        dir / "flush.lock",
-                        std::format(
-                            "pid:{}:t{}",
-                            cg::util::platform::current_pid(),
-                            std::chrono::steady_clock::now()
-                                .time_since_epoch()
-                                .count()),
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            DIGEST_FLUSH_LOCK_STALE)
-                            .count());
-                if (!lock.held())
+                auto journal =
+                    cg::db::hookjournal::Journal::open_for_read(hook_db);
+                if (!journal)
+                {
+                    return std::nullopt;
+                }
+                const std::int64_t now_ms = cg::util::cstd::epoch_ms();
+                const auto         entry = journal->entry(now_ms);
+                if (!entry)
+                {
+                    return std::nullopt;
+                }
+                if (entry->pending == 0)
+                {
+                    if (entry->claimed > 0)
+                    {
+                        (void)journal->age(now_ms);
+                    }
+                    return std::nullopt;
+                }
+                if (digest_should_yield(*journal, *entry, now_ms))
                 {
                     return std::nullopt;
                 }
@@ -6389,15 +6055,6 @@ export namespace cg::cli
                 {
                     cg::db::GraphStore probe{choice.db, FAST_PROBE_BUSY_MS};
                     snapshot = probe.claim_snapshot();
-                    // coord_events 老化（7 天/万行）：挂在 digest 老化同一点
-                    // （flush 是 PostToolUse/UPS/SessionStart 共用的低频收
-                    // 口，且必在无活租约时到达）；复用本条 probe 连接，
-                    // DELETE 空扫描微秒级。失败静默——老化下一轮再来。
-                    (void)probe.coord_events_age(
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::hours{24 * 7})
-                            .count(),
-                        10'000);
                 }
                 catch (const std::exception&)
                 {
@@ -6405,133 +6062,45 @@ export namespace cg::cli
                 }
                 if (snapshot->live)
                 {
-                    return std::nullopt; // 需求 5：仍在跑则静默
+                    return std::nullopt; // 仍在跑则静默
                 }
-
-                digest_age_cleanup(dir);
-                std::vector<DigestGroup> groups = load_digest_groups(dir);
-                std::vector<std::string> drain_paths;
-                for (const DigestGroup& group : groups)
-                {
-                    if (group.need_drain)
-                    {
-                        drain_paths.push_back(group.norm);
-                    }
-                }
-                if (!snapshot->pending.empty() || !drain_paths.empty())
+                if (!snapshot->pending.empty() || entry->flagged > 0)
                 {
                     // 队列还没被任何更新者收敛：本轮不注入，先让它变干净。
-                    // need_drain 的路径以幂等 INSERT 合并进 pending_updates；
-                    // 失败就留到下一次（journal 仍在）。
-                    if (!drain_paths.empty())
-                    {
-                        try
-                        {
-                            cg::db::GraphStore store{choice.db, 300};
-                            store.enqueue_pending(drain_paths);
-                            // 合并成功才清脏标记：否则下一轮会永远重复"合并
-                            // 但不报告"，结论永远出不来。
-                            clear_need_drain(groups);
-                        }
-                        catch (const std::exception&)
-                        {
-                        }
-                    }
-                    if (mode == FlushMode::Poll)
-                    {
-                        // 立即 detach：不等待、不 kill，后台 update 自己跑完。
-                        std::vector<std::string> args{
-                            "update",
-                            "--drain",
-                            "--json",
-                            "-o",
-                            choice.root,
-                            "--config",
-                            choice.config};
-                        (void)run_child_json_timed(
-                            args,
-                            std::chrono::milliseconds{0});
-                    }
-                    return std::nullopt;
-                }
-                if (groups.empty())
-                {
+                    digest_merge_flagged(choice, *journal, *entry, mode);
                     return std::nullopt;
                 }
 
-                // FIFO：最早进入积压的组先汇报，保证最终收敛。
-                std::ranges::sort(
-                    groups,
-                    [](const DigestGroup& a, const DigestGroup& b)
-                    { return a.first_ts < b.first_ts; });
-
-                struct Selected
-                {
-                    DigestGroup group;
-                    std::vector<std::pair<fs::path, fs::path>>
-                        files; // orig -> claimed
-                };
-                std::vector<Selected> selected;
-                std::vector<fs::path> claimed_paths;
-                const std::size_t     take =
-                    std::min(groups.size(), DIGEST_MAX_FILES);
-                std::uint64_t ticks =
-                    static_cast<std::uint64_t>(std::chrono::steady_clock::now()
-                                                   .time_since_epoch()
-                                                   .count());
-                for (std::size_t i = 0; i < take; ++i)
-                {
-                    Selected pick;
-                    pick.group = groups[i];
-                    bool ok = true;
-                    for (const fs::path& source : pick.group.files)
-                    {
-                        const fs::path target =
-                            dir
-                            / std::format(
-                                "claimed-{}-{}-{}",
-                                cg::util::platform::current_pid(),
-                                ticks++,
-                                source.filename().string());
-                        std::error_code rec;
-                        fs::rename(source, target, rec);
-                        if (rec)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        pick.files.emplace_back(source, target);
-                    }
-                    if (!ok)
-                    {
-                        // 有一个没抢到：把已改名的放回
-                        // pending，整组留给下一轮。
-                        for (auto& [source, target] : pick.files)
-                        {
-                            std::error_code rec;
-                            fs::rename(target, source, rec);
-                        }
-                        continue;
-                    }
-                    for (const auto& entry : pick.files)
-                    {
-                        claimed_paths.push_back(entry.second);
-                    }
-                    selected.push_back(std::move(pick));
-                }
-                if (selected.empty())
+                // 认领事务：老化、核对库代号、复查入口时没见过的别人的认
+                // 领、数总组数、认领上限之内最早的至多八组并读回。先后由
+                // 组内最小编号决定；复查到就回滚、本轮让路。
+                auto claimed = journal->claim(
+                    *entry,
+                    cg::db::hookjournal::claimant_token(),
+                    now_ms,
+                    DIGEST_MAX_FILES);
+                if (!claimed || claimed->groups.empty())
                 {
                     return std::nullopt;
                 }
+                // 测试注入（生产零开销：无环境变量即什么都不做）：认领事
+                // 务提交之后、第一组结论计算之前硬崩——"认领后、发出前崩溃
+                // 不重复注入"的精确现场。
+                if (cg::util::cstd::get_env("CCG_TEST_CRASH_AFTER_DIGEST_CLAIM")
+                        .has_value())
+                {
+                    std::abort();
+                }
 
-                std::size_t omitted = groups.size() - selected.size();
-                const auto  impact_margin = mode == FlushMode::Poll
-                                                ? DIGEST_IMPACT_TIMEOUT_UPS
-                                                : DIGEST_IMPACT_TIMEOUT_PTU;
-                const auto  deadline = mode == FlushMode::Poll
-                                           ? DIGEST_UPS_DEADLINE
-                                           : DIGEST_PTU_DEADLINE;
-                const auto  started =
+                std::size_t omitted =
+                    claimed->total_groups - claimed->groups.size();
+                const auto impact_margin = mode == FlushMode::Poll
+                                               ? DIGEST_IMPACT_TIMEOUT_UPS
+                                               : DIGEST_IMPACT_TIMEOUT_PTU;
+                const auto deadline = mode == FlushMode::Poll
+                                          ? DIGEST_UPS_DEADLINE
+                                          : DIGEST_PTU_DEADLINE;
+                const auto started =
                     cg::util::platform::process_elapsed_since_creation();
                 // 结论计算共用调用方的查询会话（无则自开）；一次开库服务全组。
                 HookQueryDb own;
@@ -6542,35 +6111,42 @@ export namespace cg::cli
                 HookQueryDb& db = shared != nullptr ? *shared : own;
 
                 std::vector<DigestRow> rows;
-                for (std::size_t i = 0; i < selected.size(); ++i)
+                std::size_t            computed = 0;
+                for (; computed < claimed->groups.size(); ++computed)
                 {
                     if (cg::util::platform::process_elapsed_since_creation()
                             - started
                         >= deadline)
                     {
-                        // 截止：本组与其余已认领组改名回 pending，下一轮再报。
-                        for (std::size_t j = i; j < selected.size(); ++j)
-                        {
-                            for (auto& [source, target] : selected[j].files)
-                            {
-                                const fs::path back =
-                                    dir
-                                    / std::format(
-                                        "pending-{}-{}-{}",
-                                        cg::util::platform::current_pid(),
-                                        ticks++,
-                                        source.filename().string());
-                                std::error_code rec;
-                                fs::rename(target, back, rec);
-                            }
-                        }
-                        omitted += selected.size() - i;
                         break;
                     }
-                    rows.push_back(compute_digest_row(
-                        selected[i].group,
-                        db,
-                        impact_margin));
+                    const cg::db::hookjournal::Group& got =
+                        claimed->groups[computed];
+                    DigestGroup group;
+                    group.display = got.path;
+                    group.norm = got.norm;
+                    group.span.have_line = got.span.have_line;
+                    group.span.line = static_cast<std::size_t>(got.span.line);
+                    group.span.lines =
+                        static_cast<std::size_t>(got.span.nlines);
+                    group.span.comment_only = got.span.comment_only;
+                    rows.push_back(
+                        compute_digest_row(group, db, impact_margin));
+                }
+                if (computed < claimed->groups.size())
+                {
+                    // 截止：没算到的组（连同触发截止的这一组）放回待处
+                    // 理，下一轮再报。
+                    std::vector<std::string> rest;
+                    for (std::size_t j = computed; j < claimed->groups.size();
+                         ++j)
+                    {
+                        rest.push_back(claimed->groups[j].norm);
+                    }
+                    (void)journal->release(
+                        cg::db::hookjournal::claimant_token(),
+                        rest);
+                    omitted += claimed->groups.size() - computed;
                 }
 
                 auto [final_rows, duplicates] =
@@ -6594,14 +6170,7 @@ export namespace cg::cli
                         return a.path_display < b.path_display;
                     });
 
-                DigestFlushResult result;
-                result.text = assemble_digest(final_rows, omitted, budget);
-                result.claimed = std::move(claimed_paths);
-                if (result.text.empty())
-                {
-                    return result;
-                }
-                return result;
+                return assemble_digest(final_rows, omitted, budget);
             }
             catch (const std::exception&)
             {
@@ -6609,13 +6178,23 @@ export namespace cg::cli
             }
         }
 
-        /** @brief 发送完成后的清理：删除已认领文件（失败静默，只老化兜底）。 */
-        inline void digest_flush_done(const DigestFlushResult& result)
+        /**
+         * @brief 发送完成后的清理：删掉自己认领的全部行（重新开一次钩子
+         *        库）。
+         *
+         * @internal 失败静默：残留的已认领行一小时后老化，绝不重放；结论
+         *           已经发出一次，只丢不重。
+         */
+        inline void digest_flush_done(const LayoutChoice& choice)
         {
-            for (const fs::path& file : result.claimed)
+            auto journal = cg::db::hookjournal::Journal::open_for_read(
+                layout::hook_db_for(choice.db));
+            if (!journal)
             {
-                cg::util::platform::remove_file(file);
+                return;
             }
+            (void)journal->delete_claimed(
+                cg::db::hookjournal::claimant_token());
         }
 
         /**
@@ -6649,12 +6228,42 @@ export namespace cg::cli
         }
 
         /**
-         * @brief PostToolUse 的快速标脏：有活租约时只把文件入队并写一条
-         *        journal，立即收工。
+         * @brief 快速路径的一次编辑记进钩子库（写一条记录，自带开库）。
+         *
+         * @internal 展示路径或规范化路径为空时不写；钩子库不可写、坏了、
+         *           被别的进程占着，一律静默放弃（钩子库单元带回结果分类，
+         *           绝不抛出）：摘要只是汇报，索引入队可能已经成功。写入时
+         *           刻取当下，老化以它为准。
+         */
+        inline void append_digest_entry(
+            const std::string& db,
+            const std::string& file,
+            const std::string& norm,
+            const EditSpan&    span,
+            bool               need_queue)
+        {
+            (void)cg::db::hookjournal::append_entry(
+                layout::hook_db_for(db),
+                cg::db::hookjournal::EntryInput{
+                    .norm = norm,
+                    .path = file,
+                    .span =
+                        {span.have_line,
+                         static_cast<std::int64_t>(span.line),
+                         static_cast<std::int64_t>(span.lines),
+                         span.comment_only},
+                    .need_queue = need_queue,
+                    .written_ms = cg::util::cstd::epoch_ms()});
+        }
+
+        /**
+         * @brief PostToolUse 的快速标脏：有活租约时只把文件入队并往钩子库
+         *        写一条记录，立即收工。
          *
          * @internal 先用一次短超时的只读快照问"批次是否在跑"。SQLite 单写者
          * + 引擎整批单事务意味着批次期间 INSERT 会一直等到 busy_timeout；把
-         * 连接压到 150ms，失败就写 need_drain 旁路，绝不阻塞会话。
+         * 连接压到 150ms，入队失败就把那条记录标成"还没进队列"，绝不阻塞
+         * 会话。
          * 入队之前先过文件级门（干活前先查语料面，而不是 update 跑完之后
          * 才发现文件不在库里白跑一遍）：库定位按会话 cwd 布局发现，跨仓库
          * 工作时被编辑文件可能根本不属于这个库（某废弃库实例积压 120 行
@@ -6667,7 +6276,7 @@ export namespace cg::cli
          *         且探测成功，走常规 update 路径。探测失败（打不开/读不了：
          *         可能正撞上长写者，也可能库损坏）时宁可诚实标脏也不赌
          *         "没有活租约"去派生一次可能长达 9 秒的 update——同样返回
-         *         true（need_drain 会在无活租约时合并并 drain）。
+         *         true（带标记的记录会在无活租约时并入队列并排空）。
          */
         [[nodiscard]]
         auto pt_fast_dirty(
@@ -6729,14 +6338,7 @@ export namespace cg::cli
                             queued = false; // 绝不谎称已入队
                         }
                     }
-                    write_digest_entry(
-                        db,
-                        DigestEntry{
-                            file,
-                            norm,
-                            span,
-                            !queued,
-                            cg::util::cstd::epoch_ms()});
+                    append_digest_entry(db, file, norm, span, !queued);
                     return true;
                 }
             }
@@ -6746,14 +6348,7 @@ export namespace cg::cli
             }
             if (probe_failed)
             {
-                write_digest_entry(
-                    db,
-                    DigestEntry{
-                        file,
-                        norm,
-                        span,
-                        true,
-                        cg::util::cstd::epoch_ms()});
+                append_digest_entry(db, file, norm, span, true);
                 return true;
             }
             return false;
@@ -7237,16 +6832,15 @@ export namespace cg::cli
         };
 
         /**
-         * @brief 读 stdin 事件、过工具白名单与文件放行，解析编辑信息。
+         * @brief 读一次搜索后钩子的标准输入并解析成文档。
          *
-         * @internal 每个拒绝路径都返回空——处理器静默退出 0。语料文件
-         *           与项目文件都放行：前者走符号影响面注入，后者只入队触
-         *           发重采集联动——项目文件的编辑改的是语料来源（TU 清
-         *           单/包含路径），不在库里产生任何符号；其余一切（配置、
-         *           文档、脚本、锁文件）照旧静默。
+         * @internal 处理器只读一次标准输入：先按文档判要不要走记录分支（搜
+         *           索类工具跑完之后补送晚到的正则结果），不走才交给编辑流
+         *           程的事件解析。非管道、读不到或解析失败按空，处理器静默
+         *           退出 0。
          */
         [[nodiscard]]
-        auto ptu_parse_event(const Invocation& inv) -> std::optional<PtuEvent>
+        auto ptu_read_event() -> std::optional<json::Document>
         {
             if (!cg::util::platform::stdin_is_piped())
             {
@@ -7255,16 +6849,38 @@ export namespace cg::cli
             const std::string input(
                 std::istreambuf_iterator<char>{std::cin},
                 {});
-            const json::Document doc = json::Document::parse(input);
-            const auto           root = doc.root();
-            const auto           tool = root.get("tool_name");
+            try
+            {
+                return json::Document::parse(input);
+            }
+            catch (const std::exception&)
+            {
+                return std::nullopt;
+            }
+        }
+
+        /**
+         * @brief 过工具白名单与文件放行，从已解析的事件文档里解析编辑信息。
+         *
+         * @internal 每个拒绝路径都返回空——处理器静默退出 0。语料文件
+         *           与项目文件都放行：前者走符号影响面注入，后者只入队触
+         *           发重采集联动——项目文件的编辑改的是语料来源（TU 清
+         *           单/包含路径），不在库里产生任何符号；其余一切（配置、
+         *           文档、脚本、锁文件）照旧静默。
+         */
+        [[nodiscard]]
+        auto ptu_parse_event(const Invocation& inv, const json::Document& doc)
+            -> std::optional<PtuEvent>
+        {
+            const auto root = doc.root();
+            const auto tool = root.get("tool_name");
             if (!tool.has_value() || !tool->is_string())
             {
                 return std::nullopt;
             }
             const auto tool_name = tool->as_string();
-            // 工具名白名单与 HOOK_SPECS 的 matcher 镜像。Update 载荷
-            // 同为 file_path。
+            // 工具名白名单与搜索后条目匹配器里的编辑工具那一段镜像（四种
+            // 搜索工具走记录分支，进不了这里）。Update 载荷同为 file_path。
             if (!tool_name.has_value()
                 || (*tool_name != "Edit" && *tool_name != "Write"
                     && *tool_name != "MultiEdit" && *tool_name != "Update"))
@@ -7312,25 +6928,25 @@ export namespace cg::cli
         /** @brief 编辑折入库一轮的全部会话态（快速标脏命中则整轮不存在）。 */
         struct PtuSession
         {
-            HookQueryDb                      qdb;
-            std::optional<DigestFlushResult> digest;
-            PtPreLocate                      pre;
-            std::string                      stale_note;
-            std::string                      refresh_state;
-            bool                             update_queued = false;
-            bool                             update_background = false;
-            bool                             update_started = true;
-            bool                             update_fallback_queued = false;
+            HookQueryDb                qdb;
+            std::optional<std::string> digest;
+            PtPreLocate                pre;
+            std::string                stale_note;
+            std::string                refresh_state;
+            bool                       update_queued = false;
+            bool                       update_background = false;
+            bool                       update_started = true;
+            bool                       update_fallback_queued = false;
         };
 
         /**
          * @brief 编辑折入库：快速标脏、进程内查询会话、积压汇报、纯注释
          *        预定位与 update 派生。
          *
-         * @internal 快速标脏命中（活租约在场就只入队写 journal 立即收工；
-         *           探测失败宁可诚实标脏也不赌一次长 update）返回空——处
-         *           理器静默退出 0。本次处理器的全部查询共用一条进程内会
-         *           话；update 子进程保持独立形态（写锁隔离 + 超时撒手）。
+         * @internal 快速标脏命中（活租约在场就只入队、往钩子库写一条记录，
+         *           立即收工；探测失败宁可诚实标脏也不赌一次长 update）返回
+         *           空——处理器静默退出 0。本次处理器的全部查询共用一条进程
+         *           内会话；update 子进程保持独立形态（写锁隔离 + 超时撒手）。
          */
         [[nodiscard]]
         auto ptu_fold_edit_into_library(
@@ -7382,11 +6998,12 @@ export namespace cg::cli
         /** @brief 注入发送状态（排队后缀与积压摘要拼装所需）。 */
         struct PtuEmitState
         {
-            bool                             update_started = false;
-            bool                             update_queued = false;
-            bool                             update_background = false;
-            bool                             project_file = false;
-            std::optional<DigestFlushResult> digest;
+            bool                       update_started = false;
+            bool                       update_queued = false;
+            bool                       update_background = false;
+            bool                       project_file = false;
+            const LayoutChoice*        choice = nullptr;
+            std::optional<std::string> digest;
         };
 
         /**
@@ -7395,8 +7012,9 @@ export namespace cg::cli
          *
          * @internal 排队状态是校验事实，不是影响面数据；压到行尾，避免挤
          *           占开头最需要被读到的符号与计数。先认领、后发送、再删
-         *           除：到这里注入已写出，claimed 文件才可以消失。发送前
-         *           崩溃只会丢一轮，绝不重复。
+         *           除：到这里注入已写出，已认领的记录才可以删掉。发送前
+         *           崩溃只会丢一轮，绝不重复。choice 只在带积压摘要时用到
+         *           （摘要只能从这次编辑定位到的库里认领来）。
          */
         void ptu_emit_context_line(const PtuEmitState& st, std::string text)
         {
@@ -7407,7 +7025,7 @@ export namespace cg::cli
                     std::format("{}；影响面基于编辑前索引（更新排队）", text);
             }
             const std::size_t digest_len =
-                st.digest.has_value() ? st.digest->text.size() : 0;
+                st.digest.has_value() ? st.digest->size() : 0;
             const std::size_t normal_max =
                 POST_TOOL_CONTEXT_BUDGET > digest_len + (st.digest ? 1 : 0)
                     ? POST_TOOL_CONTEXT_BUDGET - digest_len
@@ -7417,7 +7035,7 @@ export namespace cg::cli
             if (st.digest.has_value())
             {
                 context = std::format("{}\n", context);
-                context += st.digest->text;
+                context += *st.digest;
             }
             if (context.size() > POST_TOOL_CONTEXT_BUDGET)
             {
@@ -7426,7 +7044,7 @@ export namespace cg::cli
             emit_hook_context("PostToolUse", context);
             if (st.digest.has_value())
             {
-                digest_flush_done(*st.digest);
+                digest_flush_done(*st.choice);
             }
         }
 
@@ -8040,12 +7658,43 @@ export namespace cg::cli
          * --depth 1`——整文件种子集与传递扇出正是旧文本 CRITICAL 噪音的主因。
          * 纯注释/空白编辑会显式标注“符号契约未变”。未被本库跟踪的文件无言
          * 可发。
+         *
+         * 搜索类工具（Grep、Bash、PowerShell、Search）跑完之后也走这里（成
+         * 功与失败两个事件）：它们的负载没有编辑，只去钩子库看一眼有没有晚
+         * 到的正则结果，有就认领、注入，没有就直接返回，不捎带摘要。
          */
         auto hook_posttooluse(const Invocation& inv) -> int
         {
             try
             {
-                const std::optional<PtuEvent> ev = ptu_parse_event(inv);
+                const auto doc = ptu_read_event();
+                if (!doc.has_value())
+                {
+                    return 0;
+                }
+                const auto root = doc->root();
+                const auto branch = lookup::record_branch_of(root);
+                if (branch != lookup::RecordBranch::none)
+                {
+                    const std::string key = member_string(root, "tool_use_id");
+                    if (key.empty())
+                    {
+                        return 0;
+                    }
+                    const auto choice = hook_resolved_db(inv);
+                    if (choice.has_value())
+                    {
+                        lookup::deliver(
+                            *choice,
+                            key,
+                            lookup::envelope_event_of(branch),
+                            lookup::worker_budget() - PTU_QUERY_MARGIN,
+                            hook_remaining_budget(),
+                            emit_hook_context);
+                    }
+                    return 0;
+                }
+                const std::optional<PtuEvent> ev = ptu_parse_event(inv, *doc);
                 if (!ev.has_value())
                 {
                     return 0;
@@ -8097,6 +7746,7 @@ export namespace cg::cli
                     .update_queued = session->update_queued,
                     .update_background = session->update_background,
                     .project_file = ev->project_file,
+                    .choice = &*ev->choice,
                     .digest = std::move(session->digest)};
 
                 if (ev->project_file)
@@ -8222,19 +7872,20 @@ export namespace cg::cli
                 }
                 const auto digest =
                     hook_digest_flush(*choice, FlushMode::Poll, DIGEST_BUDGET);
-                if (!digest.has_value() || digest->text.empty())
+                if (!digest.has_value() || digest->empty())
                 {
                     // 收敛时机：用户下一次输入前，若快速批留下了未收敛的
                     // 派发滞后（队列已空、无活租约），后台派生一次 --drain。
-                    // flush 没汇报结论不代表库干净——journal 目录可以不存在。
+                    // flush 没汇报结论不代表库干净——钩子库里可以一条记录
+                    // 都没有。
                     maybe_detach_dispatch_drain(*choice);
                     return 0; // 静默路径：零 stdout（exit 0
                               // 的文本也会进上下文）
                 }
                 // 诊断只许写 stderr：UserPromptSubmit 的 stdout 会被宿主当作
                 // 上下文注入，任何调试打印都会变成垃圾。
-                emit_hook_context("UserPromptSubmit", digest->text);
-                digest_flush_done(*digest);
+                emit_hook_context("UserPromptSubmit", *digest);
+                digest_flush_done(*choice);
                 maybe_detach_dispatch_drain(*choice);
                 return 0;
             }
@@ -8442,7 +8093,7 @@ export namespace cg::cli
                 }
                 // 兜底通道：只清崩溃/会话结束残留，不承担实时性；预算服从既有
                 // 600B（状态与场景映射两行之后剩下的字节）。
-                std::optional<DigestFlushResult> digest;
+                std::optional<std::string> digest;
                 if (status.size() + 1 < SESSION_START_CONTEXT_BUDGET)
                 {
                     digest = hook_digest_flush(
@@ -8454,7 +8105,7 @@ export namespace cg::cli
                 if (digest.has_value())
                 {
                     context = std::format("{}\n", context);
-                    context += digest->text;
+                    context += *digest;
                 }
                 if (context.size() > SESSION_START_CONTEXT_BUDGET)
                 {
@@ -8464,7 +8115,7 @@ export namespace cg::cli
                 emit_hook_context("SessionStart", context);
                 if (digest.has_value())
                 {
-                    digest_flush_done(*digest);
+                    digest_flush_done(*choice);
                 }
                 // 会话开始的收敛时机与 UserPromptSubmit 同理（上个会话遗留的
                 // 快速批滞后在会话开始即后台收敛）。
@@ -8502,9 +8153,6 @@ export namespace cg::cli
             return text.size() > PTU_INJECTION_BUDGET;
         }
 
-        /** @brief 各查询阶段前给截止探针留的余量（毫秒）。 */
-        inline constexpr auto PTU_QUERY_MARGIN = std::chrono::milliseconds{800};
-
         /** @brief 交替拆分与多 pattern 合并的分支数上限（超限整体静默）。 */
         inline constexpr std::size_t PTU_ALTERNATION_MAX_BRANCHES = 8;
 
@@ -8535,31 +8183,6 @@ export namespace cg::cli
         inline constexpr bool PTU_REGEX_PARTIAL_DEFAULT_ENABLED = true;
 
         /**
-         * @brief 环境变量三态开关的取值："1" 为真、"0" 为假，未设置或
-         *        任何其它值（含空串、垃圾值）回落调用方给的默认值。
-         *
-         * @internal 每次调用都读环境变量，不做缓存：缓存由各开关函数
-         *           用函数局部 static 自己做，保证一个进程内只解析一次。
-         */
-        [[nodiscard]]
-        auto env_switch_enabled(const char* name, bool default_enabled) -> bool
-        {
-            const auto env = cg::util::cstd::get_env(name);
-            if (env.has_value())
-            {
-                if (*env == "1")
-                {
-                    return true;
-                }
-                if (*env == "0")
-                {
-                    return false;
-                }
-            }
-            return default_enabled;
-        }
-
-        /**
          * @brief PreToolUse 受限正则路径的运行期开关（环境变量
          *        CCG_PRETOOLUSE_REGEX）。
          *
@@ -8573,7 +8196,7 @@ export namespace cg::cli
         [[nodiscard]]
         auto pretooluse_regex_enabled() -> bool
         {
-            static const bool ENABLED = env_switch_enabled(
+            static const bool ENABLED = lookup::env_switch_enabled(
                 "CCG_PRETOOLUSE_REGEX",
                 PTU_REGEX_DEFAULT_ENABLED);
             return ENABLED;
@@ -8591,7 +8214,7 @@ export namespace cg::cli
         [[nodiscard]]
         auto pretooluse_regex_partial_enabled() -> bool
         {
-            static const bool ENABLED = env_switch_enabled(
+            static const bool ENABLED = lookup::env_switch_enabled(
                 "CCG_PRETOOLUSE_REGEX_PARTIAL",
                 PTU_REGEX_PARTIAL_DEFAULT_ENABLED);
             return ENABLED;
@@ -10418,9 +10041,10 @@ export namespace cg::cli
          * PostToolUse / UserPromptSubmit / SessionStart），agent 做完末轮
          * 编辑转纯查询或总结后，末批积压永不投递——而查询与读文件恰是
          * 那之后最高频的事件，本函数把它们变成第四个投递点。复用
-         * PostToolUse 同款 hook_digest_flush(Opportunistic)：journal 目录
-         * 不存在 / 锁竞争 / 活租约 / 队列未收敛 / 无积压全部零成本静默，
-         * 绝不派生子进程（drain 是 Poll 模式的行为）、绝不等待。
+         * PostToolUse 同款 hook_digest_flush(Opportunistic)：钩子库文件
+         * 不存在 / 别人正在认领 / 活租约 / 队列未收敛 / 无积压全部零成本
+         * 静默，绝不派生子进程（drain 是 Poll 模式的行为）、绝不等待。
+         * 投递之后往钩子库记一次投递（观测计数；钩子库不可写时静默放弃）。
          *
          * @param choice 已定位的库（调用方解析过的出口直接复用，零重复
          *               解析）；无库可用的出口不调本函数。
@@ -10437,18 +10061,20 @@ export namespace cg::cli
                 {
                     return 0;
                 }
-                const std::optional<DigestFlushResult> digest =
-                    hook_digest_flush(
-                        choice,
-                        FlushMode::Opportunistic,
-                        DIGEST_PTU_BUDGET);
+                const std::optional<std::string> digest = hook_digest_flush(
+                    choice,
+                    FlushMode::Opportunistic,
+                    DIGEST_PTU_BUDGET);
                 if (digest.has_value())
                 {
                     // 静默出口本无注入，digest 独占信封；发送后清理与
                     // PostToolUse 同序（先认领、后发送、再删除）。
-                    emit_hook_context("PreToolUse", digest->text);
-                    digest_flush_done(*digest);
-                    record_digest_delivery(choice.db, "pretooluse");
+                    emit_hook_context("PreToolUse", *digest);
+                    digest_flush_done(choice);
+                    (void)cg::db::hookjournal::record_delivery(
+                        layout::hook_db_for(choice.db),
+                        "pretooluse",
+                        cg::util::cstd::epoch_ms());
                 }
             }
             catch (const std::exception&)
@@ -10653,7 +10279,8 @@ export namespace cg::cli
 
         /**
          * @brief 多词并查（交替分支 / 多 pattern / 正则多名共用）：逐分支
-         *        装载、去重合并，按命中形态分流到既有或新渲染出口。
+         *        装载、去重合并，按命中形态分流到既有或新渲染出口，算出要
+         *        注入的文本，不发送。
          *
          * 单有效分支（其余分支零命中或噪声丢弃）退化为现行单链出口——
          * 信封与该分支单独查询逐字节相同；多有效分支走多词候选清单；合
@@ -10661,32 +10288,32 @@ export namespace cg::cli
          * digest），一切静默出口照常捎带。正则路径带来的未判定名字数不
          * 为零时，每个注入出口的末尾追加步数上限披露行。
          *
-         * @param inv             处理器调用现场（库定位用）。
+         * @param choice          已定位的库。
          * @param terms           有效分支 ident / 正则命中名（保序）。
          * @param display_pattern 首行披露用模式串（已 64B 显示截断）。
          * @param path_filter     路径过滤串（可空，锚定匹配口径同单链）。
          * @param term_unit       首行词口径措辞（"terms" / "names"）。
          * @param undetermined    正则路径因步数上限未判定的名字数；其余
          *                        路径为零，不追加披露行。
+         *
+         * @internal
+         * 每个静默出口带回空值，由调用方决定是捎带（原地路径）还是删票（工
+         * 作进程）；原地路径与工作进程调的是同一个函数。
          */
-        auto run_pretooluse_multi_lookup(
-            const Invocation&               inv,
+        [[nodiscard]]
+        auto render_multi_lookup(
+            const LayoutChoice&             choice,
             const std::vector<std::string>& terms,
             const std::string&              display_pattern,
             const std::string&              path_filter,
-            std::string_view                term_unit = "terms",
-            std::size_t                     undetermined = 0) -> int
+            std::string_view                term_unit,
+            std::size_t undetermined) -> std::optional<std::string>
         {
-            const auto choice = hook_resolved_db(inv);
-            if (!choice.has_value())
-            {
-                return 0;
-            }
             if (hook_deadline_reached(PTU_QUERY_MARGIN))
             {
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
-            cg::db::GraphStore store{choice->db, 300};
+            cg::db::GraphStore store{choice.db, 300};
             const std::string  note = render_undetermined_note(undetermined);
             // 逐 term 装载 + 预筛 + SymId 去重（保 term 顺序、同 term 内
             // 保装载序，重复命中归首个 term）；每 term 装载后查一次截止
@@ -10719,12 +10346,12 @@ export namespace cg::cli
                 per_term.push_back(std::move(briefs));
                 if (hook_deadline_reached(PTU_QUERY_MARGIN))
                 {
-                    return pretooluse_opportunistic_flush(*choice);
+                    return std::nullopt;
                 }
             }
             if (total == 0)
             {
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
             // 单有效 term：退化为该 term 的现行单链出口（信封字节一致）。
             // 零命中分支不计入、不披露（零命中静默哲学的自然延伸）。
@@ -10735,20 +10362,17 @@ export namespace cg::cli
                 if (hit.size() == 1)
                 {
                     const GeneratedRoots roots =
-                        collect_generated_roots(choice->config_dir);
+                        collect_generated_roots(choice.config_dir);
                     const auto facts =
                         collect_injection_facts(store, hit.front(), roots);
                     if (!facts.has_value())
                     {
-                        return pretooluse_opportunistic_flush(*choice);
+                        return std::nullopt;
                     }
-                    emit_hook_context(
-                        "PreToolUse",
-                        append_note_within_budget(
-                            render_injection_v71(*facts),
-                            note,
-                            PTU_INJECTION_BUDGET));
-                    return 0;
+                    return append_note_within_budget(
+                        render_injection_v71(*facts),
+                        note,
+                        PTU_INJECTION_BUDGET);
                 }
                 const std::size_t tail_sep = chain_separator_of(terms[t]);
                 const std::string bare_name =
@@ -10758,27 +10382,21 @@ export namespace cg::cli
                 const auto list = collect_candidate_list(store, bare_name, hit);
                 if (!list.has_value())
                 {
-                    return pretooluse_opportunistic_flush(*choice);
+                    return std::nullopt;
                 }
-                emit_hook_context(
-                    "PreToolUse",
-                    append_note_within_budget(
-                        render_candidate_list(*list),
-                        note,
-                        PTU_INJECTION_BUDGET));
-                return 0;
+                return append_note_within_budget(
+                    render_candidate_list(*list),
+                    note,
+                    PTU_INJECTION_BUDGET);
             }
             // 合计超上限：不列清单，只报计数披露行（有输出即注入出口，
             // 不捎带）。
             if (total > PTU_LOOKUP_HITS_MAX)
             {
-                emit_hook_context(
-                    "PreToolUse",
-                    append_note_within_budget(
-                        render_overmatch_disclosure(display_pattern, total),
-                        note,
-                        PTU_INJECTION_BUDGET));
-                return 0;
+                return append_note_within_budget(
+                    render_overmatch_disclosure(display_pattern, total),
+                    note,
+                    PTU_INJECTION_BUDGET);
             }
             // 多有效 term 且合计 ≤ 上限：多词候选清单。
             std::vector<MultiLookupEntry> entries;
@@ -10799,21 +10417,47 @@ export namespace cg::cli
             }
             const std::string terms_note =
                 std::format("{} {}", effective.size(), term_unit);
-            emit_hook_context(
-                "PreToolUse",
-                append_note_within_budget(
-                    render_multi_lookup_list(
-                        display_pattern,
-                        terms_note,
-                        entries),
-                    note,
-                    PTU_INJECTION_BUDGET));
+            return append_note_within_budget(
+                render_multi_lookup_list(display_pattern, terms_note, entries),
+                note,
+                PTU_INJECTION_BUDGET);
+        }
+
+        /**
+         * @brief 多词并查的原地形态：定位库、调 render_multi_lookup 算出
+         *        文本，有就发送、没有就捎带。参数含义同 render_multi_lookup。
+         */
+        auto run_pretooluse_multi_lookup(
+            const Invocation&               inv,
+            const std::vector<std::string>& terms,
+            const std::string&              display_pattern,
+            const std::string&              path_filter,
+            std::string_view                term_unit = "terms",
+            std::size_t                     undetermined = 0) -> int
+        {
+            const auto choice = hook_resolved_db(inv);
+            if (!choice.has_value())
+            {
+                return 0;
+            }
+            const auto text = render_multi_lookup(
+                *choice,
+                terms,
+                display_pattern,
+                path_filter,
+                term_unit,
+                undetermined);
+            if (!text.has_value())
+            {
+                return pretooluse_opportunistic_flush(*choice);
+            }
+            emit_hook_context("PreToolUse", *text);
             return 0;
         }
 
         /**
          * @brief 受限正则路径：符号名表的两层匹配（先全匹配，零命中再
-         *        部分匹配）+ 既有出口注入。
+         *        部分匹配），算出要注入的文本，不发送。
          *
          * 只在零存活分支、非纯噪声、开关开启且形态过护栏时被调用。引擎
          * 构造失败（方言外的形态）即静默。两层匹配与截止探针都在符号名
@@ -10828,27 +10472,29 @@ export namespace cg::cli
          * 封（命中总数、能原样重查的名字里字典序最小的前几名与一行收
          * 窄建议）。步数触限的名字按不命中处理，它们的数目不为零时，
          * 每个注入出口都如实披露；两层都零命中时照旧静默。
+         *
+         * @internal
+         * 从开库那一步起到渲染为止；每个静默出口带回空值，由调用方决定是捎
+         * 带（原地路径）还是删票（工作进程）。原地路径与工作进程调的是同一
+         * 个函数，所以两边的文本逐字节相同；截止探针按本进程读到的预算变量
+         * 工作，启动器派工作进程前已把它们换成工作进程的取值。
          */
-        auto run_pretooluse_regex_lookup(
-            const Invocation&  inv,
-            const std::string& pattern,
-            const std::string& path_filter) -> int
+        [[nodiscard]]
+        auto render_regex_lookup(
+            const LayoutChoice& choice,
+            const std::string&  pattern,
+            const std::string&  path_filter) -> std::optional<std::string>
         {
-            const auto choice = hook_resolved_db(inv);
-            if (!choice.has_value())
-            {
-                return 0;
-            }
             if (hook_deadline_reached(PTU_QUERY_MARGIN))
             {
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
-            cg::db::GraphStore store{choice->db, 300};
+            cg::db::GraphStore store{choice.db, 300};
             auto engine = cg::util::regex::Pattern::compile(pattern);
             if (!engine.has_value())
             {
                 // 构造失败即静默：方言外的形态。
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
             // 两层匹配：第一层全匹配是现行语义；零命中且不能匹配空串才
             // 按部分匹配重扫一遍。匹配调用近端兜底：引擎一侧抛出的任何
@@ -10864,13 +10510,13 @@ export namespace cg::cli
             }
             catch (const std::exception&)
             {
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
             // 空值：截止探针触发。命中名为空：两层都零命中，或被空串闸
             // 拦下——即使有名字因步数上限未判定也不注入（宁漏勿拖）。
             if (!found.has_value() || found->matched.empty())
             {
-                return pretooluse_opportunistic_flush(*choice);
+                return std::nullopt;
             }
             const std::string note =
                 render_undetermined_note(found->undetermined);
@@ -10885,39 +10531,33 @@ export namespace cg::cli
                 apply_path_prefilter(briefs, path_filter);
                 if (briefs.empty() || hook_deadline_reached(PTU_QUERY_MARGIN))
                 {
-                    return pretooluse_opportunistic_flush(*choice);
+                    return std::nullopt;
                 }
                 if (briefs.size() == 1)
                 {
                     const GeneratedRoots roots =
-                        collect_generated_roots(choice->config_dir);
+                        collect_generated_roots(choice.config_dir);
                     const auto facts =
                         collect_injection_facts(store, briefs.front(), roots);
                     if (!facts.has_value())
                     {
-                        return pretooluse_opportunistic_flush(*choice);
+                        return std::nullopt;
                     }
-                    emit_hook_context(
-                        "PreToolUse",
-                        append_note_within_budget(
-                            render_injection_v71(*facts),
-                            note,
-                            PTU_INJECTION_BUDGET));
-                    return 0;
+                    return append_note_within_budget(
+                        render_injection_v71(*facts),
+                        note,
+                        PTU_INJECTION_BUDGET);
                 }
                 const auto list =
                     collect_candidate_list(store, matched.front(), briefs);
                 if (!list.has_value())
                 {
-                    return pretooluse_opportunistic_flush(*choice);
+                    return std::nullopt;
                 }
-                emit_hook_context(
-                    "PreToolUse",
-                    append_note_within_budget(
-                        render_candidate_list(*list),
-                        note,
-                        PTU_INJECTION_BUDGET));
-                return 0;
+                return append_note_within_budget(
+                    render_candidate_list(*list),
+                    note,
+                    PTU_INJECTION_BUDGET);
             }
             if (matched.size() > PTU_LOOKUP_HITS_MAX)
             {
@@ -10932,24 +10572,45 @@ export namespace cg::cli
                         requeryable.push_back(name);
                     }
                 }
-                emit_hook_context(
-                    "PreToolUse",
-                    render_overmatch_envelope(
-                        pattern,
-                        matched.size(),
-                        requeryable,
-                        PTU_LOOKUP_HITS_MAX,
-                        found->undetermined,
-                        PTU_INJECTION_BUDGET));
-                return 0;
+                return render_overmatch_envelope(
+                    pattern,
+                    matched.size(),
+                    requeryable,
+                    PTU_LOOKUP_HITS_MAX,
+                    found->undetermined,
+                    PTU_INJECTION_BUDGET);
             }
-            return run_pretooluse_multi_lookup(
-                inv,
+            return render_multi_lookup(
+                choice,
                 matched,
                 pattern,
                 path_filter,
                 "names",
                 found->undetermined);
+        }
+
+        /**
+         * @brief 受限正则路径的原地形态：截止探针、调 render_regex_lookup 算
+         *        出文本，有就发送、没有就捎带。
+         *
+         * 启动器没走成（拿不到工具调用编号、票写不出、工作进程没起来、剩
+         * 余预算不够等一次）或开关关着时由搜索前处理器调它；库定位由调用方
+         * 解析过了，这里不再解析。每个出口的最终行为与拆层之前相同：截止、
+         * 编译失败、零命中、事实收集失败都捎带，命中是纯注入。匹配与渲染的
+         * 说明随 render_regex_lookup。
+         */
+        auto run_pretooluse_regex_lookup(
+            const LayoutChoice& choice,
+            const std::string&  pattern,
+            const std::string&  path_filter) -> int
+        {
+            const auto text = render_regex_lookup(choice, pattern, path_filter);
+            if (!text.has_value())
+            {
+                return pretooluse_opportunistic_flush(choice);
+            }
+            emit_hook_context("PreToolUse", *text);
+            return 0;
         }
 
         /**
@@ -10967,13 +10628,15 @@ export namespace cg::cli
          * 启时走受限正则路径；查询接口层整段共享。
          *
          * 每个跳过与失败路径都静默（零输出、退出 0）——钩子绝不可拖慢或否
-         * 决它观察的工具调用。全程进程内只读查库（不派发子进程），并在每个
-         * 昂贵阶段前用截止探针保证毫秒级返回。静默出口顺带一次机会式
-         * digest 捎带（pretooluse_opportunistic_flush）：无人值守会话里
-         * 查询/读文件是编辑阶段之后最高频的事件，末批积压借此投递；Read/
-         * Glob 是纯投递载体——不付任何意图提取与查图成本，进处理器即走
-         * 快速投递检查。符号注入命中的出口不捎带：1400B 注入信封不与
-         * digest 混排，积压留给下一个静默出口。
+         * 决它观察的工具调用。标识符链与多词路径进程内只读查库，并在每个
+         * 昂贵阶段前用截止探针保证毫秒级返回。受限正则路径在拿得到工具调
+         * 用编号时由启动器派工作进程去查，启动器最多等一段时限：按时结束就
+         * 注入，超时就静默返回、由搜索后钩子补送；没走成启动器就原地查。
+         * 静默出口顺带一次机会式 digest 捎带（pretooluse_opportunistic_
+         * flush）：无人值守会话里查询/读文件是编辑阶段之后最高频的事件，末
+         * 批积压借此投递；Read/Glob 是纯投递载体——不付任何意图提取与查图
+         * 成本，进处理器即走快速投递检查。符号注入命中的出口不捎带：1400B
+         * 注入信封不与 digest 混排，积压留给下一个静默出口。
          */
         auto hook_pretooluse(const Invocation& inv) -> int
         {
@@ -11101,10 +10764,34 @@ export namespace cg::cli
                     {
                         return pretooluse_opportunistic_flush(inv);
                     }
-                    return run_pretooluse_regex_lookup(
-                        inv,
+                    // 启动器加工进程：拿得到工具调用编号就先走它；三个结局
+                    // 分别是已发送、回原地查询、静默出口捎带。没有库可用就
+                    // 无从查询，静默。
+                    const auto choice = hook_resolved_db(inv);
+                    if (!choice.has_value())
+                    {
+                        return 0;
+                    }
+                    const std::string key = member_string(root, "tool_use_id");
+                    const auto        outcome = lookup::launch(
+                        *choice,
+                        key,
                         joined_pattern,
-                        path_filter);
+                        path_filter,
+                        hook_remaining_budget(),
+                        emit_hook_context);
+                    if (outcome == lookup::LaunchOutcome::fallback)
+                    {
+                        return run_pretooluse_regex_lookup(
+                            *choice,
+                            joined_pattern,
+                            path_filter);
+                    }
+                    if (outcome == lookup::LaunchOutcome::piggyback)
+                    {
+                        return pretooluse_opportunistic_flush(*choice);
+                    }
+                    return 0;
                 }
                 if (intent->alive.size() == 1)
                 {
@@ -11425,62 +11112,32 @@ export namespace cg::cli
                 }
                 o.set("entries", std::move(entries));
                 // 积压摘要（运维/e2e 断言用；不改变退出码）。无库时省略。
+                // 四个计数读钩子库：钩子库文件不存在、打不开或结构不符时
+                // 一律计 0，库文件路径照报。
                 if (const auto choice = hook_resolved_db(inv);
                     choice.has_value())
                 {
-                    const fs::path  dir = digest_dir_for(choice->db);
-                    std::size_t     pending = 0;
-                    std::size_t     claimed = 0;
-                    std::size_t     need_drain = 0;
-                    std::error_code dec;
-                    for (const auto& item : fs::directory_iterator(dir, dec))
+                    const std::string hook_db = layout::hook_db_for(choice->db);
+                    cg::db::hookjournal::StatusCounts digest_counts;
+                    if (auto journal =
+                            cg::db::hookjournal::Journal::open_for_read(
+                                hook_db);
+                        journal.has_value())
                     {
-                        if (dec)
+                        const auto read = journal->status_counts(
+                            cg::util::cstd::epoch_ms()
+                            - cg::db::hookjournal::entry_keep_ms);
+                        if (read.has_value())
                         {
-                            break;
-                        }
-                        const std::string name =
-                            item.path().filename().string();
-                        if (name.starts_with("pending-")
-                            && name.ends_with(".json"))
-                        {
-                            ++pending;
-                            std::ifstream in{item.path(), std::ios::binary};
-                            if (!in)
-                            {
-                                continue;
-                            }
-                            const std::string text{
-                                std::istreambuf_iterator<char>{in},
-                                {}};
-                            try
-                            {
-                                const json::Document entry =
-                                    json::Document::parse(text);
-                                if (digest_bool(entry.root(), "need_drain"))
-                                {
-                                    ++need_drain;
-                                }
-                            }
-                            catch (const std::exception&)
-                            {
-                            }
-                        }
-                        else if (name.starts_with("claimed-"))
-                        {
-                            ++claimed;
+                            digest_counts = *read;
                         }
                     }
                     json::Object digest;
-                    digest.set("dir", dir.generic_string());
-                    digest.set("pending", static_cast<std::int64_t>(pending));
-                    digest.set("claimed", static_cast<std::int64_t>(claimed));
-                    digest.set(
-                        "needDrain",
-                        static_cast<std::int64_t>(need_drain));
-                    digest.set(
-                        "preToolUseFlushes",
-                        count_digest_deliveries(dir, "pretooluse"));
+                    digest.set("db", hook_db);
+                    digest.set("pending", digest_counts.pending);
+                    digest.set("claimed", digest_counts.claimed);
+                    digest.set("needDrain", digest_counts.need_queue);
+                    digest.set("preToolUseFlushes", digest_counts.flushes);
                     // 协调事件审计的读侧：最近 24h 各类型条数——"昨晚发生
                     // 过几次 steal/rollback"一眼可答（表缺席/读失败省略，
                     // 与 digest 其余字段的尽力而为口径一致）。
@@ -11580,15 +11237,57 @@ export namespace cg::cli
         }
 
         /**
-         * @brief `ccg hook <action>` 入口：作用域命令加蹦床脚本转发来的两个
-         *        处理器动作。
+         * @brief 工作进程的动作：读票、算文本、写记录或删票。协议在启动器单
+         *        元里；这是内部动作，不登记进规格表、不写进使用说明。
+         *
+         * @internal 算文本与原地路径调的是同一个 render_regex_lookup；它抛出
+         *           的任何异常由工作进程的协议当静默处理。
+         */
+        auto hook_lookup_worker(const Invocation& inv) -> int
+        {
+            const auto choice = hook_resolved_db(inv);
+            if (!choice.has_value())
+            {
+                return 0;
+            }
+            const LayoutChoice& located = *choice;
+            lookup::worker_run(
+                located,
+                inv.positional[1],
+                [&](const std::string& pattern, const std::string& filter)
+                { return render_regex_lookup(located, pattern, filter); });
+            return 0;
+        }
+
+        /**
+         * @brief 拒绝多余的操作数：解析期把 `ccg hook` 的操作数上限放到 2
+         *        （工作进程动作带一个键）之后，只许一个操作数的动作由这里
+         *        按原来的文案把关。
+         */
+        [[noreturn]]
+        auto reject_extra_hook_operand(
+            const Invocation& inv,
+            std::string_view  usage) -> void
+        {
+            throw UsageError{
+                std::format("unexpected argument '{}'", inv.positional.back()),
+                usage};
+        }
+
+        /**
+         * @brief `ccg hook <action>` 入口：作用域命令加蹦床脚本转发来的四个
+         *        处理器动作，再加启动器派生的工作进程动作（键是第二个操作
+         *        数）。
+         *
+         * @internal 四个处理器动作与三个作用域命令都只许恰好一个操作数。
          */
         auto run_hook(const Invocation& inv) -> int
         {
             const std::string& action = inv.positional.front();
             const auto         usage = usage_for(Invocation::Cmd::Hook);
+            const bool         worker = action == "lookupworker";
             const bool         handler =
-                action == "posttooluse" || action == "sessionstart"
+                worker || action == "posttooluse" || action == "sessionstart"
                 || action == "userpromptsubmit" || action == "pretooluse";
             if (handler)
             {
@@ -11600,6 +11299,20 @@ export namespace cg::cli
                             action),
                         usage};
                 }
+                if (worker)
+                {
+                    if (inv.positional.size() != 2)
+                    {
+                        throw UsageError{
+                            "hook lookupworker needs exactly one key",
+                            usage};
+                    }
+                    return hook_lookup_worker(inv);
+                }
+                if (inv.positional.size() != 1)
+                {
+                    reject_extra_hook_operand(inv, usage);
+                }
                 if (action == "posttooluse")
                 {
                     return hook_posttooluse(inv);
@@ -11610,6 +11323,10 @@ export namespace cg::cli
                 }
                 return action == "sessionstart" ? hook_sessionstart(inv)
                                                 : hook_userpromptsubmit(inv);
+            }
+            if (inv.positional.size() != 1)
+            {
+                reject_extra_hook_operand(inv, usage);
             }
             if (action != "install" && action != "uninstall"
                 && action != "status")

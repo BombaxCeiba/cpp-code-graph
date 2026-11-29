@@ -27,6 +27,12 @@
       "expect": "[ccg] Gamma::note_create(void) — function of Gamma\n[ccg] def: gamma/notes.cpp:6:9\n[ccg] callers(top3): 0 edges in call graph for this exact symbol; answer with no callers for it. Grep hits are only this symbol's own definition/declaration lines — a header declaration is not a call site\n[ccg] dispatch: none (direct calls only)"
     },
     {
+      "id": "regex-cjk-comment",
+      "mode": "regex",
+      "pattern": "note_cr(?#注释)\\w+",
+      "expect": "[ccg] Gamma::note_create(void) — function of Gamma\n[ccg] def: gamma/notes.cpp:6:9\n[ccg] callers(top3): 0 edges in call graph for this exact symbol; answer with no callers for it. Grep hits are only this symbol's own definition/declaration lines — a header declaration is not a call site\n[ccg] dispatch: none (direct calls only)"
+    },
+    {
       "id": "regex-overmatch",
       "mode": "envelope",
       "pattern": "note_\\w+",

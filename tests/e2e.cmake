@@ -474,6 +474,23 @@ macro(ccg_run_in _dir)
         ERROR_STRIP_TRAILING_WHITESPACE)
 endmacro()
 
+# 数一个子串在一段文本里出现几次（纯子串，不当正则解释）。写成函数而
+# 不是宏：文本里带着成片的引号，按值传参才不会被文本展开弄乱。
+function(count_occurrences _text _needle _out_var)
+    set(_count 0)
+    set(_rest "${_text}")
+    while(TRUE)
+        string(FIND "${_rest}" "${_needle}" _at)
+        if(_at EQUAL -1)
+            break()
+        endif()
+        math(EXPR _count "${_count} + 1")
+        math(EXPR _skip "${_at} + 1")
+        string(SUBSTRING "${_rest}" ${_skip} -1 _rest)
+    endwhile()
+    set(${_out_var} "${_count}" PARENT_SCOPE)
+endfunction()
+
 set(hook_proj "${work}/hookproj")
 file(REMOVE_RECURSE "${hook_proj}")
 file(MAKE_DIRECTORY "${hook_proj}")
@@ -483,7 +500,8 @@ ccg_run_in("${hook_proj}" hook status --project)
 expect_rc(0 "hook status virgin")
 expect_out("(missing)" "hook status virgin")
 
-# 安装：全新的 settings.json 带两个事件；可执行文件旁边的
+# 安装：全新的 settings.json 带五个事件（PostToolUse、SessionStart、
+# UserPromptSubmit、PreToolUse、PostToolUseFailure）；可执行文件旁边的
 # 弹跳脚本必须存在（fail-closed 注册绝不写死路径）。
 ccg_run_in("${hook_proj}" hook install --project)
 expect_rc(0 "hook install")
@@ -494,6 +512,7 @@ expect_out("\"PostToolUse\"" "hook status after install")
 expect_out("\"SessionStart\"" "hook status after install")
 expect_out("\"UserPromptSubmit\"" "hook status after install")
 expect_out("\"PreToolUse\"" "hook status after install")
+expect_out("\"PostToolUseFailure\"" "hook status after install")
 expect_out("\"entries\":1" "hook status after install")
 if(NOT EXISTS "${hook_proj}/.claude/settings.json")
     message(FATAL_ERROR "e2e [hook install]: settings.json not created")
@@ -505,6 +524,39 @@ string(FIND "${_installed}" "ccg-userpromptsubmit" _ups)
 string(FIND "${_installed}" "ccg-pretooluse" _prtu)
 if(_ptu EQUAL -1 OR _sst EQUAL -1 OR _ups EQUAL -1 OR _prtu EQUAL -1)
     message(FATAL_ERROR "e2e [hook install]: trampoline names missing from:\n${_installed}")
+endif()
+
+# 插件清单与安装结果对照：搜索后条目的匹配器在四种编辑工具之外含四种
+# 搜索工具，另有工具失败事件条目（匹配器只有四种搜索工具），两条的文
+# 案都是新的。对文件读入的内容做子串查找按字节比，中文文案可以断言。
+set(_wide_matcher "Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search")
+set(_search_matcher "\"Grep|Bash|PowerShell|Search\"")
+set(_old_status "正在刷新代码图")
+set(_new_status "ccg: 正在处理代码图...")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../publish/.claude/plugin/hooks/hooks.json" _plugin_hooks)
+foreach(_doc_name "installed" "plugin")
+    if(_doc_name STREQUAL "installed")
+        set(_doc "${_installed}")
+    else()
+        set(_doc "${_plugin_hooks}")
+    endif()
+    foreach(_needle "PostToolUseFailure" "${_wide_matcher}" "${_search_matcher}" "${_new_status}")
+        string(FIND "${_doc}" "${_needle}" _pos)
+        if(_pos EQUAL -1)
+            message(FATAL_ERROR "e2e [hook trigger surface ${_doc_name}]: '${_needle}' missing from the ${_doc_name} document")
+        endif()
+    endforeach()
+    string(FIND "${_doc}" "${_old_status}" _pos)
+    if(NOT _pos EQUAL -1)
+        message(FATAL_ERROR "e2e [hook trigger surface ${_doc_name}]: the old status message is still in the ${_doc_name} document")
+    endif()
+endforeach()
+# 两个文档里四工具匹配器各出现恰好一次（搜索前条目的匹配器以另一种
+# 形态出现——四种搜索工具之后还有 Read|Glob，不带收尾引号，不计入）。
+count_occurrences("${_installed}" "${_search_matcher}" _search_n_installed)
+count_occurrences("${_plugin_hooks}" "${_search_matcher}" _search_n_plugin)
+if(NOT _search_n_installed EQUAL 1 OR NOT _search_n_plugin EQUAL 1)
+    message(FATAL_ERROR "e2e [hook trigger surface]: expected the four-search-tool matcher exactly once in both documents, saw ${_search_n_installed} and ${_search_n_plugin}")
 endif()
 # 发布布局必须真的携带全部四个弹跳脚本（注册
 # 在脚本缺失时 fail-closed；本闸门验证发布拷贝）。
@@ -529,8 +581,8 @@ foreach(_c ${_counts})
     string(REGEX REPLACE "\"entries\":" "" _n "${_c}")
     math(EXPR _own "${_own} + ${_n}")
 endforeach()
-if(NOT _own EQUAL 4)
-    message(FATAL_ERROR "e2e [hook reinstall]: expected 4 total own entries, saw ${_own}:\n${out}")
+if(NOT _own EQUAL 5)
+    message(FATAL_ERROR "e2e [hook reinstall]: expected 5 total own entries, saw ${_own}:\n${out}")
 endif()
 
 # 保留性：注释、用户设置与邻居用户钩子在安装
@@ -579,7 +631,7 @@ endif()
 
 ccg_run_in("${hook_proj}" hook uninstall --project --force)
 expect_rc(0 "hook uninstall force")
-expect_err("removed 4 hook commands" "hook uninstall force")
+expect_err("removed 5 hook commands" "hook uninstall force")
 file(READ "${hook_proj}/.claude/settings.json" _after_rm)
 foreach(_residue "ccg-posttooluse" "ccg-sessionstart" "ccg-userpromptsubmit" "ccg-pretooluse")
     string(FIND "${_after_rm}" "${_residue}" _pos)
@@ -612,7 +664,8 @@ if(NOT EXISTS "${hook_proj}/.claude/settings.json")
 endif()
 
 # 处理器：stdin 上一条伪造的 PostToolUse 事件刷新文件并
-# 以文档规定的信封作答；非编辑工具保持沉默。
+# 以文档规定的信封作答；非编辑工具保持沉默（搜索类工具只去钩子库看
+# 一眼有没有晚到的正则结果，这条负载没有工具调用编号，静默）。
 file(WRITE "${work}/hook-ptu.json"
      "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"${work}/rt/circle.cpp\"}}")
 execute_process(COMMAND "${exe}" hook posttooluse -o "${work}" --config rt
@@ -1264,6 +1317,239 @@ if(NOT out STREQUAL "")
     message(FATAL_ERROR "e2e [pretooluse deadline probe abandons the two-layer match silently]: expected zero output, saw:\n${out}")
 endif()
 
+# ------------------- 启动器加工进程（正则查询脱离与补送，rtml 配置）-------
+# 受限正则路径在负载带工具调用编号时由启动器派工作进程去查：启动器最多
+# 等一段时限，按时结束就认领注入，超时就静默返回、由搜索后钩子（成功与
+# 失败两个事件）补送；没走成启动器（开关关着、没有编号、工作进程没起来）
+# 就回原地查询。这里只断言 ASCII 片段与"零输出"；晚到记录与原地查询的
+# 逐字节比对、要手工往钩子库写行的用例（已退出的工作进程、等待上限、老
+# 化边界）归 ccg_hook_lookup 闸门。
+# p0 没有工具调用编号：原地注入；钩子库文件不被建出（先清掉可能残留的）。
+file(REMOVE "${work}/rtml/ccg-hook.db" "${work}/rtml/ccg-hook.db-journal")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-ml-regex.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher without a tool call id answers in place")
+expect_out("[ccg] shape::Circle::radius(" "lookup launcher without a tool call id answers in place")
+if(EXISTS "${work}/rtml/ccg-hook.db")
+    message(FATAL_ERROR "e2e [lookup launcher without a tool call id]: the hook database was created:\n${out}")
+endif()
+
+# p1 关闭开关（CCG_PRETOOLUSE_LOOKUP_WORKER=0）回原地：带编号也原地注入，
+# 同样不建钩子库。
+file(WRITE "${work}/hook-prtu-launch-off.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_off\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_PRETOOLUSE_LOOKUP_WORKER=0"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-launch-off.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher switch off answers in place")
+expect_out("\"PreToolUse\"" "lookup launcher switch off answers in place")
+expect_out("[ccg] shape::Circle::radius(" "lookup launcher switch off answers in place")
+if(EXISTS "${work}/rtml/ccg-hook.db")
+    message(FATAL_ERROR "e2e [lookup launcher switch off]: the hook database was created:\n${out}")
+endif()
+
+# 启动器按等待上限 1 毫秒跑一次（payload 是负载文件），协议允许的两种结局
+# 都在这里核对，结局写进 _lookup_early（启动器已当场认领注入为 TRUE）。
+# 脱离：零输出、标准错误留一行脱离诊断、什么都不删。按时认领：工作进程是
+# 一个完整的 ccg 进程，正常远不止一毫秒，但启动器从派生到开始等待之间偶
+# 尔被拖住几十毫秒（机器忙时），工作进程先跑完退出了，启动器一等就是"已
+# 退出"，当场认领注入——整份输出与关闭开关原地查询的逐字节相同、标准错误
+# 为空。两条路的文本同出一处，哪条路都不会让同一条记录注入两次。
+macro(lookup_launcher_one_ms label payload)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_HOOK_LOOKUP_WAIT_MS=1"
+        "${exe}" hook pretooluse -o "${work}" --config rtml
+        INPUT_FILE "${payload}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+    expect_rc(0 "${label}")
+    if(out STREQUAL "")
+        expect_err("detached; a later hook delivers the result" "${label}")
+        set(_lookup_early FALSE)
+    else()
+        set(_lookup_launcher_out "${out}")
+        set(_lookup_launcher_err "${err}")
+        execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_PRETOOLUSE_LOOKUP_WORKER=0"
+            "${exe}" hook pretooluse -o "${work}" --config rtml
+            INPUT_FILE "${payload}"
+            RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+            OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+        expect_rc(0 "${label} (in-place reference of an on-time claim)")
+        string(COMPARE EQUAL "${_lookup_launcher_out}" "${out}" _lookup_same)
+        if(NOT _lookup_same)
+            fail("${label}" "an on-time claim: the whole output differs from the in-place answer:\n--launcher--\n${_lookup_launcher_out}\n--in place--\n${out}")
+        endif()
+        if(NOT "${_lookup_launcher_err}" STREQUAL "")
+            fail("${label}" "an on-time claim: expected empty stderr, saw:\n${_lookup_launcher_err}")
+        endif()
+        set(_lookup_early TRUE)
+    endif()
+endmacro()
+
+# p2 等待上限 1 毫秒：两种结局见上面的宏；钩子库文件都被建出。
+file(WRITE "${work}/hook-prtu-launch-detach.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_detach\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+lookup_launcher_one_ms("lookup launcher with a one millisecond wait cap" "${work}/hook-prtu-launch-detach.json")
+if(NOT EXISTS "${work}/rtml/ccg-hook.db")
+    message(FATAL_ERROR "e2e [lookup launcher with a one millisecond wait cap]: the hook database was not created")
+endif()
+
+# p3 补送：脱离的结局里，同一编号的搜索后钩子认领晚到的记录并注入（信封
+# 事件名是 PostToolUse）；按时认领的结局里启动器已经注入过、删了行，这里
+# 静默。
+file(WRITE "${work}/hook-ptu-launch-deliver.json"
+     "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_detach\"}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-deliver.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup record is delivered by the PostToolUse hook")
+if(_lookup_early)
+    if(NOT out STREQUAL "")
+        message(FATAL_ERROR "e2e [lookup record is delivered by the PostToolUse hook]: the on-time claim already consumed the record, expected zero output, saw:\n${out}")
+    endif()
+else()
+    expect_out("\"PostToolUse\"" "lookup record is delivered by the PostToolUse hook")
+    expect_out("[ccg] shape::Circle::radius(" "lookup record is delivered by the PostToolUse hook")
+endif()
+
+# p4 用掉：记录发出后行被删，同一编号再来一次是静默的。
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-deliver.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup record is consumed after delivery")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup record is consumed after delivery]: expected zero output, saw:\n${out}")
+endif()
+
+# p5 工具失败事件上的补送：事件名 PostToolUseFailure、新编号；信封事件名
+# 照负载里的拼写。启动器同样两种结局，按时认领的结局里补送静默。
+file(WRITE "${work}/hook-prtu-launch-fail.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_fail\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+lookup_launcher_one_ms("lookup launcher with a one millisecond cap before a failed tool call" "${work}/hook-prtu-launch-fail.json")
+file(WRITE "${work}/hook-ptu-launch-fail.json"
+     "{\"hook_event_name\":\"PostToolUseFailure\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_fail\"}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-fail.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup record is delivered by the tool-failure hook")
+if(_lookup_early)
+    if(NOT out STREQUAL "")
+        message(FATAL_ERROR "e2e [lookup record is delivered by the tool-failure hook]: the on-time claim already consumed the record, expected zero output, saw:\n${out}")
+    endif()
+else()
+    expect_out("\"PostToolUseFailure\"" "lookup record is delivered by the tool-failure hook")
+    expect_out("[ccg] shape::Circle::radius(" "lookup record is delivered by the tool-failure hook")
+endif()
+
+# p6 工作进程没起来就回原地查询：键里带双引号时派生原语拒收参数（请求
+# 走票、不走命令行，命令行上只可能有动作名、键与库位置），启动器删票、
+# 原地注入。
+file(WRITE "${work}/hook-prtu-launch-nostart.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu\\\"e2e_nostart\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_HOOK_LOOKUP_WAIT_MS=5000"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-launch-nostart.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher falls back in place when the worker cannot start")
+expect_out("\"PreToolUse\"" "lookup launcher falls back in place when the worker cannot start")
+expect_out("[ccg] shape::Circle::radius(" "lookup launcher falls back in place when the worker cannot start")
+
+# p7 按时路径：等待上限放大到 5000 毫秒，小库上的窄正则按时结束，启动器
+# 自己认领注入（信封事件名 PreToolUse），之后搜索后钩子是静默的。
+file(WRITE "${work}/hook-prtu-launch-ontime.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_ontime\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_HOOK_LOOKUP_WAIT_MS=5000"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-launch-ontime.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher claims an on-time worker result")
+expect_out("\"PreToolUse\"" "lookup launcher claims an on-time worker result")
+expect_out("[ccg] shape::Circle::radius(" "lookup launcher claims an on-time worker result")
+expect_absent("detached" "lookup launcher claims an on-time worker result")
+file(WRITE "${work}/hook-ptu-launch-ontime.json"
+     "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_ontime\"}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-ontime.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup record is gone after an on-time claim")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup record is gone after an on-time claim]: expected zero output, saw:\n${out}")
+endif()
+
+# p8 工作进程崩溃之后立刻放弃：假工作进程注入缝回报"超时"并留下一个已
+# 经退出的进程号，票还在；搜索后钩子看到进程已退出就再看一眼（没有记
+# 录）、删票返回，零输出；同一编号再来一次仍是零输出。
+file(WRITE "${work}/hook-prtu-launch-dead.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_dead\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_HOOK_TEST_LOOKUP_WORKER=late"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-launch-dead.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher leaves the ticket of a crashed worker")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup launcher leaves the ticket of a crashed worker]: expected zero output, saw:\n${out}")
+endif()
+file(WRITE "${work}/hook-ptu-launch-dead.json"
+     "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_dead\"}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-dead.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup ticket of a dead worker is discarded at once")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup ticket of a dead worker is discarded at once]: expected zero output, saw:\n${out}")
+endif()
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-dead.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup ticket of a dead worker stays discarded")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup ticket of a dead worker stays discarded]: expected zero output, saw:\n${out}")
+endif()
+
+# p9 工作进程按时结束但退出码非零（崩溃）：启动器删票、走静默出口；之
+# 后的搜索后钩子没有东西可送。
+file(WRITE "${work}/hook-prtu-launch-crash.json"
+     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_crash\",\"tool_input\":{\"pattern\":\"rad\\\\w\\\\w\\\\w\"}}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_PRETOOLUSE_REGEX=1" "CCG_HOOK_TEST_LOOKUP_WORKER=crash"
+    "${exe}" hook pretooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-prtu-launch-crash.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup launcher drops the ticket of a crashed worker")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup launcher drops the ticket of a crashed worker]: expected zero output, saw:\n${out}")
+endif()
+file(WRITE "${work}/hook-ptu-launch-crash.json"
+     "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Grep\",\"tool_use_id\":\"toolu_e2e_crash\"}")
+execute_process(COMMAND ${CMAKE_COMMAND} -E env "CCG_HOOK_LOOKUP_POST_WAIT_MS=3000"
+    "${exe}" hook posttooluse -o "${work}" --config rtml
+    INPUT_FILE "${work}/hook-ptu-launch-crash.json"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+expect_rc(0 "lookup ticket of a crashed worker is already gone")
+if(NOT out STREQUAL "")
+    message(FATAL_ERROR "e2e [lookup ticket of a crashed worker is already gone]: expected zero output, saw:\n${out}")
+endif()
+
 # ---------------- 名字形态与步数上限披露（注入字节锁的语料库副本）---------
 # 注入字节锁的语料库另索引一份：delta 目录里有模板实例名
 # Box<delta::Item>、一组重载运算符、一个步数上限之内判不完的长名字。
@@ -1451,20 +1737,22 @@ endif()
 
 # ------------------------------------------------ hook 摘要积压 ------
 # 批持有 SQLite 写锁期间，编辑必须走快路径：
-# 文件入队、写一条日志、一秒内返回且 stdout 为零
+# 文件入队、往钩子库（主库旁边可丢弃的 ccg-hook.db）写一条
+# 记录、一秒内返回且 stdout 为零
 #（不拉起更新、不算影响面）。一旦批
 # 收敛，UserPromptSubmit hook 基于刷新后的库报告一条合并结论——
-# 且绝不重复报告。
+# 且绝不重复报告。积压的存放状态一律看
+# `ccg hook status --json` 的 digest 节点计数。
 file(COPY "${fixture}/" DESTINATION "${work}/rtdg")
+set(_dg_db "${work}/rtdg/ccg-hook.db")
+file(REMOVE "${_dg_db}" "${_dg_db}-journal")
 ccg_run(index "${work}/rtdg" -o "${work}" --config rtdg)
 expect_rc(0 "digest index fixture")
 
-set(_dg_dir "${work}/rtdg/hook-digest")
 set(_dg_marker "${work}/digest-claim.marker")
 set(_dg_ups "${work}/hook-ups.json")
 file(WRITE "${_dg_ups}" "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"go\"}")
 file(REMOVE "${_dg_marker}")
-file(REMOVE_RECURSE "${_dg_dir}")
 file(WRITE "${work}/digest-hold.sh"
 "#!/bin/sh
 export CCG_TEST_HOLD_WRITE_LOCK_MS=6000
@@ -1537,18 +1825,13 @@ execute_process(COMMAND "${exe}" hook posttooluse -o "${work}" --config rtdg
 if(NOT out STREQUAL "")
     message(FATAL_ERROR "e2e [digest fast path]: third edit produced output:\n${out}")
 endif()
-file(GLOB _dg_pending "${_dg_dir}/pending-*.json")
-list(LENGTH _dg_pending _dg_count)
-if(NOT _dg_count EQUAL 3)
-    message(FATAL_ERROR "e2e [digest fast path]: expected 3 journal files, saw ${_dg_count}")
-endif()
-list(GET _dg_pending 0 _dg_one)
-file(READ "${_dg_one}" _dg_entry)
-string(FIND "${_dg_entry}" "\"need_drain\":true" _dg_pos)
-if(_dg_pos EQUAL -1)
-    message(FATAL_ERROR
-        "e2e [digest fast path]: the held write lock must force the need_drain bypass:\n${_dg_entry}")
-endif()
+# 三次编辑留下三条待处理记录，且都带"还没进队列"标记（持锁把入队挡住了）。
+ccg_run(hook status --project -o "${work}" --config rtdg --json)
+expect_rc(0 "digest fast path status")
+expect_out("\"pending\":3,"
+    "digest fast path: three backlog records expected")
+expect_out("\"needDrain\":3,"
+    "digest fast path: the held write lock must force the not-queued flag")
 
 # 需求 5：仍在跑的批让 flush 沉默而迅速。
 string(TIMESTAMP _t0 "%s%f")
@@ -1586,13 +1869,15 @@ if(_dg_elapsed GREATER 1500)
     message(FATAL_ERROR
         "e2e [pretooluse piggyback live lease stays silent]: took ${_dg_elapsed} ms; a live batch must return immediately")
 endif()
-file(GLOB _dg_live_pending "${_dg_dir}/pending-*.json")
-list(LENGTH _dg_live_pending _dg_live_count)
-if(NOT _dg_live_count EQUAL 3)
-    message(FATAL_ERROR "e2e [pretooluse piggyback live lease stays silent]: live lease must not claim the backlog (saw ${_dg_live_count} journal files)")
-endif()
+# 活租约在场：三条记录原样待处理，一条都没被认领。
+ccg_run(hook status --project -o "${work}" --config rtdg --json)
+expect_rc(0 "pretooluse piggyback live lease status")
+expect_out("\"pending\":3,"
+    "live lease must leave the whole backlog unclaimed")
+expect_out("\"claimed\":0,"
+    "pretooluse piggyback live lease stays silent: nothing claimed")
 
-# 等持有者释放；第一次 flush 合并 need_drain 积压并
+# 等持有者释放；第一次 flush 并入带"还没进队列"标记的积压并
 # 分离一次排空（仍然沉默）。轮询直到某次 flush 有报告。
 execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 7)
 set(_dg_reported FALSE)
@@ -1638,213 +1923,22 @@ expect_rc(0 "digest no repeat")
 if(NOT out STREQUAL "")
     message(FATAL_ERROR "e2e [digest no repeat]: a second prompt re-injected:\n${out}")
 endif()
-file(GLOB _dg_left "${_dg_dir}/pending-*.json" "${_dg_dir}/claimed-*")
-list(LENGTH _dg_left _dg_left_count)
-if(NOT _dg_left_count EQUAL 0)
-    message(FATAL_ERROR
-        "e2e [digest no repeat]: backlog residue after injection: ${_dg_left}")
-endif()
+ccg_run(hook status --project -o "${work}" --config rtdg --json)
+expect_rc(0 "digest no repeat status")
+expect_out("\"pending\":0,"
+    "digest no repeat: backlog must be empty after injection")
+expect_out("\"claimed\":0,"
+    "digest no repeat: claimed rows must be gone after injection")
 
-# 两个库里都没有的不同文件必须各自保留自己的
-# 结论。摘要级去重过去在显示名被赋值之前
-# 运行，所以两者渲染成同一段空前缀"未索引"文本，
-# 一条结论被静默丢弃。
-file(WRITE "${_dg_dir}/pending-ghost-a.json"
-     "{\"v\":1,\"path\":\"${work}/rtdg/ghost_one.cpp\",\"norm\":\"${work}/rtdg/ghost_one.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":1}")
-file(WRITE "${_dg_dir}/pending-ghost-b.json"
-     "{\"v\":1,\"path\":\"${work}/rtdg/ghost_two.cpp\",\"norm\":\"${work}/rtdg/ghost_two.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":2}")
-execute_process(COMMAND "${exe}" hook userpromptsubmit -o "${work}" --config rtdg
-    INPUT_FILE "${_dg_ups}"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "digest distinct unindexed files")
-if(NOT out MATCHES "hookSpecificOutput")
-    message(FATAL_ERROR
-        "e2e [digest distinct unindexed files]: no conclusion injected:\n${out}\n${err}")
-endif()
-string(REGEX MATCHALL "hookSpecificOutput" _dg_headers "${out}")
-list(LENGTH _dg_headers _dg_header_count)
-if(NOT _dg_header_count EQUAL 1)
-    message(FATAL_ERROR
-        "e2e [digest distinct unindexed files]: expected one merged envelope, saw ${_dg_header_count}:\n${out}")
-endif()
-foreach(_needle "ghost_one.cpp" "ghost_two.cpp")
-    string(FIND "${out}" "${_needle}" _dg_pos)
-    if(_dg_pos EQUAL -1)
-        message(FATAL_ERROR
-            "e2e [digest distinct unindexed files]: '${_needle}' missing (a file conclusion was deduped away):\n${out}")
-    endif()
-endforeach()
-
-# CREATE_NEW 与第一次 WriteFile 之间崩溃会留下空锁
-# 文件。flush 必须回收它（Windows：可读的空锁证明
-# 创建者已死；POSIX：mtime 超过陈旧窗口）并仍报告
-# 待处理积压，而不是永远沉默。
-file(WRITE "${_dg_dir}/flush.lock" "")
-file(WRITE "${_dg_dir}/pending-halflock.json"
-     "{\"v\":1,\"path\":\"${work}/rtdg/ghost_half.cpp\",\"norm\":\"${work}/rtdg/ghost_half.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":3}")
-set(_dg_halflock_ready TRUE)
-if(NOT WIN32)
-    execute_process(COMMAND touch -d "5 minutes ago" "${_dg_dir}/flush.lock"
-                    RESULT_VARIABLE _dg_touch)
-    if(NOT _dg_touch EQUAL 0)
-        set(_dg_halflock_ready FALSE)
-    endif()
-endif()
-if(_dg_halflock_ready)
-    execute_process(COMMAND "${exe}" hook userpromptsubmit -o "${work}" --config rtdg
-        INPUT_FILE "${_dg_ups}"
-        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-    expect_rc(0 "digest half-written lock")
-    string(FIND "${out}" "ghost_half.cpp" _dg_pos)
-    if(_dg_pos EQUAL -1)
-        message(FATAL_ERROR
-            "e2e [digest half-written lock]: the empty flush.lock wedged the backlog ('ghost_half.cpp' missing):\n${out}\n${err}")
-    endif()
-    file(GLOB _dg_left "${_dg_dir}/pending-*.json")
-    list(LENGTH _dg_left _dg_left_count)
-    if(NOT _dg_left_count EQUAL 0)
-        message(FATAL_ERROR
-            "e2e [digest half-written lock]: backlog residue after injection: ${_dg_left}")
-    endif()
-else()
-    message(STATUS
-        "ccg_e2e: half-written lock e2e skipped (cannot backdate mtime)")
-    file(REMOVE "${_dg_dir}/flush.lock" "${_dg_dir}/pending-halflock.json")
-endif()
-
-# ---------------------------------------- PreToolUse 捎带投递 ------
-# 无人值守缺口：agent 做完末轮编辑转纯查询/读文件后，投递时机
-# 全集（下一次 PostToolUse / UserPromptSubmit / SessionStart）一个
-# 都不再触发——末批 digest 永不投递。PreToolUse 的静默出口捎带
-# 同款 Opportunistic flush 补上这个缺口；Read/Glob 是纯投递载体
-# （不查图）；命中注入的出口不捎带（1400B 信封不与 digest 混排）；
-# 投递计数落 flushed-pretooluse-* 标记，ccg hook status --json 的
-# digest.preToolUseFlushes 可见。活租约场景已在上面 digest 段的
-# live-lease 探针覆盖。
-file(COPY "${fixture}/" DESTINATION "${work}/rtpf")
-ccg_run(index "${work}/rtpf" -o "${work}" --config rtpf)
-expect_rc(0 "pretooluse piggyback index fixture")
-
-set(_pf_dir "${work}/rtpf/hook-digest")
-file(MAKE_DIRECTORY "${_pf_dir}")
-file(WRITE "${_pf_dir}/pending-ptu-a.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_a.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_a.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":1}")
-file(WRITE "${_pf_dir}/pending-ptu-b.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_b.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_b.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":2}")
-
-# Read 载体：只投递不查图——一个信封、积压结论在场、
-# 符号注入（夹具已索引的 shape::pi）绝不能出现。
-file(WRITE "${work}/hook-pf-read.json"
-     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"${work}/rtpf/circle.cpp\"}}")
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-read.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse piggyback read delivers")
-expect_out("\"hookSpecificOutput\"" "pretooluse piggyback read delivers")
-expect_out("\"PreToolUse\"" "pretooluse piggyback read delivers")
-expect_out("ghost_flush_a.cpp" "pretooluse piggyback read delivers")
-expect_out("ghost_flush_b.cpp" "pretooluse piggyback read delivers")
-string(FIND "${out}" "shape::pi(" _pf_pos)
-if(NOT _pf_pos EQUAL -1)
-    message(FATAL_ERROR "e2e [pretooluse piggyback read delivers]: Read must not run the symbol query, saw injection:\n${out}")
-endif()
-string(REGEX MATCHALL "hookSpecificOutput" _pf_headers "${out}")
-list(LENGTH _pf_headers _pf_header_count)
-if(NOT _pf_header_count EQUAL 1)
-    message(FATAL_ERROR "e2e [pretooluse piggyback read delivers]: expected exactly one envelope, saw ${_pf_header_count}:\n${out}")
-endif()
-# 投递后积压清空、标记落下。
-file(GLOB _pf_left "${_pf_dir}/pending-*.json" "${_pf_dir}/claimed-*")
-list(LENGTH _pf_left _pf_left_count)
-if(NOT _pf_left_count EQUAL 0)
-    message(FATAL_ERROR "e2e [pretooluse piggyback read delivers]: backlog residue after delivery: ${_pf_left}")
-endif()
-file(GLOB _pf_markers "${_pf_dir}/flushed-pretooluse-*")
-list(LENGTH _pf_markers _pf_marker_count)
-if(NOT _pf_marker_count EQUAL 1)
-    message(FATAL_ERROR "e2e [pretooluse piggyback read delivers]: expected 1 delivery marker, saw ${_pf_marker_count}")
-endif()
-
-# 无积压时零成本：同一条 Read 事件再跑一次必须零输出。
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-read.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse piggyback no backlog stays silent")
-if(NOT out STREQUAL "")
-    message(FATAL_ERROR "e2e [pretooluse piggyback no backlog stays silent]: expected zero output, saw:\n${out}")
-endif()
-
-# 零命中的 Grep 也捎带（查询接口层的静默出口）。
-file(WRITE "${_pf_dir}/pending-ptu-c.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_c.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_c.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":3}")
-file(WRITE "${work}/hook-pf-miss.json"
-     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"no_such_symbol_zz9\"}}")
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-miss.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse piggyback grep miss delivers")
-expect_out("ghost_flush_c.cpp" "pretooluse piggyback grep miss delivers")
-
-# 非查找的 Bash 命令（预筛出口）与 Glob 载体同样投递。
-file(WRITE "${_pf_dir}/pending-ptu-e.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_e.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_e.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":4}")
-file(WRITE "${work}/hook-pf-bash.json"
-     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\",\"description\":\"List files\"}}")
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-bash.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse piggyback bash non-search delivers")
-expect_out("ghost_flush_e.cpp" "pretooluse piggyback bash non-search delivers")
-file(WRITE "${_pf_dir}/pending-ptu-f.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_f.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_f.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":5}")
-file(WRITE "${work}/hook-pf-glob.json"
-     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Glob\",\"tool_input\":{\"pattern\":\"src/**/*.cpp\"}}")
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-glob.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse piggyback glob delivers")
-expect_out("ghost_flush_f.cpp" "pretooluse piggyback glob delivers")
-
-# 命中注入的出口不捎带：注入五行在场、digest 的文件结论不在场、
-# 积压原样保留（留给下一个静默出口）。
-file(WRITE "${_pf_dir}/pending-ptu-d.json"
-     "{\"v\":1,\"path\":\"${work}/rtpf/ghost_flush_d.cpp\",\"norm\":\"${work}/rtpf/ghost_flush_d.cpp\",\"have_line\":true,\"line\":1,\"lines\":1,\"comment_only\":false,\"need_drain\":false,\"ts\":6}")
-file(WRITE "${work}/hook-pf-hit.json"
-     "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"pi\"}}")
-execute_process(COMMAND "${exe}" hook pretooluse -o "${work}" --config rtpf
-    INPUT_FILE "${work}/hook-pf-hit.json"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
-    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
-expect_rc(0 "pretooluse hit does not piggyback")
-expect_out("[ccg] shape::pi(" "pretooluse hit does not piggyback")
-string(FIND "${out}" "ghost_flush_d.cpp" _pf_pos)
-if(NOT _pf_pos EQUAL -1)
-    message(FATAL_ERROR "e2e [pretooluse hit does not piggyback]: a symbol-injection hit must not carry the digest, saw:\n${out}")
-endif()
-file(GLOB _pf_pending_hit "${_pf_dir}/pending-*.json")
-list(LENGTH _pf_pending_hit _pf_pending_hit_count)
-if(NOT _pf_pending_hit_count EQUAL 1)
-    message(FATAL_ERROR "e2e [pretooluse hit does not piggyback]: the backlog must survive a hit, saw ${_pf_pending_hit_count} journal files")
-endif()
-
-# 计数观测：status --json 的 digest 节点报 preToolUseFlushes
-#（read=1、grep miss=1、bash=1、glob=1；命中注入不计）。
-ccg_run(hook status --project -o "${work}" --config rtpf --json)
-expect_rc(0 "pretooluse piggyback status count")
-expect_out("\"preToolUseFlushes\":4" "pretooluse piggyback status count")
+# 要手工往钩子库里写记录才能搭出的场景（PreToolUse 静默出口的捎带投递、
+# 不同文件不被折叠成一条结论、认领残留的让路判定等）由钩子库的脚本
+# 闸门用 Python 自带的数据库模块造行覆盖，不在这里。
 
 # ------------------------------------------------ 索引租约协调 ----
 # 方案 D（索引提交阶段取
 # 更新 claim）。四个钉子：(1) 排队在活持有者后面、接管后
 # 两个写者的结果都落库；(2) 长批持有写锁期间
-# hook 走 150 毫秒快路径（日志 need_drain，stdout 为零）——
+# hook 走 150 毫秒快路径（钩子库里一条带标记的记录，stdout 为零）——
 # 这为两类持有者钉住长批行为：更新持有者
 # 靠 pid 探测保持 claim 活着（hooks 避让并不需要
 # >300 秒的 lease），索引提交阶段以同样方式持有
@@ -1867,10 +1961,9 @@ expect_rc(0 "lease query update result")
 expect_out("dg_lease_a" "lease query update result")
 
 # 一个同时持有 claim 与写锁 9 秒的持有者。
-set(_lc_dir "${work}/lease/hook-digest")
+set(_lc_db "${work}/lease/ccg-hook.db")
 set(_lc_marker "${work}/lease-holder.marker")
-file(REMOVE "${_lc_marker}")
-file(REMOVE_RECURSE "${_lc_dir}")
+file(REMOVE "${_lc_marker}" "${_lc_db}" "${_lc_db}-journal")
 file(WRITE "${work}/lease-hold.sh"
 "#!/bin/sh
 export CCG_TEST_HOLD_WRITE_LOCK_MS=9000
@@ -1921,18 +2014,13 @@ if(_lc_hook_ms GREATER 1500)
     message(FATAL_ERROR
         "e2e [lease hook fast path]: hook took ${_lc_hook_ms} ms while the batch held the lock")
 endif()
-file(GLOB _lc_pending "${_lc_dir}/pending-*.json")
-list(LENGTH _lc_pending _lc_journal)
-if(NOT _lc_journal EQUAL 1)
-    message(FATAL_ERROR "e2e [lease hook fast path]: expected 1 journal entry, saw ${_lc_journal}")
-endif()
-list(GET _lc_pending 0 _lc_one)
-file(READ "${_lc_one}" _lc_entry)
-string(FIND "${_lc_entry}" "\"need_drain\":true" _lc_pos)
-if(_lc_pos EQUAL -1)
-    message(FATAL_ERROR
-        "e2e [lease hook fast path]: the held write lock must force the need_drain bypass:\n${_lc_entry}")
-endif()
+# 钩子库里留下一条待处理记录，且带"还没进队列"标记（持锁把入队挡住了）。
+ccg_run(hook status --project -o "${work}" --config lease --json)
+expect_rc(0 "lease hook fast path status")
+expect_out("\"pending\":1,"
+    "lease hook fast path: expected 1 backlog record")
+expect_out("\"needDrain\":1,"
+    "lease hook fast path: the held write lock must force the not-queued flag")
 
 # 索引启动即接管（主动偷取）：持有者还握着写锁时，偷取事务在
 # 探测退避循环里排队（stderr 有接管等待行），锁一放就偷到手；
@@ -1942,7 +2030,7 @@ file(APPEND "${work}/lease/canvas.cpp" "\nint dg_lease_b() { return 2; }\n")
 ccg_run(index "${work}/lease" -o "${work}" --config lease)
 expect_rc(0 "lease index takeover")
 expect_err("waiting to take over the update claim" "lease index takeover")
-# 注：钩子的入队被持有者的写锁挡成 journal（need_drain），队列在接管
+# 注：钩子的入队被持有者的写锁挡成带标记的记录，队列在接管
 # 时是空的——canvas.cpp 的重解析由主批的新鲜度扫描承担（下方查询
 # 断言），收尾清队的"队列有事件"形态由 (7a) 的无锁持有者钉住。
 ccg_run(query dg_lease_b -o "${work}" --config lease)
@@ -1956,10 +2044,9 @@ expect_out("dg_lease_a" "lease query both writers")
 file(COPY "${fixture}/" DESTINATION "${work}/lease2")
 ccg_run(index "${work}/lease2" -o "${work}" --config lease2)
 expect_rc(0 "lease2 index fixture")
-set(_l2_dir "${work}/lease2/hook-digest")
+set(_l2_db "${work}/lease2/ccg-hook.db")
 set(_l2_marker "${work}/lease2-claim.marker")
-file(REMOVE "${_l2_marker}")
-file(REMOVE_RECURSE "${_l2_dir}")
+file(REMOVE "${_l2_marker}" "${_l2_db}" "${_l2_db}-journal")
 # 后台全量重索引，其提交阶段在写事务内部睡 6 秒
 #（CCG_TEST_INDEX_HOLD_COMMIT_MS），心跳节奏 1 秒。
 file(WRITE "${work}/lease2-hold.sh"
@@ -2010,11 +2097,10 @@ if(_l2_hook_ms GREATER 1500)
     message(FATAL_ERROR
         "e2e [lease2 hook fast path]: hook took ${_l2_hook_ms} ms while the index commit stage held the lock")
 endif()
-file(GLOB _l2_pending "${_l2_dir}/pending-*.json")
-list(LENGTH _l2_pending _l2_journal)
-if(NOT _l2_journal EQUAL 1)
-    message(FATAL_ERROR "e2e [lease2 hook fast path]: expected 1 journal entry, saw ${_l2_journal}")
-endif()
+# 钩子库里留下一条待处理记录（提交阶段持锁期间的编辑走快路径）。
+ccg_run(hook status --project -o "${work}" --config lease2 --json)
+expect_rc(0 "lease2 hook fast path status")
+expect_out("\"pending\":1," "lease2 hook fast path: expected 1 backlog record")
 # 等后台全量跑完，随后的运行必须是干净的。
 execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 12)
 ccg_run(index "${work}/lease2" -o "${work}" --config lease2)

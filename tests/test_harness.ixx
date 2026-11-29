@@ -1,11 +1,10 @@
 module;
-// 环境变量写原语（_putenv_s 非标准 C，import std 不保证再导出）；
-// 读侧不在此列——一律经由 cg.util.cstd::get_env（微软侧 _dupenv_s
-// 安全变体），本单元不再直接触碰 std::getenv。
+// 环境变量的读与写一律经 cg.util.cstd（读微软侧走 _dupenv_s 安全变体，
+// 写微软侧走 _putenv_s），本单元不再直接触碰 std::getenv、_putenv_s、
+// setenv，所以全局模块片段不需要 <cstdlib>。
 // filesystem/fstream/system_error 一律经 import std 取用：此处绝不
 // 直接 include <filesystem>——项目的 C2801 垫片头会把经典定义与
 // std 模块的定义混进同一单元（_Path_iterator 私有成员冲突实测）。
-#include <cstdlib>
 #if defined(_MSC_VER) && defined(_DEBUG)
 // Debug CRT 的报告模式开关（仅 MSVC Debug 生效）：断言/abort 的默认
 // 目的地是桌面弹窗，无人值守的批量测试会被模态框卡死。
@@ -78,10 +77,10 @@ export namespace cg::test
      * @brief 环境变量的作用域级保存/恢复夹具。
      *
      * @internal 构造时记下当前值（含"未设置"这一形态）；析构时恢复原值，
-     * 原本不存在的变量按删除恢复（CRT 置空值即删除该变量），绝不用清空
-     * 整个环境块的方式恢复——那会清掉用户配置。中途 return 也由析构兜底，
-     * 不污染后续用例。写侧原语沿用既有用例的双平台写法（MSVC 的
-     * _putenv_s / POSIX 的 setenv 与 unsetenv）。
+     * 原本不存在的变量按删除恢复，绝不用清空整个环境块的方式恢复——那会
+     * 清掉用户配置。中途 return 也由析构兜底，不污染后续用例。读与写都走
+     * cg.util.cstd 的封装（Windows 上 _putenv_s / POSIX 上 setenv 与
+     * unsetenv），夹具自己不分平台。
      */
     struct EnvScope
     {
@@ -100,28 +99,21 @@ export namespace cg::test
         /** @brief 在作用域内设新值（随后析构仍恢复构造时的原值）。 */
         void set(std::string_view value) const
         {
-#if defined(_WIN32)
-            _putenv_s(name.c_str(), std::string{value}.c_str());
-#else
-            ::setenv(name.c_str(), std::string{value}.c_str(), 1);
-#endif
+            static_cast<void>(cg::util::cstd::set_env(name.c_str(), value));
         }
 
         /** @brief 立即恢复构造时的原值（中途复位用；析构再调一次幂等）。 */
         void restore() const
         {
-#if defined(_WIN32)
-            _putenv_s(name.c_str(), saved ? saved->c_str() : "");
-#else
-            if (saved)
+            if (saved.has_value())
             {
-                ::setenv(name.c_str(), saved->c_str(), 1);
+                static_cast<void>(
+                    cg::util::cstd::set_env(name.c_str(), *saved));
             }
             else
             {
-                ::unsetenv(name.c_str());
+                static_cast<void>(cg::util::cstd::unset_env(name.c_str()));
             }
-#endif
         }
 
         ~EnvScope() { restore(); }
@@ -176,7 +168,7 @@ export namespace cg::test
      */
     inline void remove_sqlite_db(const std::filesystem::path& db_path)
     {
-        std::error_code ec;
+        std::error_code   ec;
         const std::string p{db_path.string()};
         std::filesystem::remove(db_path, ec);
         std::filesystem::remove(p + "-wal", ec);

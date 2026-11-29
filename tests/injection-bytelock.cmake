@@ -6,7 +6,9 @@
 #
 # 本闸门把伪造的 Grep hook JSON 喂给真实
 # `ccg hook pretooluse` 处理器，并断言 additionalContext
-# 与已锁定的注入规格逐字节一致。合成语料源
+# 与已锁定的注入规格逐字节一致：带工具调用编号的正则条目跑启动器
+# 加工作进程与原地两条路，两条路的输出都必须等于锁定的字节。
+# 合成语料源
 # （tests/fixtures/injection/corpus/）与锁清单
 # （tests/fixtures/injection/byte-lock.json）随仓库分发；
 # 参考库不落库——测试期把语料拷进构建树工作目录、

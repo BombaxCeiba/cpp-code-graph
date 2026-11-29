@@ -46,14 +46,18 @@ detect-changes、增量监听模式、MCP/serve。
 
 sqlpp23 的两个模块（`sqlpp23.core`、`sqlpp23.sqlite3`）不设包装，由用到
 它的单元直接导入：数据库层的 `cg.db.tables` 四个子模块、`cg.db.store`、
-`cg.db.query` 的五个子模块，`cg.msbuild` 层的 `cg.msbuild.tables`、
-`cg.msbuild.wrap`、`cg.msbuild.pipeline.wraplog`，
+`cg.db.query` 的五个子模块、`cg.db.hookjournal.connection`，`cg.msbuild`
+层的 `cg.msbuild.tables`、`cg.msbuild.wrap`、`cg.msbuild.pipeline.wraplog`，
 `cg.analysis.external`（在连接上执行一条删除语句），以及 tests 的
-handle 与 schema-mirror 两个测试单元（只导入 `sqlpp23.sqlite3`，用它的
-连接类）。`sqlite3.h` 由 `cg.db.store`、`cg.db.native`、`cg.msbuild.wrap`、
-`cg.msbuild.pipeline.wraplog` 四个单元的全局模块片段包含（tests 的
-handle 与 schema-mirror 两个测试单元、纯 C 冒烟测试 `sqlite_smoke.c`
-也包含）。
+handle、schema-mirror、hookjournal、hookjournal.raw、hook.lookup 与
+hook.lookup.journal 六个测试单元（只导入 `sqlpp23.sqlite3`，用它的
+连接类；hook.lookup 与 hook.lookup.journal 同属一个测试程序，
+hookjournal.raw 是它们和钩子库测试程序共用的裸连接助手）。
+`sqlite3.h` 由 `cg.db.store`、`cg.db.native`、
+`cg.db.hookjournal.connection`、`cg.msbuild.wrap`、
+`cg.msbuild.pipeline.wraplog` 五个单元的全局模块片段包含（tests 的
+handle、schema-mirror、hookjournal、hookjournal.raw 与
+hook.lookup.journal 五个测试单元、纯 C 冒烟测试 `sqlite_smoke.c` 也包含）。
 
 | 模块 | 文件 | 导入（项目内） | GMF 第三方 include | 职责 |
 |---|---|---|---|---|
@@ -63,7 +67,8 @@ handle 与 schema-mirror 两个测试单元、纯 C 冒烟测试 `sqlite_smoke.c
 | `cg.cli.scan.names` | `src/cli/cli.scan.names.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util.regex`、`cg.db.schema`、`cg.db.store`、`cg.db.query.dumpkeys`；`cg.cli.hook` 导入它 | — | 钩子受限正则路径的符号名表扫描：按段物化符号名、逐名匹配，先按全匹配扫一遍，零命中且模式不能匹配空串时再按部分匹配重扫一遍，返回命中名与步数触限的名字数（属于产出最终命中名的那一遍）；段间与段内截止探针由调用方以可调用对象注入，触线即整体放弃。不读环境变量、不读时钟、不决定命中之后的出口 |
 | `cg.cli.lookup.name` | `src/cli/cli.lookup.name.ixx`（不经总接口 `cg.cli` 再导出） | 只导入标准库；`cg.cli.hook` 导入它 | — | 钩子查找路径对符号名的两处形态判定：限定链在尖括号之外最后一个双冒号处切开（模板实参里的双冒号不是分隔符）；名字能否原样当作查找模式重查回来（裸标识符不受长度护栏约束，其余形态不超过模式长度上限、不含正则特殊字符与控制字符、尖括号之外没有双冒号；噪声词由调用方结合词表排除）。纯字符串判定，不碰库 |
 | `cg.cli.render.disclose` | `src/cli/cli.render.disclose.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util`；`cg.cli.hook` 导入它 | — | 钩子注入文本的纯字符串组装：字节上限的 UTF-8 序列安全前缀、显示截断、预算保险丝、超限分级信封（命中总数、能原样重查的名字里字典序最小的前几名、一行收窄建议，未判定数不为零时首行注明）、步数上限披露行与把它接在正文之后的预算内拼接。不碰库、不碰截止探针 |
-| `cg.db` | `src/db/db.ixx` + `cg.db.schema`（`db.schema.ixx`）、`cg.db.store`（`db.store.ixx`）、`cg.db.query`（`db.query.ixx`）；另有 `cg.db.native`（`db.native.ixx`，不经总接口 `cg.db` 再导出） | — | `sqlite3.h` | 经 sqlpp23 使用 SQLite：打开/PRAGMA/DDL、字符串驻留表、upsert（files/symbols/edges/includes/imports）、按文件清除、全部查找与遍历形态的查询、stats。`cg.db.native` 是 SQLite 原生接口的拥有型封装（`NativeStatement`、`NativeText`、`exec_native`）：采集库的引导步骤经它的语句对象与执行助手；图存储的三张旁路表由图存储单元自己的拥有型指针持有，只从这里取库分配文本的拥有者。对 libclang 一无所知 |
+| `cg.cli.hook.lookup` | `src/cli/cli.hook.lookup.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util`、`cg.util.cstd`、`cg.db.hookjournal`、`cg.cli.layout`；`cg.cli.hook` 导入它 | — | 搜索前钩子受限正则查询的"启动器加工进程"协议：启动器（写票、派生、限时等待、认领或脱离）、工作进程的协议（读票、算文本、写记录或删票）、搜索后钩子的记录分支（认领、注入、限量轮询）、假工作进程的测试注入缝，以及开关与时限的环境变量读法。算文本与发送两件事经回调交给它；不导入 `cg.cli.hook` |
+| `cg.db` | `src/db/db.ixx` + `cg.db.schema`（`db.schema.ixx`）、`cg.db.store`（`db.store.ixx`）、`cg.db.query`（`db.query.ixx`）；另有 `cg.db.native`（`db.native.ixx`）、`cg.db.hookjournal`（`db.hookjournal.ixx`）与它的连接层 `cg.db.hookjournal.connection`（`db.hookjournal.connection.ixx`），均不经总接口 `cg.db` 再导出 | — | `sqlite3.h` | 经 sqlpp23 使用 SQLite：打开/PRAGMA/DDL、字符串驻留表、upsert（files/symbols/edges/includes/imports）、按文件清除、全部查找与遍历形态的查询、stats。`cg.db.native` 是 SQLite 原生接口的拥有型封装（`NativeStatement`、`NativeText`、`exec_native`）：采集库的引导步骤经它的语句对象与执行助手；图存储的三张旁路表由图存储单元自己的拥有型指针持有，只从这里取库分配文本的拥有者。`cg.db.hookjournal` 是钩子摘要积压的存放库，一个主库旁边可以随时丢弃的旁路库（坏了、丢了只丢一轮结论，不碰索引）：记录、认领（至多一次、只看入口时刻的上限之内）、放回、老化、投递计数的各个动作；`cg.db.hookjournal.connection` 管它的连接：三档打开方式（读写不建，给不该建库的路径——冲刷入口与发完删行、状态命令、工作进程读票、搜索后钩子的记录分支；读写带建、坏库删掉重建，给写记录与记投递；读写带建、坏库原样报错，给启动器写票）、结构版本号的核对与重建、事务守卫、语句的惰性预编译与公共跑法。两者与图存储单元互不依赖。对 libclang 一无所知 |
 | `cg.db.tables` | `src/db/db.tables.ixx`（入口，自身不声明任何内容，只再导出下面四个子模块；不经总接口 `cg.db` 再导出）+ `cg.db.tables.core`（`db.tables.core.ixx`）、`cg.db.tables.graph`（`db.tables.graph.ixx`）、`cg.db.tables.sites`（`db.tables.sites.ixx`）、`cg.db.tables.analysis`（`db.tables.analysis.ixx`） | — | `sqlpp23/core/name/create_name_tag.h`（仅宏） | sqlpp23 表模型（命名空间 `cg::db::tab`），手写形状，表与表互不引用：`core` 是元数据与字符串表、kind/边类型字典、sqlite 目录表的只读模型、文件登记、指纹、失败条目、实时变更协调各表，加聚合与连接用的全部别名标签；`graph` 是符号、边、包含、导入四张表；`sites` 是类型线索与调用点两张表；`analysis` 是传播槽、透传包装、实例桥传入侧与体内调用侧、符号贡献登记五张表。用到表模型名字的单元自己 `import cg.db.tables;` |
 | `cg.clang` | `src/clang/clang.ixx` + `cg.clang.loader`、`cg.clang.capi`（`clang.capi.ixx`）、`cg.clang.driver`、`cg.clang.tu`（`clang.tu.ixx`）、`cg.clang.compile_db`（`clang.compile_db.ixx`）、`cg.clang.bmi` | `cg.util` | `clang-c/Index.h`（仅在 `cg.clang.capi` 中） | `cg.clang.capi` 再导出 CX 类型 + RAII（`Str`、`Index`、`Tu`）+ 薄游标门面（kind/spelling/location/children/…）；`cg.clang.tu` 解析 + 诊断；`cg.clang.compile_db` 读取 compile_commands.json、对命令串分词、构建每 TU 的 argv |
 | `cg.extract` | `src/extract/extract.ixx` + `cg.extract.model`（`extract.model.ixx`）、`cg.extract.visitor`（`extract.visitor.ixx`） | `cg.clang`、`cg.util` | — | `cg.extract.model` 的纯记录类型（`SymbolRec`、`EdgeRec`、`IncludeRec`、`ImportRec`、`TuExtract`）+ 那个唯一的 `unique_key` 构建器（单一事实来源，§4）；`cg.extract.visitor` 遍历一个 TU 的游标树并产出记录（具名模块 import 来自 `CXCursor_ModuleImportDecl`、主文件过滤）。纯函数：无 DB、无 I/O |
@@ -134,7 +139,7 @@ flowchart LR
 | 操作系统句柄、系统缓冲、动态库句柄、映射视图、接口指针 | `cg.util.handle`（`src/util/util.handle.ixx`）、`cg.util.platform`（`src/util/util.platform.ixx`） | `cg.util.handle` 给出通用拥有型句柄 `Owned` 与一组删除器，`cg.util.ownedptr` 给出带删除器的拥有型指针 `OwnedPtr`，C 接口经出参交回的指针直接写进它；两者都不分配堆内存，可以放在钩子与子进程派生的路径上；`cg.util.platform` 的函数取到句柄即接管。崩溃路径的系统调用归 `cg.util.crashdump`（`src/util/util.crashdump.ixx`），C 运行库差异归 `cg.util.cstd`（`src/util/util.cstd.ixx`） |
 | LLVM 引擎库的装载 | `cg.clang.loader`（`src/clang/clang.loader.ixx`）、`cg.clang.capi.api`（`src/clang/clang.capi.api.ixx`） | `Library` 拥有动态库句柄，析构时卸载；装载成功后交出所有权，引擎库按设计常驻到进程退出（§9） |
 | libclang 交出的字符串、翻译单元、索引、诊断、记号数组、覆写游标数组 | `cg.clang.capi.api`、`cg.clang.capi.model`、`cg.clang.capi.cursor`、`cg.clang.capi.type`（`src/clang/clang.capi*.ixx`） | `Str`、`Tu`、`Index`，以及门面模型与游标两个单元里放在 detail 命名空间的三个拥有者（单条诊断、记号数组、覆写游标数组）；取用与交还只在门面里出现 |
-| SQLite 原生接口 | `cg.db.store`（`src/db/db.store.ixx`）、`cg.db.native`（`src/db/db.native.ixx`） | 三张旁路表（协调审计表与头缓存两张表）的原生惰性语句由拥有型指针持有；`NativeStatement`、`NativeText`、`exec_native` 供需要手写语句的单元使用。类型化查询库 sqlpp23 自身的连接类与预编译语句类就是拥有者 |
+| SQLite 原生接口 | `cg.db.store`（`src/db/db.store.ixx`）、`cg.db.native`（`src/db/db.native.ixx`）、`cg.db.hookjournal.connection`（`src/db/db.hookjournal.connection.ixx`）与它之上的 `cg.db.hookjournal`（`src/db/db.hookjournal.ixx`） | 三张旁路表（协调审计表与头缓存两张表）的原生惰性语句由拥有型指针持有；`NativeStatement`、`NativeText`、`exec_native` 供需要手写语句的单元使用。类型化查询库 sqlpp23 自身的连接类与预编译语句类就是拥有者。钩子库连接层的连接是 sqlpp23 连接类的成员，语句槽（`NativeStatement`）声明在它之后、先于它销毁；要判断结果码的语句（事务的开始与结束、版本号、各条查询与更新）一律从步进的结局拿结果码，文本参数经 `bind_text`，只有建库的整段文本走 `exec_native` |
 | JSON（yyjson） | `cg.util.json`（`src/util/util.json.ixx`）与它的桥接层 `src/util/util.json.bridge.cpp` | 门面的析构函数与删除器各经配对的桥接释放函数恰好释放一次 |
 | 语法解析（tree-sitter） | `cg.util.treesit`（`src/util/util.treesit.ixx`） | `Tree`、`Parser` |
 | 正则（PCRE2） | `cg.util.regex`（`src/util/util.regex.ixx`）；`cg.util.pcre2` 只是纯再导出 | `Pattern` 拥有编译好的模式、匹配数据块与匹配上下文 |
@@ -397,11 +402,16 @@ _cpm_add_xxhash()
   （正是 sqlpp23 自己的模块测试模式）。这些坑是铁律（探针命中）：
   用 `std::int64_t` 不用 `int64_t`；select 结果以非 const 存储；
   `order_by(col.asc())`。
-- sqlite3.h 被 `cg.db.store`、`cg.msbuild.wrap`、`cg.msbuild.pipeline.wraplog`
-  三个单元的全局模块片段包含（tests 的 schema-mirror 测试单元也包含）。
-  宏不跨模块边界，所以用到 SQLITE_OPEN_* 旗标宏的单元只能自己包含；
+- sqlite3.h 被 `cg.db.store`、`cg.db.native`、`cg.db.hookjournal.connection`、
+  `cg.msbuild.wrap`、`cg.msbuild.pipeline.wraplog`
+  五个单元的全局模块片段包含（tests 的 handle、schema-mirror、hookjournal、
+  hookjournal.raw 与 hook.lookup.journal 五个测试单元也包含）。
+  宏不跨模块边界，所以用到 SQLITE_OPEN_* 旗标宏或结果码宏的单元只能自己
+  包含；
   `cg.db.store` 另直接调用预编译语句的绑定与执行、语句追踪等 sqlite3 C
-  接口，`cg.msbuild.wrap` 另执行裸 SQL 语句并调用
+  接口，`cg.db.native` 是那些调用唯一的封装处，`cg.db.hookjournal.connection`
+  只用旗标宏与结果码宏、语句经 `cg.db.native` 跑，`cg.msbuild.wrap`
+  另执行裸 SQL 语句并调用
   `sqlite3_busy_timeout`，`cg.msbuild.pipeline.wraplog` 只调用
   `sqlite3_busy_timeout`。src 下实际用到的旗标只有
   `SQLITE_OPEN_READWRITE` 与 `SQLITE_OPEN_CREATE`。

@@ -4,7 +4,8 @@
  * @brief .ccg 集中布局的路径推导与配置档案。
  *
  * 产出文件夹（-o，默认 $CCG_DB 或 ./.ccg）之下【每配置一个子目录】
- * `<folder>`/`<config>`/：ccg.db、BMI 缓存子树与 profile.json 全住里面；
+ * `<folder>`/`<config>`/：ccg.db、钩子摘要积压的存放库 ccg-hook.db、BMI
+ * 缓存子树与 profile.json 全住里面；
  * 引擎无关共享物（clang-cl 垫片、msbuild.json 注册表）留文件夹根。本模块
  * 是配置目录推导的唯一收口——仓内其余代码经此处的函数取路径，绝不散落
  * 自行拼接。
@@ -73,13 +74,23 @@ export namespace cg::cli
                 (fs::path{root} / config).lexically_normal().generic_string());
         }
 
+        /** @brief 配置目录里某个文件或子目录的规范化路径：本单元几条取路
+         *        径的函数共用。 */
+        [[nodiscard]]
+        inline auto file_under(
+            const std::string& config_dir,
+            std::string_view   file_name) -> std::string
+        {
+            return cg::util::norm_path((fs::path{config_dir} / file_name)
+                                           .lexically_normal()
+                                           .generic_string());
+        }
+
         /** @brief 配置目录内的库文件路径。 */
         [[nodiscard]]
         inline auto db_under(const std::string& config_dir) -> std::string
         {
-            return cg::util::norm_path((fs::path{config_dir} / db_file_name)
-                                           .lexically_normal()
-                                           .generic_string());
+            return file_under(config_dir, db_file_name);
         }
 
         /**
@@ -101,6 +112,38 @@ export namespace cg::cli
                     .parent_path()
                     .lexically_normal()
                     .generic_string());
+        }
+
+        /** @brief 钩子摘要积压的存放库文件的名字：与库文件同居配置目录，
+         *        可以随时丢弃。 */
+        inline constexpr std::string_view hook_db_file_name = "ccg-hook.db";
+        /** @brief 旧版钩子摘要积压目录的名字：见到就整个删掉，一个文件都
+         *        不读。 */
+        inline constexpr std::string_view legacy_digest_dir_name =
+            "hook-digest";
+
+        /** @brief 配置目录内的钩子库文件路径。 */
+        [[nodiscard]]
+        inline auto hook_db_under(const std::string& config_dir) -> std::string
+        {
+            return file_under(config_dir, hook_db_file_name);
+        }
+
+        /** @brief 拥有某个库文件的配置目录里的钩子库文件路径。 */
+        [[nodiscard]]
+        inline auto hook_db_for(std::string_view db_file) -> std::string
+        {
+            return hook_db_under(config_dir_of_db(db_file));
+        }
+
+        /** @brief 同一配置目录里旧版积压目录的路径（已弃用，只为删除它）。 */
+        [[nodiscard]]
+        inline auto legacy_digest_dir_for(std::string_view db_file)
+            -> std::string
+        {
+            return file_under(
+                config_dir_of_db(db_file),
+                legacy_digest_dir_name);
         }
 
         /**

@@ -595,6 +595,59 @@ namespace
             "the cleared parameter reads as NULL, so the sum is NULL");
     }
 
+    /** @brief 绑文本：中文按字节原样读回；空串绑成空文本而不是空值；中间
+     *          带零字符的文本按字节数保留，长度也按字节数算。 */
+    void native_statement_bind_text(R& r)
+    {
+        sqlpp::sqlite3::connection db = open_memory_db();
+        sqlite3*                   raw = db.native_handle();
+        std::expected<dbn::NativeStatement, std::string> echo =
+            dbn::NativeStatement::prepare(raw, "SELECT ?1;");
+        cg::test::check(r, echo.has_value(), "the echo select prepares");
+        constexpr std::string_view chinese = "模块/文件.cpp";
+        cg::test::check(
+            r,
+            echo->bind_text(1, chinese) == SQLITE_OK,
+            "binding text reports success");
+        cg::test::check(
+            r,
+            echo->step().has_row() && echo->column_text(0) == chinese,
+            "the bound text reads back byte for byte");
+        constexpr std::string_view with_zero{"a\0b", 3};
+        cg::test::check(
+            r,
+            echo->reset() == SQLITE_OK
+                && echo->bind_text(1, with_zero) == SQLITE_OK,
+            "text with an embedded zero binds after a reset");
+        cg::test::check(
+            r,
+            echo->step().has_row() && echo->column_text(0) == with_zero,
+            "the embedded zero survives and the view keeps three bytes");
+        std::expected<dbn::NativeStatement, std::string> probe =
+            dbn::NativeStatement::prepare(
+                raw,
+                "SELECT ?1 IS NULL, length(CAST(?1 AS BLOB));");
+        cg::test::check(r, probe.has_value(), "the probe select prepares");
+        cg::test::check(
+            r,
+            probe->bind_text(1, std::string_view{}) == SQLITE_OK,
+            "binding an empty view reports success");
+        cg::test::check(
+            r,
+            probe->step().has_row() && probe->column_int64(0) == 0
+                && probe->column_int64(1) == 0,
+            "an empty view binds as empty text, not as NULL");
+        cg::test::check(
+            r,
+            probe->reset() == SQLITE_OK
+                && probe->bind_text(1, with_zero) == SQLITE_OK,
+            "text with an embedded zero binds to the probe");
+        cg::test::check(
+            r,
+            probe->step().has_row() && probe->column_int64(1) == 3,
+            "the length of text with an embedded zero counts bytes");
+    }
+
     /** @brief 只能移动：移动后源为空，目标接管；移动赋值先销毁目标原有
      *          的语句；被移动走的对象上各成员函数按误用处理，不抛。 */
     void native_statement_move(R& r)
@@ -648,6 +701,7 @@ namespace
         cg::test::check(
             r,
             first->bind_int64(1, 1) == SQLITE_MISUSE
+                && first->bind_text(1, "x") == SQLITE_MISUSE
                 && first->reset() == SQLITE_MISUSE,
             "binding and resetting a moved-from statement report misuse");
         cg::test::check(
@@ -1388,6 +1442,9 @@ namespace
     const cg::test::Registrar REG_NATIVE_BIND{
         "db.native_statement_bind_and_reset",
         &native_statement_bind_and_reset};
+    const cg::test::Registrar REG_NATIVE_BIND_TEXT{
+        "db.native_statement_bind_text",
+        &native_statement_bind_text};
     const cg::test::Registrar REG_NATIVE_MOVE{
         "db.native_statement_move",
         &native_statement_move};

@@ -656,8 +656,13 @@ ccg hook status --project|--user [--json]
 ```
 
 在 Claude Code 的 `settings.json` 里注册或移除 ccg 的条目：一个
-`PostToolUse` 钩子（匹配器 `Edit|Write|MultiEdit|Update`）在每次
-编辑之后经 `ccg update` 刷新数据库，并以一行波及面摘要作答；一个
+`PostToolUse` 钩子（匹配器
+`Edit|Write|MultiEdit|Update|Grep|Bash|PowerShell|Search`）在每次
+编辑之后经 `ccg update` 刷新数据库，并以一行波及面摘要作答，在
+Grep、Bash、PowerShell、Search 四种搜索工具跑完之后补送晚到的
+正则查询结果；一个 `PostToolUseFailure` 钩子（匹配器
+`Grep|Bash|PowerShell|Search`）在搜索类工具失败之后做同一件事；
+一个
 `SessionStart` 钩子以一行数据库状态作答；一个 `UserPromptSubmit`
 钩子报告在刷新批次运行期间堆积起来的编辑结论；一个
 `PreToolUse` 钩子（匹配器 `Grep|Bash|PowerShell|Search|Read|Glob`）
@@ -667,11 +672,13 @@ ccg hook status --project|--user [--json]
 之前丢弃非搜索命令），或 Search 工具载荷的字段。Read 与 Glob
 完全不携带搜索意图：它们只是投递载体——处理器跳过意图提取与
 符号查询，只运行下述的积压投递检查。PreToolUse 处理器的每一次
-静默退出（零命中、一道提取闸门婉拒、一个截止期、或任何
+静默退出（零命中、一道提取闸门婉拒、一个截止期、正则查询脱离、
+或任何
 Read/Glob 调用）都顺手通过下一个 PostToolUse 编辑所用的同一个
 `hook_digest_flush(Opportunistic)` 投递钩子摘要积压——没有
-journal 目录、有争用的锁、活跃的认领租约、未收敛的队列、空的
-积压，全都以零代价返回，且绝不拉起子进程。这正是让批量编辑会话
+钩子库文件、一分钟内有别人正在认领、活跃的认领租约、未收敛的
+队列、空的积压，全都以零代价返回；捎带本身绝不拉起子进程（受限
+正则查询可能由工作进程去查，见下文）。这正是让批量编辑会话
 的最后一批在模型转入纯查询/阅读（没有进一步编辑、没有用户提示）
 之后仍能到达模型的原因；注入了符号事实的命中不搭车（1400 字节
 的注入信封保持不混合，积压等待下一次静默退出）。所有应答都采用
@@ -705,7 +712,13 @@ OR 形态，以同样方式合并。存活下来的分支一起加载各自的�
 字符的运算符名、超过长度护栏的描述型长名不占名额，一个都没有
 时不列名字。有名字因步数上限未判定时，每个注入出口都披露它们
 的数目（信封首行紧跟总数，其余出口在末尾加一行）；两层都零
-命中时照旧静默。
+命中时照旧静默。负载带工具调用编号时，受限正则路径由"启动器加
+工作进程"去查：启动器把请求（模式原文、路径过滤串）写进钩子库里
+的正则查询记录表，派一个工作进程去算，自己最多等 300 毫秒；按时
+结束就认领、注入，超时就静默返回，由 PostToolUse（或
+PostToolUseFailure）钩子在工具调用之后补送。没走成启动器（开关关
+着、没有编号、票写不出、工作进程没起来）就回原地查询；渲染代码
+两条路共用，注入的文本逐字节相同。
 Bash 与 PowerShell 命令把抽取出的 `rg`/`Select-String` 模式
 送进同一道闸门：多请求或通配路径的命令保持静默，`-F`/
 `-SimpleMatch` 字面量仅当它本身是裸标识符链时通过（固定多模式
@@ -723,8 +736,9 @@ Grep 的 `path` 输入按定义位置预筛候选，可把列表折叠成五行�
 形态。两种格式都以各自的固定降级规则遵守 1400 字节预算。
 
 Grep 期注入的运行时环境开关（钩子运行时，不是上面的索引诊断
-表；每进程读取一次并缓存——钩子对每个工具事件都是新进程，所以
-这至多是每事件一次解析，热路径上的重复检查是纯内存读取）：
+表；两个正则开关每进程读取一次并缓存——钩子对每个工具事件都是
+新进程，所以这至多是每事件一次解析，热路径上的重复检查是纯内存
+读取；启动器的五个变量每次都读、不缓存，生产环境都不设置）：
 
 | 开关 | 效果 |
 |---|---|
@@ -733,6 +747,11 @@ Grep 期注入的运行时环境开关（钩子运行时，不是上面的索引
 | `CCG_PRETOOLUSE_REGEX_PARTIAL=1` | 启用受限正则路径的第二层：全匹配扫描零命中且模式不能匹配空串时，再按部分匹配语义（模式覆盖名字里的一段，同样的步数上限与截止期探测）重扫一遍，命中走同样的三档出口 |
 | `CCG_PRETOOLUSE_REGEX_PARTIAL=0` | 停用第二层（路径在全匹配扫描之后即止） |
 | 未设置或任何其他值 | 两个开关各自回退到内建默认值（当前均为启用——闭卷配对评测发现正则路径无害，因此默认随产品开启），在此处与 REALTIME.md 中均有文档 |
+| `CCG_PRETOOLUSE_LOOKUP_WORKER=0` | 回到单进程：受限正则路径一律原地查，不派工作进程；未设置或任何其他值都开着 |
+| `CCG_HOOK_LOOKUP_WAIT_MS=<毫秒>` | 启动器等工作进程的上限，默认 300（与进程的绝对截止余量二者取小，不为正就回原地查询） |
+| `CCG_HOOK_LOOKUP_POST_WAIT_MS=<毫秒>` | 搜索后钩子等待上限的封顶，默认 1500（实际上限取三者最小：这个封顶、工作进程的剩余预算加 200、本进程的绝对截止余量） |
+| `CCG_HOOK_LOOKUP_WORKER_BUDGET_MS=<毫秒>` | 工作进程的总预算，默认 5000（经 `CCG_HOOK_TOTAL_BUDGET_MS` 与 `CCG_HOOK_POST_RESERVE_MS` 交下去，预留为 0；放弃线是总预算减 800 毫秒查询余量） |
+| `CCG_HOOK_LOOKUP_POLL_MS=<毫秒>` | 搜索后钩子只有票时的轮询间隔，默认 5（至少 1） |
 
 第一个开关只治理正则路径——分支拆分与多模式查找永远开启。第二个
 开关只治理第二层，第一个开关关闭时它不起作用。Windows
@@ -742,23 +761,26 @@ Grep 期注入的运行时环境开关（钩子运行时，不是上面的索引
 
 **快速路径。** 当一次编辑到达时，另一个 `ccg update` 正持有
 活跃的认领租约，PostToolUse 钩子不拉起刷新，也不查询影响面：
-它把文件入队进 `pending_updates`（主键去重）并在
-`<ccg.db dir>/hook-digest/` 下写一条 journal 条目，随即返回
-（远低于一秒）。若 SQLite 的单一写者正忙（批次持有写锁），入队
-退化为一条 `need_drain` journal 条目，批次收敛后并入队列——它
-绝不在没入队时宣称入队过。
+它把文件入队进 `pending_updates`（主键去重），并往钩子库
+（`<ccg.db dir>/ccg-hook.db`，主库旁边一个可以随时丢弃的小
+数据库）写一条记录，随即返回（远低于一秒）。若 SQLite 的单一
+写者正忙（批次持有写锁），那条记录带上"还没进队列"标记，批次
+收敛后由下一次冲刷并入队列——它绝不在没入队时宣称入队过。钩子
+库不碰主库的写路径；写不进去时静默放弃那条记录。
 
 **批次结论。** 一旦不再有活跃认领且 `pending_updates` 为空，
 下一个 `UserPromptSubmit`（或下一次 PostToolUse 编辑、PreToolUse
 处理器的任何一次静默退出——包括每一次 Read 与 Glob 调用——或
-作为崩溃兜底的 SessionStart）认领 journal 条目，针对*已刷新的*
+作为崩溃兜底的 SessionStart）认领钩子库里的记录，针对*已刷新的*
 数据库重算每个文件的影响面（符号、直接/传递消费者、风险档、
 头部消费者），并注入一条封顶 1200 字节的合并 `additionalContext`。
-重复的路径、符号与渲染摘要被折叠；已注入的条目被删除且绝不
+重复的路径、符号与渲染摘要被折叠；已注入的记录被删除且绝不
 重播。认领与发送之间崩溃会损失一轮，而不是重复报告。每次经
-PreToolUse 静默退出完成的投递在 journal 目录留下一个
-`flushed-pretooluse-*` 标记（24 小时后老化删除）；`ccg hook
-status --json` 把它们的数量报告为 `digest.preToolUseFlushes`。
+PreToolUse 静默退出完成的投递在钩子库里记一次投递（二十四小时
+后老化删除）；`ccg hook status --json` 把它们的数量报告为
+`digest.preToolUseFlushes`。从摘要还走文件目录的旧版本升级时，
+旧的 `hook-digest/` 目录会被整个删掉、一个文件都不读，其中还没
+汇报的积压随之丢弃。
 
 - `--project` 目标是 `./.claude/settings.json`（从目标仓库根
   运行）；`--user` 目标是家目录的 `~/.claude/settings.json`。
@@ -772,7 +794,9 @@ status --json` 把它们的数量报告为 `digest.preToolUseFlushes`。
   无法解析的文件被拒绝，绝不被改写。重跑 `install` 会收敛
   （自有条目被替换，而不是被复制）。
 - **既有安装的升级路径** — 例如 PreToolUse 匹配器从 `Grep`
-  长成 `Grep|Bash|PowerShell|Search` 之后：重跑 `ccg hook
+  长成 `Grep|Bash|PowerShell|Search` 之后，又如 PostToolUse 匹配器
+  加上四种搜索工具、多出 `PostToolUseFailure` 事件之后：重跑
+  `ccg hook
   install`（自有条目按其命令被识别——无论带着什么匹配器——并
   被改写为当前规格），然后重启 Claude Code 会话——宿主在会话
   开始时给钩子拍快照，所以会话中途改动的条目在重新启动（或在
@@ -790,7 +814,9 @@ status --json` 把它们的数量报告为 `digest.preToolUseFlushes`。
   脚本转发到的 stdin-JSON 入口（它们不接受范围旗标；
   `-o DIR`/`$CCG_DB`/`--config` 与处处一样选择数据库）。
   `ccg hook status --json` 额外为运维人员报告一个
-  `digest: {dir, pending, claimed, needDrain}` 摘要。
+  `digest: {db, pending, claimed, needDrain, preToolUseFlushes}`
+  摘要：`db` 是钩子库文件的路径（文件不存在时也照报），其余四
+  个是钩子库里的计数，钩子库不存在、打不开或结构不符时一律为 0。
 
 退出码：0 正常（包括"无可卸载"），1 运行时错误（脚本缺失、
 设置不可读/可写但被拒绝），2 用法（动作缺失/未知、范围缺失或

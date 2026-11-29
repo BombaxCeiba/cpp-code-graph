@@ -148,6 +148,9 @@ export namespace cg::cli
                || *cmd == Invocation::Cmd::Hook)
                 ? 1
                 : 0; // index 根可缺（档案复跑）
+        // hook 的操作数是 <动作> [键]：处理器动作只带动作名，启动器派生的工
+        // 作进程动作另带一个工具调用编号当键；只许一个操作数的动作由钩子入
+        // 口自己把关。
         const std::size_t max_operands =
             (*cmd == Invocation::Cmd::Index || *cmd == Invocation::Cmd::Changes
              || *cmd == Invocation::Cmd::Update)
@@ -157,7 +160,7 @@ export namespace cg::cli
                        : (*cmd == Invocation::Cmd::Config
                               ? 3
                               : (*cmd == Invocation::Cmd::Hook
-                                     ? 1
+                                     ? 2
                                      : min_operands)));
 
         bool saw_no_dispatch = false;
