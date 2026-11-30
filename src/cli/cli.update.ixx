@@ -15,11 +15,11 @@ import cg.util.cstd;
 import cg.db;
 import cg.clang;
 import cg.graph;
-import cg.msbuild;
 import cg.cli.parse;
 import cg.cli.render;
 import cg.cli.runners;
 import cg.cli.layout;
+import cg.cli.update.refresh;
 
 namespace
 {
@@ -131,520 +131,6 @@ export namespace cg::cli
             return out;
         }
 
-        /**
-         * @brief 项目文件行重采集联动的参数面。
-         *
-         * @internal run_update 传给重采集管线各段的公共参数。content_hash
-         * 复用宿主的哈希回调（与 TU 批的出队判定同一单点）；claim_lost 是
-         * 引用出参——静默窗内声明被偷时置位，宿主的 peek 循环据此停轮，
-         * 把队列交给偷取者。
-         */
-        struct ProjectRefreshArgs
-        {
-            cg::db::GraphStore& store;
-            const Invocation&   inv;
-            const std::string&  holder;
-            std::int64_t        lease_ms;
-            std::int64_t        refresh_debounce_ms;
-            bool&               claim_lost;
-
-            /** @brief 出队判定与哈希回调共用的内容哈希单点。 */
-            const std::function<std::string(const std::string&)>& content_hash;
-        };
-
-        /**
-         * @brief 无条件出队一组队列行（tracked=false 通道）。
-         *
-         * @internal 服务两类行：成功采集后的项目行（信号已被一次完整重
-         * 采集消费）与联动无处可去的行（留着只会让 peek 永远返回它们）。
-         * 与 TU 批的覆盖判定无关——那些行走 clear_covered 的快照复核
-         * 通道。
-         */
-        auto dequeue_untracked(
-            const ProjectRefreshArgs&       args,
-            const std::vector<std::string>& which) -> void
-        {
-            std::vector<cg::db::PendingClearInput> clear;
-            clear.reserve(which.size());
-            for (const std::string& f : which)
-            {
-                clear.push_back(
-                    cg::db::PendingClearInput{.path = f, .tracked = false});
-            }
-            args.store.clear_covered(
-                clear,
-                args.content_hash,
-                args.holder,
-                args.lease_ms);
-        }
-
-        /**
-         * @brief 失败镜像重入队：把派生前已出队的项目行原样放回队列。
-         *
-         * @internal 保住"下一次事件重试"的联动语义——行在派生前删除
-         * （见 spawn_capture_and_settle 的事务次序），失败路径把它们送
-         * 回来。入队失败（库锁死等超时）时行已不可恢复地离开队列：如实
-         * 告警，用户下一次保存该文件即自愈。
-         */
-        auto requeue_project_lines(
-            const ProjectRefreshArgs&       args,
-            const std::vector<std::string>& lines) -> void
-        {
-            try
-            {
-                args.store.enqueue_pending(lines);
-            }
-            catch (const std::exception&)
-            {
-                std::println(
-                    std::cerr,
-                    "ccg update: could not re-queue the project line{} after "
-                    "the failed refresh",
-                    lines.size() == 1 ? "" : "s");
-            }
-        }
-
-        /**
-         * @brief 把 peek 出的项目文件行映射到应重采集的配置目标。
-         *
-         * @internal 逐行调用 project_refresh_target_for（联动判定的唯一
-         * 收口）：命中的行合并进一次重采集（同一配置），未命中的行（根
-         * 外属性文件等）由调用方按未跟踪出队。目标取首个命中——多行命中
-         * 同一配置目录时一次采集覆盖全部。
-         *
-         * @param registry 已加载的注册表。
-         * @param project_root 项目根（正斜杠、规范化）。
-         * @param inv 调用面（配置名参与注册表条目匹配）。
-         * @param lines peek 出的项目文件行。
-         * @param matched 命中的行（出参，按输入序）。
-         * @param unmatched 未命中的行（出参，按输入序）。
-         *
-         * @return 命中时给出目标配置；全部未命中时为 nullopt。
-         */
-        [[nodiscard]]
-        auto match_refresh_lines(
-            const cg::msbuild::Registry&    registry,
-            const std::string&              project_root,
-            const Invocation&               inv,
-            const std::vector<std::string>& lines,
-            std::vector<std::string>&       matched,
-            std::vector<std::string>&       unmatched)
-            -> std::optional<cg::msbuild::ProjectRefreshTarget>
-        {
-            std::optional<cg::msbuild::ProjectRefreshTarget> target;
-            for (const std::string& line : lines)
-            {
-                auto candidate = cg::msbuild::project_refresh_target_for(
-                    registry,
-                    project_root,
-                    inv.config_name,
-                    line);
-                if (candidate.has_value())
-                {
-                    matched.push_back(line);
-                    if (!target.has_value())
-                    {
-                        target = std::move(candidate);
-                    }
-                }
-                else
-                {
-                    unmatched.push_back(line);
-                }
-            }
-            return target;
-        }
-
-        /**
-         * @brief 静默窗去抖：等队列静默或到达硬上限后再发起重采集。
-         *
-         * @internal 期间的新行入队会重置窗口（IDE 连发保存在窗口内合并
-         * 进同一次采集），租约照常心跳；30 秒硬上限后照发（宁可多采集，
-         * 绝不丢事件）。心跳 peek 发现声明被偷时置 args.claim_lost 并返
-         * 回 false——队列归偷取者，调用方以 "yielded" 让外层停轮。
-         *
-         * @return true = 窗口已过，可继续联动；false = 声明被偷，须让位。
-         */
-        [[nodiscard]]
-        auto wait_quiet_window(
-            const ProjectRefreshArgs&       args,
-            const std::vector<std::string>& lines) -> bool
-        {
-            const auto window_start = std::chrono::steady_clock::now();
-            auto       quiet_since = window_start;
-            std::vector<std::string> queue_face = lines;
-            for (;;)
-            {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - window_start >= std::chrono::seconds{30}
-                    || now - quiet_since >= std::chrono::milliseconds{
-                           args.refresh_debounce_ms})
-                {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds{250});
-                const cg::db::PendingPeek beat =
-                    args.store.peek_pending(args.lease_ms, args.holder);
-                if (beat.claim_lost)
-                {
-                    std::println(
-                        std::cerr,
-                        "ccg update: claim stolen during the refresh "
-                        "debounce - stopping; the new holder continues");
-                    args.claim_lost = true;
-                    return false;
-                }
-                if (beat.files != queue_face)
-                {
-                    quiet_since = now;
-                    queue_face = beat.files;
-                }
-            }
-            return true;
-        }
-
-        /**
-         * @brief 哈希门：求值输入快照与当前输入全等则本次事件可被现有
-         *        语料吸收。
-         *
-         * @internal 与求值通道成对，插在静默窗之后、capture 锁探测之前：
-         * 重采前先问"求值输入变没变"。快照由成功求值采集的尾部写回
-         * （import 闭包是求值腿的免费产物）；读侧全等 = 本次事件已被现有
-         * 语料覆盖——吸收行、跳过重采（IDE 保存未落实质变化是联动事件的
-         * 大多数形态）。任何不等（无快照/文件哈希变/环境身份变/坏行）按
-         * "变"处理，走既有采集联动。msbuild/cl 的"当前值"口径 = 下一轮
-         * 采集的发现缓存会复用的注册表路径——与采集侧同一决策面，不会出
-         * 现"门说变、采集却复用旧路径"的门-采集失配循环。
-         *
-         * @return true = 全等（调用方吸收行并跳过重采）；false = 有差异
-         *         或无快照（继续既有采集联动）。
-         */
-        [[nodiscard]]
-        auto refresh_snapshot_absorbs(
-            const ProjectRefreshArgs&                args,
-            const cg::msbuild::Registry&             registry,
-            const std::string&                       project_root,
-            const cg::msbuild::ProjectRefreshTarget& target) -> bool
-        {
-            const auto snapshot = cg::msbuild::eval::load_refresh_snapshot(
-                cg::msbuild::eval::refresh_snapshot_path(
-                    project_root,
-                    target.stem));
-            if (!snapshot.has_value())
-            {
-                return false;
-            }
-            const auto entry = std::ranges::find(
-                registry.entries,
-                target.stem,
-                &cg::msbuild::RegistryEntry::name);
-            if (entry == registry.entries.end())
-            {
-                return false;
-            }
-            const std::string mismatch =
-                cg::msbuild::eval::refresh_snapshot_unchanged(
-                    *snapshot,
-                    entry->msbuild,
-                    entry->cl,
-                    cg::msbuild::eval::vc_targets_dir_of(
-                        cg::msbuild::eval::vs_root_of(entry->msbuild)));
-            if (mismatch.empty())
-            {
-                if (args.inv.verbose)
-                {
-                    std::println(
-                        std::cerr,
-                        "ccg update: project refresh skipped - "
-                        "evaluation inputs unchanged since the last capture "
-                        "({} file{} watched)",
-                        snapshot->files.size(),
-                        snapshot->files.size() == 1 ? "" : "s");
-                }
-                return true;
-            }
-            if (args.inv.verbose)
-            {
-                std::println(
-                    std::cerr,
-                    "ccg update: refresh snapshot mismatch - {}",
-                    mismatch);
-            }
-            return false;
-        }
-
-        /** @brief 派生采集的联动结论。 */
-        struct CaptureSettle
-        {
-            /** @brief 联动结论串："busy" / "failed" / "captured"。 */
-            std::string outcome;
-            /** @brief 成功采集置位：语料与跟踪集需调用方重载。 */
-            bool corpus_stale = false;
-        };
-
-        /**
-         * @brief 派生同步采集子进程并按结局分账（出队 → 让位 → 派生）。
-         *
-         * @internal 事务次序（不可重排）：①触发即出队（宁可重入队也不丢
-         * 事件）——项目行在派生前删除、任何失败路径原样入队回来。两个理
-         * 由：采集子进程的索引尾看到非空队列会派生自己的 --drain 收敛进
-         * 程（coord_drain_pending），那个进程会抢走声明并对同一行再跑一
-         * 轮幂等采集——空队列让每个事件恰好一轮采集；子进程退出后不再
-         * 需要重取声明（声明已让位，外层 peek 以 claim_lost 自然停轮，
-         * 队列的未来归下一个事件）。出队到派生之间的进程崩溃是毫秒级残
-         * 余窗口（与既有"读哈希 → DELETE"窗口同级），用户再保存一次即
-         * 自愈。②让位声明——采集子进程的索引提交段按 update_claim 排队
-         * 等待（Coordination::wait 默认开），持有者不放手必然互等；守卫
-         * 仍然在场：析构时的二次释放按持有者匹配，删不到别人的行。③派生
-         * 同步采集（同步等待、超时放手不杀）——成功与否由退出码判定，失
-         * 败保旧由 msbuild 侧兜底（非 exec 类失败不写 cdb、库一行不动、
-         * 退出 1），本侧只决定队列行的去留。
-         *
-         * @param matched 命中的项目行（在本函数内出队，失败时重入队）。
-         *
-         * @return 联动结论："busy"（未启动/超时让行，行已重入队）、
-         *         "failed"（退出码非零，行已重入队、库保旧）、
-         *         "captured"（成功，行已消费，声明已让位；corpus_stale
-         *         置位，语料与跟踪集的重载由调用方执行——那是宿主的语
-         *         料重载设施）。
-         */
-        [[nodiscard]]
-        auto spawn_capture_and_settle(
-            const ProjectRefreshArgs&                args,
-            const cg::msbuild::ProjectRefreshTarget& target,
-            const std::vector<std::string>&          matched) -> CaptureSettle
-        {
-            dequeue_untracked(args, matched);
-            args.store.release_update(args.holder);
-
-            const fs::path ccg = cg::util::platform::executable_path();
-            const std::vector<std::string> capture_args{
-                "msbuild",
-                target.solution,
-                "--config",
-                target.configuration,
-                "--platform",
-                target.platform,
-                "-o",
-                args.inv.layout_root};
-            const auto refresh_start = std::chrono::steady_clock::now();
-            const cg::util::platform::TimedExecResult child =
-                cg::util::platform::capture_exec_timed(
-                    ccg,
-                    capture_args,
-                    std::chrono::minutes{30});
-            const auto refresh_secs =
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - refresh_start)
-                    .count();
-            if (!child.started)
-            {
-                requeue_project_lines(args, matched);
-                std::println(
-                    std::cerr,
-                    "ccg update: could not spawn the capture subprocess - the "
-                    "queued project line{} stay{} for the next event",
-                    matched.size() == 1 ? "" : "s",
-                    matched.size() == 1 ? "s" : "");
-                return {.outcome = "busy"};
-            }
-            if (args.inv.verbose || child.exit_code != 0)
-            {
-                std::println(
-                    std::cerr,
-                    "ccg update: project refresh (ccg msbuild {} --config {} "
-                    "--platform {}) exited {} in {} ms",
-                    target.solution,
-                    target.configuration,
-                    target.platform,
-                    child.exit_code,
-                    refresh_secs);
-            }
-            if (child.timed_out)
-            {
-                requeue_project_lines(args, matched);
-                std::println(
-                    std::cerr,
-                    "ccg update: project refresh still running after 30 min "
-                    "- detached; the queued line{} stay{} for the next event",
-                    matched.size() == 1 ? "" : "s",
-                    matched.size() == 1 ? "s" : "");
-                return {.outcome = "busy"};
-            }
-            if (child.exit_code != 0)
-            {
-                requeue_project_lines(args, matched);
-                std::println(
-                    std::cerr,
-                    "ccg update: project refresh failed (exit {}); the "
-                    "database keeps the previous corpus - the queued line{} "
-                    "stay{} for the next event",
-                    child.exit_code,
-                    matched.size() == 1 ? "" : "s",
-                    matched.size() == 1 ? "s" : "");
-                return {.outcome = "failed"};
-            }
-
-            // 成功：新 TU 已由子进程的索引尾增量入库。声明已让位——不再
-            // 重取，外层 peek 以 claim_lost 停轮，把队列的未来（窗口内的
-            // TU 编辑等）交给下一个事件/持有者。语料重载由调用方按
-            // corpus_stale 执行：若下一轮 peek 恰好抢回声明，未跟踪判定
-            // 必须基于新语料。
-            std::println(
-                std::cerr,
-                "ccg update: project files re-captured - corpus refreshed "
-                "({} file{}, {} ms)",
-                matched.size(),
-                matched.size() == 1 ? "" : "s",
-                refresh_secs);
-            return {.outcome = "captured", .corpus_stale = true};
-        }
-
-        /** @brief 项目联动管线的结论。 */
-        struct ProjectRefreshOutcome
-        {
-            /** @brief 联动结论串（六值协议，见 refresh_project_files）。 */
-            std::string outcome;
-            /** @brief 成功采集置位：语料与跟踪集需调用方重载。 */
-            bool corpus_stale = false;
-        };
-
-        /**
-         * @brief 项目文件行的重采集联动管线（编排入口）。
-         *
-         * @internal 注册表反查（平台中立门）→ 静默窗去抖 → 哈希门（求值
-         * 输入全等即吸收）→ capture 锁探测 → 触发即出队 → 让位声明 →
-         * 派生 ccg msbuild（其内部自带 run_index_tail 增量索引与失败保
-         * 旧）；失败把行重新入队。返回联动结论（六值逐字是协议，JSON/
-         * 注入面按串分类）：
-         * - "captured"：重采集完成，行已消费；声明已让位，外层 peek 以
-         *   claim_lost 停轮；corpus_stale 置位，调用方据此重载语料与
-         *   跟踪面；
-         * - "skipped-unchanged"：哈希门吸收——快照与当前输入全等，行出
-         *   队、不派生采集，声明未让；
-         * - "untracked"：联动无处可去，行按未跟踪出队；
-         * - "busy"：行保留待下一事件（互斥锁活/子进程未启动/超时让行）；
-         * - "failed"：采集失败，行重新入队，库保旧态；
-         * - "yielded"：静默窗内声明被偷，claim_lost 已置，外层停轮。
-         *
-         * @param lines peek 出的项目文件行。
-         *
-         * @return 联动结论（六值之一，见上）。
-         */
-        [[nodiscard]]
-        auto refresh_project_files(
-            const ProjectRefreshArgs&       args,
-            const std::vector<std::string>& lines) -> ProjectRefreshOutcome
-        {
-            // 注册表反查的第一权威是库 meta 的 project_root（msbuild 索
-            // 引运行写入 sln 所在目录）；无根/无注册表 = 联动无处可去，
-            // 按未跟踪出队避免队列永久堆积（非 Windows 天然走此分支——
-            // 注册表从不存在，项目文件事件不触发任何采集）。
-            const auto        recorded_root = args.store.meta("project_root");
-            const std::string project_root =
-                recorded_root.has_value() ? cg::util::norm_path(*recorded_root)
-                                          : std::string{};
-            if (project_root.empty())
-            {
-                std::println(
-                    std::cerr,
-                    "ccg: note: {} project file{} seen but the database "
-                    "records no project root - treated as untracked (nothing "
-                    "to refresh)",
-                    lines.size(),
-                    lines.size() == 1 ? "" : "s");
-                dequeue_untracked(args, lines);
-                return {.outcome = "untracked"};
-            }
-            const std::string registry_path =
-                project_root + "/.ccg/msbuild.json";
-            const auto registry = cg::msbuild::load_registry(registry_path);
-            if (!registry.has_value())
-            {
-                std::println(
-                    std::cerr,
-                    "ccg: note: {} project file{} seen but no msbuild "
-                    "registry exists at {} - treated as untracked (nothing "
-                    "to refresh)",
-                    lines.size(),
-                    lines.size() == 1 ? "" : "s",
-                    registry_path);
-                dequeue_untracked(args, lines);
-                return {.outcome = "untracked"};
-            }
-            std::vector<std::string> matched;
-            std::vector<std::string> unmatched;
-            const auto               target = match_refresh_lines(
-                *registry,
-                project_root,
-                args.inv,
-                lines,
-                matched,
-                unmatched);
-            if (!unmatched.empty())
-            {
-                std::println(
-                    std::cerr,
-                    "ccg: note: {} project file{} outside the registered "
-                    "solution tree - treated as untracked",
-                    unmatched.size(),
-                    unmatched.size() == 1 ? "" : "s");
-                dequeue_untracked(args, unmatched);
-            }
-            if (!target.has_value())
-            {
-                return {.outcome = "untracked"};
-            }
-            if (args.inv.verbose)
-            {
-                std::println(
-                    std::cerr,
-                    "ccg update: project file{} -> re-capture {} ({}|{})",
-                    matched.size() == 1 ? "" : "s",
-                    target->stem,
-                    target->configuration,
-                    target->platform);
-            }
-            if (!wait_quiet_window(args, lines))
-            {
-                return {.outcome = "yielded"};
-            }
-            if (refresh_snapshot_absorbs(
-                    args,
-                    *registry,
-                    project_root,
-                    *target))
-            {
-                dequeue_untracked(args, matched);
-                return {.outcome = "skipped-unchanged"};
-            }
-
-            // capture 互斥只读探测：真锁由采集执行方（ccg msbuild）获取
-            // 并持有到翻译/索引/注册表全部完成；这里只问"是否有人在跑"。
-            const std::string capture_lock_path = project_root
-                                                  + "/.ccg/msbuild/capture-"
-                                                  + target->stem + ".lock";
-            if (cg::util::platform::file_lock_held_by_live_process(
-                    fs::path{capture_lock_path},
-                    900'000))
-            {
-                std::println(
-                    std::cerr,
-                    "ccg update: project refresh deferred - another capture "
-                    "is running for {} (lock {} is live); the queued line{} "
-                    "stays for the next event",
-                    target->stem,
-                    capture_lock_path,
-                    matched.size() == 1 ? "" : "s");
-                return {.outcome = "busy"};
-            }
-            const CaptureSettle settled =
-                spawn_capture_and_settle(args, *target, matched);
-            return {
-                .outcome = std::move(settled.outcome),
-                .corpus_stale = settled.corpus_stale};
-        }
-
         /** @brief 偷取回滚审计的明细串：本批编译单元数与队列长度。 */
         [[nodiscard]]
         auto rollback_audit_detail(std::size_t batch_tu, std::size_t queue)
@@ -657,83 +143,97 @@ export namespace cg::cli
         }
 
         /**
-         * @brief `ccg update` 运行器。
-         *
-         * @internal
-         * 一条连接管所有事：下方的短协调事务与引擎自己的批次事务在其上交错
-         * （WAL 加武装的 busy timeout 使并发写者按序等待而非失败）。协调旋钮
-         * （逐库 meta，`ccg config set`；schema 默认）：租约须超过最坏情况的
-         * 单个批次（循环在批次间心跳），busy timeout 须等得过持有写锁的并发
-         * 引擎批次。入队：一个短事务（INSERT .. DO NOTHING——同路径的并发
-         * 入队是同一工作，PRIMARY KEY 折叠它）；busy timeout 覆盖并发引擎
-         * 批次。取声明：一个短 IMMEDIATE 事务；落败不是等待——持有者把队列
-         * 排空到空为止，该工作无论如何都会发生——毫秒之后、在获胜的进程里。
-         * 持有者路径的语料身份来自数据库 meta（上次索引运行记录的编译数据
-         * 库与项目根）；--compile-commands 只为本次运行覆盖编译数据库。无
-         * 记录根（meta 记账之前的库、或内存草稿库）时从编译数据库目录（否则
-         * 库自身目录）推导根。没有记录编译数据库的库与 `ccg index` 同样报错：
-         * 更新无从知道语料旗标，绝不扫描兜底。引擎解析与索引尾部完全一致：
-         * resolve_loaded_commands 为经典语料返回未准备引擎（只有模块路由顺路
-         * 准备一个），故在此按文档化优先级（库钉 >
-         * --llvm-root > $CCG_LLVM_ROOT > PATH）加载——在驱动器首次被询问
-         * 之前，与 run_index_tail 相同。引擎纪律同索引尾部：开放存储的权威
-         * 钉胜出，引擎身份变化强制全覆盖（世界观变化 = 无增量捷径）。折叠的
-         * 被跟踪文件视图用于未跟踪种子提示（既非编译数据库主文件也非已索引
-         * 文件的种子只能是尚无人包含的全新文件或笔误——点名它；这类条目在
-         * 批后直接出队）。持有者循环（租约心跳循环）：每次迭代一个短
-         * IMMEDIATE 事务（租约心跳 + peek 全部 pending_updates，不删除），
-         * 随后在任何协调事务之外跑引擎批次；首次 peek 折入自己的文件——它们
-         * 与任何人的入队方式相同，故恰有一条刷新路径。批次结束后的
-         * clear_covered 是唯一出队点：覆盖集 ∩ 快照哈希未变。租约运行中途
-         * 到期被偷时立即停：偷取者拥有队列，已落地的批次是幂等引擎运行。
-         * 守卫在每个退栈路径释放声明（仅自己的行）。
-         * 项目文件联动（实时变更队列协调）：peek 出的 .sln/.vcxproj/.props
-         * 等行不走 TU 解析——经注册表反查（库 meta project_root +
-         * .ccg/msbuild.json，在场才联动，天然平台中立）触发该配置的重采集：
-         * 静默窗去抖（msbuild_refresh_debounce_ms）→ capture 锁探测 → 触发即
-         * 出队 → 让位声明 → 派生 ccg msbuild（内部自带增量索引尾与失败保旧，
-         * 空队列使它不再派生自己的收敛 drain）；失败把行重新入队，下一个事
-         * 件重试。旧库永远是上一个完整好态，绝无半库。
+         * @brief 重查轮拒收审计的明细串：重查标记与被拒的路径（误投当场
+         *        留痕）。
          */
-        inline auto run_update(const Invocation& inv) -> int
+        [[nodiscard]]
+        auto recheck_reject_detail(const std::string& path) -> std::string
         {
-            if (inv.db_path.empty())
-            {
-                throw std::runtime_error(
-                    "ccg update needs a resolved database (dispatch resolves the "
-                    "layout; a memory database cannot be coordinated across "
-                    "processes)");
-            }
-            std::error_code ec;
-            if (!fs::is_regular_file(fs::path{inv.db_path}, ec) || ec)
-            {
-                throw std::runtime_error(
-                    std::format(
-                        "cannot update database '{}': file not found (run `ccg index` "
-                        "first; update refreshes an indexed database)",
-                        inv.db_path));
-            }
-            // 跨库并发时"看到一个 ccg.exe 不知道它在更新谁"的失认问题：
-            // 启动即亮明目标库（stderr 不进注入信封——钩子派生路径的
-            // stderr 一律经 capture_exec_timed 的临时文件，见派生点注释）。
-            std::println(
-                std::cerr,
-                "ccg update: target database: {}",
-                inv.db_path);
-            const std::vector<std::string> own =
-                normalize_update_files(inv.positional);
+            json::Object o;
+            o.set("recheck", true);
+            o.set("path", path);
+            return json::stringify(std::move(o));
+        }
 
-            cg::db::GraphStore store = open_store_create(inv);
+        /**
+         * @brief 折叠比较走 util 的比较规范化单点（输入已是存储规范化
+         *        路径，分隔符折叠为空操作，集合语义不变）。
+         */
+        [[nodiscard]]
+        inline auto fold_path(std::string_view path) -> std::string
+        {
+            return cg::util::path_compare_key(path);
+        }
 
-            const auto knob = [&](const char* key, std::int64_t fallback)
-            { return cg::util::parse_bounded(store.meta(key), fallback); };
-            const std::int64_t lease_ms =
-                knob("update_lease_ms", cg::db::default_update_lease_ms);
+        /**
+         * @brief 一次 `ccg update` 的会话：打开的库、自身文件的入队、
+         *        持有者记号与租约旋钮、声明守卫与运行审计。
+         *
+         * @internal 声明守卫与审计守卫是按值持有的可选对象，声明在库之后：
+         *           析构次序因此是先释放声明、再收尾审计、最后关库，与
+         *           逐个局部变量退栈的次序一致。测试注入通道提前返回时，
+         *           声明同样经本对象的析构释放。
+         */
+        class UpdateSession
+        {
+        public:
+            /** @brief 调用面。 */
+            const Invocation& inv;
+            /** @brief 本次运行喂入的文件（规范化、去重后），启动时入队。 */
+            std::vector<std::string> own;
+            /** @brief 打开（必要时创建）的索引库。 */
+            cg::db::GraphStore store;
+            /** @brief 声明租约时长（毫秒）。 */
+            std::int64_t lease_ms = 0;
+            /** @brief 项目文件联动的静默窗（毫秒）。 */
+            std::int64_t refresh_debounce_ms = 0;
+            /** @brief 写入声明行的持有者记号。 */
+            std::string holder;
+            /** @brief 本进程协调事件的读侧下界（Unix 纪元毫秒）。 */
+            std::int64_t coord_since_ms = 0;
+            /** @brief run-start/run-finish 审计对，取声明之前就已记账。 */
+            std::optional<detail::RunAuditGuard> run_audit;
+            /** @brief 声明守卫：取到声明后武装，析构时释放自己的声明行。 */
+            std::optional<UpdateClaimGuard> claim_guard;
+
+            /**
+             * @brief 打开库、读租约旋钮、把自身的文件入队，记 run-start
+             *        审计。
+             */
+            explicit UpdateSession(const Invocation& inv_in);
+
+            /**
+             * @brief 取声明；落败时打印队列里的文件数并收尾审计。
+             *
+             * @return 落败时给出本次运行的退出码；取到声明时为空。
+             */
+            [[nodiscard]]
+            auto claim() -> std::optional<int>;
+
+            /**
+             * @brief 测试注入通道：仅当对应的环境变量在场时才动作。
+             *
+             * @return 注入要求提前结束时给出退出码；否则为空。
+             */
+            [[nodiscard]]
+            auto test_injections() -> std::optional<int>;
+
+        private:
+            /** @brief 读库级旋钮（meta 键），解析不出时取兜底值。 */
+            [[nodiscard]]
+            auto knob(const char* key, std::int64_t fallback) -> std::int64_t;
+        };
+
+        UpdateSession::UpdateSession(const Invocation& inv_in)
+            : inv(inv_in), own{normalize_update_files(inv_in.positional)},
+              store{open_store_create(inv_in)}
+        {
+            lease_ms = knob("update_lease_ms", cg::db::default_update_lease_ms);
             store.set_busy_timeout_ms(knob(
                 "update_busy_timeout_ms",
                 cg::db::default_update_busy_timeout_ms));
             // 项目文件联动的静默窗（见 refresh_project_files 的静默窗段）。
-            const std::int64_t refresh_debounce_ms = knob(
+            refresh_debounce_ms = knob(
                 "msbuild_refresh_debounce_ms",
                 cg::db::default_msbuild_refresh_debounce_ms);
 
@@ -742,15 +242,25 @@ export namespace cg::cli
                 store.enqueue_pending(own);
             }
 
-            const std::string holder = update_claim_token();
+            holder = update_claim_token();
             // 本进程协调事件的读侧下界（--json 的 coordEvents 只报本会话
             // 触发的 steal/rollback/orphan-recover/run-*）。
-            const std::int64_t coord_since_ms = cg::util::cstd::epoch_ms();
+            coord_since_ms = cg::util::cstd::epoch_ms();
             // run-start（每次运行一条；hook 派生与 detach 续跑的同一进程
             // 也在此记账）；actor 用 claim 记号使 update --json 的会话过滤
             // 天然包含这对事件。
-            detail::RunAuditGuard
-                run_audit{store, holder, "update", inv.db_path, inv.positional};
+            run_audit
+                .emplace(store, holder, "update", inv.db_path, inv.positional);
+        }
+
+        auto UpdateSession::knob(const char* key, std::int64_t fallback)
+            -> std::int64_t
+        {
+            return cg::util::parse_bounded(store.meta(key), fallback);
+        }
+
+        auto UpdateSession::claim() -> std::optional<int>
+        {
             if (!store.claim_update(lease_ms, holder))
             {
                 std::println(
@@ -766,15 +276,19 @@ export namespace cg::cli
                     o.set("claimed", false);
                     std::println("{}", json::stringify(std::move(o)));
                 }
-                run_audit.finish(
+                run_audit->finish(
                     "queued",
                     0,
                     static_cast<std::int64_t>(own.size()),
                     "a live claim holds the database");
                 return 0;
             }
-            const UpdateClaimGuard claim_guard{store, holder};
+            claim_guard.emplace(store, holder);
+            return std::nullopt;
+        }
 
+        auto UpdateSession::test_injections() -> std::optional<int>
+        {
             // 测试注入（生产零开销：无环境变量即什么都不做）：仅持声明睡 N
             // 毫秒、绝不碰写锁——复现"活租约持有者无在飞批"的现场，让写命令
             // 的启动接管（偷取后排队的队列形态）与钩子派生判定成为可断言的
@@ -834,9 +348,71 @@ export namespace cg::cli
                     out << "claimed\n";
                 }
             }
+            return std::nullopt;
+        }
 
-            std::string              db_file = inv.compile_db;
+        /**
+         * @brief `ccg update` 的语料面：编译数据库与项目根的定位、命令
+         *        清单的加载与解析、引擎身份同步，以及折叠的被跟踪文件
+         *        视图。
+         *
+         * @internal 重采集成功会换掉命令面：命令清单与被跟踪文件视图随后
+         *           重载，引擎不重载。
+         */
+        class UpdateCorpus
+        {
+        public:
+            /** @brief 打开的库（读 meta 与已索引的文件）。 */
+            cg::db::GraphStore& store;
+            /** @brief 调用面。 */
+            const Invocation& inv;
+
+            /** @brief 编译数据库路径：本次运行覆盖，否则取库记录的那个。 */
+            std::string db_file;
+            /** @brief 项目根（库 meta、配置档案或锚推导）。 */
             std::vector<std::string> roots;
+            /** @brief 库 meta 的 build_config 签名：拆分库只刷新自己的配置。 */
+            std::string build_config;
+            /** @brief 加载并解析后的命令清单；每次成功重采集后重载。 */
+            ResolvedCommands resolved;
+            /** @brief 与库对齐后的引擎，身份随引擎批的结果记录。 */
+            EnginePrepared engine;
+            /** @brief 库里记录的引擎身份与本次不同：须强制全量重索引。 */
+            bool engine_forced_full = false;
+            /**
+             * @brief 折叠的被跟踪文件视图与语料同寿：重采集换掉命令面后
+             *        一并重建。
+             */
+            cg::util::StringSet tracked_fold;
+
+            UpdateCorpus(
+                cg::db::GraphStore& store_in,
+                const Invocation&   inv_in);
+
+            /** @brief 定出编译数据库与项目根，加载并解析命令清单。 */
+            void load();
+
+            /** @brief 准备引擎，再与库里的权威钉和已记录的引擎身份对齐。 */
+            void sync_engine();
+
+            /** @brief 重建折叠的被跟踪文件视图。 */
+            void rebuild_tracked();
+
+            /** @brief 加载并解析命令清单（语料面可重跑的那一段）。 */
+            void load_corpus();
+        };
+
+        UpdateCorpus::UpdateCorpus(
+            cg::db::GraphStore& store_in,
+            const Invocation&   inv_in)
+            : store(store_in), inv(inv_in)
+        {
+        }
+
+        void UpdateCorpus::load()
+        {
+            std::error_code ec;
+            db_file = inv.compile_db;
             if (db_file.empty())
             {
                 db_file = store.meta("compile_db_path").value_or(std::string{});
@@ -876,118 +452,163 @@ export namespace cg::cli
             {
                 throw std::runtime_error(
                     std::format(
-                        "the compile database recorded for '{}' ({}) is missing - re-run "
-                        "`ccg index` (or pass --compile-commands) so the refresh can see "
-                        "the corpus flags",
+                        "the compile database recorded for '{}' ({}) is "
+                        "missing - re-run `ccg index` (or pass "
+                        "--compile-commands) so the refresh can see the "
+                        "corpus flags",
                         inv.db_path,
                         db_file));
             }
 
             // 拆分库只刷新自己的配置：库 meta 的 build_config 签名过滤
             // 全量编译数据库，其它配置的条目绝不混进本库。
-            const std::string build_config =
-                store.meta("build_config").value_or(std::string{});
-            ResolvedCommands resolved;
+            build_config = store.meta("build_config").value_or(std::string{});
             // 语料加载：项目文件联动会在持有者中途重写 compile_commands.json
             // （新 TU 进、移除 TU 出），本段必须可重跑——首次加载与每次成功
             // 重采集后各跑一遍。引擎身份不在重跑面内：解析世界观在运行中途不
             // 变，重载只换命令面。
-            const auto load_corpus = [&]()
-            {
-                std::vector<cg::clang::CompileCommand> loaded =
-                    cg::clang::load(db_file, roots);
-                std::vector<cg::clang::CompileCommand> coverage = loaded;
-                ResolvedCommands fresh = resolve_loaded_commands(
-                    inv,
-                    roots,
-                    filter_by_build_config(std::move(loaded), build_config),
-                    coverage,
-                    db_file);
-                if (fresh.commands.empty())
-                {
-                    throw std::runtime_error(
-                        std::format(
-                            "no compile database entries to update under {} (the "
-                            "recorded corpus is empty - re-run `ccg index`)",
-                            roots.front()));
-                }
-                resolved = std::move(fresh);
-            };
             load_corpus();
+        }
 
-            EnginePrepared engine = resolved.engine;
+        void UpdateCorpus::load_corpus()
+        {
+            std::vector<cg::clang::CompileCommand> loaded =
+                cg::clang::load(db_file, roots);
+            std::vector<cg::clang::CompileCommand> coverage = loaded;
+            ResolvedCommands fresh = resolve_loaded_commands(
+                inv,
+                roots,
+                filter_by_build_config(std::move(loaded), build_config),
+                coverage,
+                db_file);
+            if (fresh.commands.empty())
+            {
+                throw std::runtime_error(
+                    std::format(
+                        "no compile database entries to update under {} "
+                        "(the recorded corpus is empty - re-run "
+                        "`ccg index`)",
+                        roots.front()));
+            }
+            resolved = std::move(fresh);
+        }
+
+        void UpdateCorpus::sync_engine()
+        {
+            engine = resolved.engine;
             if (!engine.valid)
             {
                 engine = prepare_index_engine(inv, read_db_engine_pin(inv));
             }
 
-            auto [synced_engine, engine_forced_full] =
+            auto [synced_engine, forced_full] =
                 sync_engine_with_store(store, inv, std::move(engine));
             engine = std::move(synced_engine);
+            engine_forced_full = forced_full;
             require_driver();
+        }
 
-            // 折叠比较走 util 的比较规范化单点（输入已是存储规范化路径，
-            // 分隔符折叠为空操作，集合语义不变）。
-            const auto fold = [](std::string_view path)
-            { return cg::util::path_compare_key(path); };
-            // 折叠的被跟踪文件视图与语料同寿：重采集换掉命令面后一并重建。
-            cg::util::StringSet tracked_fold;
-            const auto          rebuild_tracked = [&]()
+        void UpdateCorpus::rebuild_tracked()
+        {
+            tracked_fold.clear();
+            for (const cg::clang::CompileCommand& c : resolved.commands)
             {
-                tracked_fold.clear();
-                for (const cg::clang::CompileCommand& c : resolved.commands)
-                {
-                    tracked_fold.insert(fold(c.file));
-                }
-                for (const cg::db::FileRow& fr : cg::db::all_files(store))
-                {
-                    tracked_fold.insert(fold(fr.path));
-                }
-            };
-            rebuild_tracked();
+                tracked_fold.insert(fold_path(c.file));
+            }
+            for (const cg::db::FileRow& fr : cg::db::all_files(store))
+            {
+                tracked_fold.insert(fold_path(fr.path));
+            }
+        }
 
-            const auto content_hash = [](const std::string& path) -> std::string
-            {
-                try
-                {
-                    return cg::util::sha256_file_hex(path);
-                }
-                catch (const std::exception&)
-                {
-                    // 缺失/不可读：记为 EMPTY。批前与批后都读不到即视为"未
-                    // 再变化"（删除事件本身已被引擎处理）；若是批后消失或
-                    // 批后才出现，空值会与快照不同而保留。
-                    return {};
-                }
-            };
+        /**
+         * @brief 持有者的队列循环：每轮一次心跳 peek，翻译单元行走增量
+         *        引擎批，项目文件行走重采集联动；排空后按 --drain 跑
+         *        收敛批。
+         *
+         * @internal 累计结果（末批摘要、批数、声明是否被偷、联动结论）按值
+         *           持有，收尾报告据此输出。库在会话对象里，语料面会随
+         *           重采集重载：两者都持引用而不复制。
+         */
+        class UpdateQueueLoop
+        {
+        public:
+            cg::db::GraphStore& store;
+            const Invocation&   inv;
+            UpdateCorpus&       corpus;
+            const std::string&  holder;
+            const std::int64_t  lease_ms;
+            const std::int64_t  refresh_debounce_ms;
 
             cg::graph::IndexSummary last;
             std::int64_t            runs = 0;
             bool                    claim_lost = false;
-            // 重捕获后的重查轮标记（文件级门第二段）：仅该轮的未跟踪
-            // 出队写 enqueue-reject 审计（detail 带 recheck 标记）；一轮
-            // 批后清零。
+            /**
+             * @brief 重捕获后的重查轮标记（文件级门第二段）：仅该轮的未
+             *        跟踪出队写 enqueue-reject 审计（detail 带 recheck
+             *        标记）；一轮批后清零。
+             */
             bool recheck_after_capture = false;
-            // 本轮联动结论（JSON/注入消费）："captured"（重采集+增量索引进库）、
-            // "skipped-unchanged"（哈希门吸收：输入与上次采集全等，行出队、
-            // 不派生采集）、"busy"（互斥锁活/子进程未启动/超时让行，行保留
-            // 待下一事件）、"failed"（采集失败保旧，行保留待下一事件）。空
-            // = 本轮没触发。
+            /**
+             * @brief 本轮联动结论（JSON/注入消费）："captured"（重采集 +
+             *        增量索引进库）、"skipped-unchanged"（哈希门吸收：输入
+             *        与上次采集全等，行出队、不派生采集）、"busy"（互斥锁
+             *        活/子进程未启动/超时让行，行保留待下一事件）、"failed"
+             *        （采集失败保旧，行保留待下一事件）。空 = 本轮没触发。
+             */
             std::string project_refresh_state;
 
+            UpdateQueueLoop(UpdateSession& session_in, UpdateCorpus& corpus_in);
+
+            /** @brief 排空队列：循环到队列为空、声明被偷或联动停轮。 */
+            void run();
+
+            /** @brief 收敛批：--drain 下补跑快速批推迟的派发分析。 */
+            void converge();
+
+        private:
+            /**
+             * @brief 一批翻译单元行的增量引擎批与批后出队。
+             *
+             * @param peek 触发本批的心跳结果（审计要用整个队列的长度）。
+             * @param tu_files 本批的翻译单元行。
+             * @param content_hash 内容哈希单点（批前快照与出队复核共用）。
+             *
+             * @return true = 引擎批提交段发现声明被偷，循环须停；
+             *         false = 本批已落地，继续循环。
+             */
+            template <typename Hash>
+            [[nodiscard]]
+            auto run_tu_batch(
+                const cg::db::PendingPeek&      peek,
+                const std::vector<std::string>& tu_files,
+                const Hash&                     content_hash) -> bool;
+        };
+
+        UpdateQueueLoop::UpdateQueueLoop(
+            UpdateSession& session_in,
+            UpdateCorpus&  corpus_in)
+            : store(session_in.store), inv(session_in.inv), corpus(corpus_in),
+              holder(session_in.holder), lease_ms(session_in.lease_ms),
+              refresh_debounce_ms(session_in.refresh_debounce_ms)
+        {
+        }
+
+        auto UpdateQueueLoop::run() -> void
+        {
             // 项目文件行重采集联动的参数面（管线本体见 detail 的
             // refresh_project_files 函数族）：一次构造、循环内复用；哈希
-            // 回调与 TU 批的出队判定同一单点，claim_lost 为引用出参。
-            const std::function<std::string(const std::string&)> refresh_hash =
-                content_hash;
-            const ProjectRefreshArgs refresh_args{
+            // 回调与 TU 批的出队判定同一单点（直接引用具名函数
+            // content_hash_of，不另包一层 std::function），claim_lost 为
+            // 引用出参。
+            const ProjectRefreshArgs<decltype(&content_hash_of)> refresh_args{
                 store,
                 inv,
                 holder,
                 lease_ms,
                 refresh_debounce_ms,
                 claim_lost,
-                refresh_hash};
+                content_hash_of};
 
             for (;;)
             {
@@ -1017,174 +638,10 @@ export namespace cg::cli
                     (cg::util::is_project_file(f) ? project_files : tu_files)
                         .push_back(f);
                 }
-                if (!tu_files.empty())
+                if (!tu_files.empty()
+                    && run_tu_batch(peek, tu_files, content_hash_of))
                 {
-                    if (inv.verbose)
-                    {
-                        std::println(
-                            std::cerr,
-                            "ccg update: refreshing {} file{}",
-                            tu_files.size(),
-                            tu_files.size() == 1 ? "" : "s");
-                    }
-                    // 批前快照：只对真正会被引擎处理的（被跟踪）路径记内容哈
-                    // 希。未跟踪条目无论如何都从队列删除，无需付哈希成本。
-                    cg::util::StringMap<std::string> snapshot;
-                    for (const std::string& f : tu_files)
-                    {
-                        if (tracked_fold.contains(fold(f)))
-                        {
-                            snapshot.emplace(f, content_hash(f));
-                        }
-                    }
-                    if (const std::ptrdiff_t untracked = std::ranges::count_if(
-                            tu_files,
-                            [&](const std::string& f)
-                            { return !tracked_fold.contains(fold(f)); });
-                        untracked > 0)
-                    {
-                        std::println(
-                            std::cerr,
-                            "ccg: note: {} seeded file{} not tracked by the database "
-                            "or the compile commands - nothing to refresh for them",
-                            untracked,
-                            untracked == 1 ? "" : "s");
-                    }
-                    cg::graph::IndexOptions opt;
-                    opt.roots = roots;
-                    opt.force = engine_forced_full;
-                    opt.progress = inv.verbose;
-                    opt.compile_db_path = db_file;
-                    opt.db_path = inv.db_path;
-                    // 覆盖链同 index：--jobs 旗标（update 已放开）> 库配置
-                    // index_jobs > 自动按核；持有者连接已在手，直接读 meta。
-                    opt.jobs = resolve_jobs(inv, &store);
-                    opt.seed_files = tu_files;
-                    // 批内让位点（租约被偷即让位）：引擎批的提交段按本持有者的
-                    // 记号做事务内心跳——声明被偷（写命令启动接管等）时抛
-                    // ClaimStolenError 干净回滚，本循环据此优雅让位，绝不与
-                    // 偷取者并存写库。批间点（peek_pending）与批后点
-                    // （clear_covered）的让位是既有设计，此处补齐的是批内点。
-                    opt.caller_holder = holder;
-                    opt.caller_lease_ms = lease_ms;
-                    // 挪时机设计：带文件参数的快速批只做阶段 A + 按文件删 vd 边
-                    // （毫秒-秒级返回，编辑体感即阶段 A）；--drain 的批次同样快
-                    // 速，队列排空后统一跑一次收敛批（见循环尾部）。RTA/类型
-                    // 传播/dispatch 在快速批里不跑，meta dispatch_stale
-                    // 显式记录滞后。
-                    opt.defer_dispatch = !inv.drain;
-                    cg::graph::Indexer indexer{store, std::move(opt)};
-                    try
-                    {
-                        last = indexer.run(resolved.commands);
-                    }
-                    catch (const cg::graph::ClaimStolenError&)
-                    {
-                        // 引擎批提交段发现声明被偷：整批已干净回滚，队列行原样
-                        // 保留（clear_covered 未跑），偷取者拥有队列的未来。
-                        std::println(
-                            std::cerr,
-                            "ccg update: claim stolen mid-batch - "
-                            "stopping; the thief owns the queue");
-                        // rollback 审计在回滚**之后**新开短事务写（回滚救不
-                        // 回它没包含的东西，独立事务的审计天然幸存——"回滚
-                        // 也不丢审计"）。对方记号补一次只读快照（=偷取者）；
-                        // 任何失败静默：审计绝不把优雅让位变成异常退出。
-                        try
-                        {
-                            std::string                 thief;
-                            std::int64_t                thief_pid = 0;
-                            const cg::db::ClaimSnapshot now_snap =
-                                store.claim_snapshot();
-                            if (now_snap.has_claim)
-                            {
-                                thief = now_snap.holder;
-                                thief_pid = now_snap.pid;
-                            }
-                            (void)store.log_coord_event(
-                                cg::db::CoordEventInput{
-                                    .event = cg::db::CoordEvent::Rollback,
-                                    .actor_holder = holder,
-                                    .other_holder = thief,
-                                    .actor_pid =
-                                        cg::util::platform::current_pid(),
-                                    .other_pid = thief_pid,
-                                    .reason = "mid-batch-heartbeat",
-                                    .detail = rollback_audit_detail(
-                                        tu_files.size(),
-                                        peek.files.size()),
-                                });
-                        }
-                        catch (const std::exception&)
-                        {
-                        }
-                        claim_lost = true;
-                        break;
-                    }
-                    store.set_meta("llvm_engine_path", engine.path);
-                    store.set_meta("llvm_version", engine.version);
-
-                    // 批后出队：覆盖集 ∩ 快照哈希未变。未跟踪条目按既有 note
-                    // 处理并从队列删除（否则 peek 永远返回它们）。
-                    cg::util::StringSet covered_fold;
-                    covered_fold.reserve(last.covered_files.size());
-                    for (const std::string& path : last.covered_files)
-                    {
-                        covered_fold.insert(fold(path));
-                    }
-                    std::vector<cg::db::PendingClearInput> clear_inputs;
-                    clear_inputs.reserve(tu_files.size());
-                    for (const std::string& f : tu_files)
-                    {
-                        cg::db::PendingClearInput input;
-                        input.path = f;
-                        const auto snap = snapshot.find(f);
-                        if (snap == snapshot.end())
-                        {
-                            input.tracked = false; // 未跟踪：直接出队
-                            if (recheck_after_capture)
-                            {
-                                // 重查轮的拒收：按新 cdb 仍不在语料面
-                                // （enqueue-reject 审计，detail 带重查标记
-                                // 与库路径——误投当场留痕）。
-                                (void)store.log_coord_event(
-                                    cg::db::CoordEventInput{
-                                        .event =
-                                            cg::db::CoordEvent::EnqueueReject,
-                                        .actor_holder = std::format(
-                                            "ccg-update:pid:{}",
-                                            cg::util::platform::current_pid()),
-                                        .reason = "not-in-corpus",
-                                        .detail =
-                                            [&]
-                                        {
-                                            json::Object o;
-                                            o.set("recheck", true);
-                                            o.set("path", f);
-                                            return json::stringify(
-                                                std::move(o));
-                                        }(),
-                                    });
-                            }
-                            clear_inputs.push_back(std::move(input));
-                            continue;
-                        }
-                        input.tracked = true;
-                        input.snapshot_hash = snap->second;
-                        input.covered = covered_fold.contains(fold(f));
-                        clear_inputs.push_back(std::move(input));
-                    }
-                    recheck_after_capture = false;
-                    // 当前哈希不再在事务外预计算：clear_covered 在自己的
-                    // IMMEDIATE 事务里按需重算，并在删除后复核、必要时立即重
-                    // 新入队，从而封住"读哈希 → DELETE"之间的编辑窗口。心跳也
-                    // 放在同一事务里：出队必须发生在仍持有租约的期间。
-                    store.clear_covered(
-                        clear_inputs,
-                        content_hash,
-                        holder,
-                        lease_ms);
-                    ++runs;
+                    break;
                 }
                 if (!project_files.empty())
                 {
@@ -1216,8 +673,8 @@ export namespace cg::cli
                         // 持有者）按同一语料结论处理。
                         if (project_refresh.corpus_stale)
                         {
-                            load_corpus();
-                            rebuild_tracked();
+                            corpus.load_corpus();
+                            corpus.rebuild_tracked();
                         }
                         recheck_after_capture =
                             store.claim_update(lease_ms, holder);
@@ -1228,7 +685,172 @@ export namespace cg::cli
                     }
                 }
             }
+        }
 
+        template <typename Hash>
+        auto UpdateQueueLoop::run_tu_batch(
+            const cg::db::PendingPeek&      peek,
+            const std::vector<std::string>& tu_files,
+            const Hash&                     content_hash) -> bool
+        {
+            if (inv.verbose)
+            {
+                std::println(
+                    std::cerr,
+                    "ccg update: refreshing {} file{}",
+                    tu_files.size(),
+                    tu_files.size() == 1 ? "" : "s");
+            }
+            // 批前快照：只对真正会被引擎处理的（被跟踪）路径记内容哈
+            // 希。未跟踪条目无论如何都从队列删除，无需付哈希成本。
+            cg::util::StringMap<std::string> snapshot;
+            for (const std::string& f : tu_files)
+            {
+                if (corpus.tracked_fold.contains(fold_path(f)))
+                {
+                    snapshot.emplace(f, content_hash(f));
+                }
+            }
+            if (const std::ptrdiff_t untracked = std::ranges::count_if(
+                    tu_files,
+                    [&](const std::string& f)
+                    { return !corpus.tracked_fold.contains(fold_path(f)); });
+                untracked > 0)
+            {
+                std::println(
+                    std::cerr,
+                    "ccg: note: {} seeded file{} not tracked by the "
+                    "database or the compile commands - nothing to "
+                    "refresh for them",
+                    untracked,
+                    untracked == 1 ? "" : "s");
+            }
+            cg::graph::IndexOptions opt;
+            opt.roots = corpus.roots;
+            opt.force = corpus.engine_forced_full;
+            opt.progress = inv.verbose;
+            opt.compile_db_path = corpus.db_file;
+            opt.db_path = inv.db_path;
+            // 覆盖链同 index：--jobs 旗标（update 已放开）> 库配置
+            // index_jobs > 自动按核；持有者连接已在手，直接读 meta。
+            opt.jobs = resolve_jobs(inv, &store);
+            opt.seed_files = tu_files;
+            // 批内让位点（租约被偷即让位）：引擎批的提交段按本持有者的
+            // 记号做事务内心跳——声明被偷（写命令启动接管等）时抛
+            // ClaimStolenError 干净回滚，本循环据此优雅让位，绝不与
+            // 偷取者并存写库。批间点（peek_pending）与批后点
+            // （clear_covered）的让位是既有设计，此处补齐的是批内点。
+            opt.caller_holder = holder;
+            opt.caller_lease_ms = lease_ms;
+            // 挪时机设计：带文件参数的快速批只做阶段 A + 按文件删 vd 边
+            // （毫秒-秒级返回，编辑体感即阶段 A）；--drain 的批次同样快
+            // 速，队列排空后统一跑一次收敛批（见 converge）。RTA/类型
+            // 传播/dispatch 在快速批里不跑，meta dispatch_stale
+            // 显式记录滞后。
+            opt.defer_dispatch = !inv.drain;
+            cg::graph::Indexer indexer{store, std::move(opt)};
+            try
+            {
+                last = indexer.run(corpus.resolved.commands);
+            }
+            catch (const cg::graph::ClaimStolenError&)
+            {
+                // 引擎批提交段发现声明被偷：整批已干净回滚，队列行原样
+                // 保留（clear_covered 未跑），偷取者拥有队列的未来。
+                std::println(
+                    std::cerr,
+                    "ccg update: claim stolen mid-batch - "
+                    "stopping; the thief owns the queue");
+                // rollback 审计在回滚**之后**新开短事务写（回滚救不
+                // 回它没包含的东西，独立事务的审计天然幸存——"回滚
+                // 也不丢审计"）。对方记号补一次只读快照（=偷取者）；
+                // 任何失败静默：审计绝不把优雅让位变成异常退出。
+                try
+                {
+                    std::string                 thief;
+                    std::int64_t                thief_pid = 0;
+                    const cg::db::ClaimSnapshot now_snap =
+                        store.claim_snapshot();
+                    if (now_snap.has_claim)
+                    {
+                        thief = now_snap.holder;
+                        thief_pid = now_snap.pid;
+                    }
+                    (void)store.log_coord_event(
+                        cg::db::CoordEventInput{
+                            .event = cg::db::CoordEvent::Rollback,
+                            .actor_holder = holder,
+                            .other_holder = thief,
+                            .actor_pid = cg::util::platform::current_pid(),
+                            .other_pid = thief_pid,
+                            .reason = "mid-batch-heartbeat",
+                            .detail = rollback_audit_detail(
+                                tu_files.size(),
+                                peek.files.size()),
+                        });
+                }
+                catch (const std::exception&)
+                {
+                }
+                claim_lost = true;
+                return true;
+            }
+            store.set_meta("llvm_engine_path", corpus.engine.path);
+            store.set_meta("llvm_version", corpus.engine.version);
+
+            // 批后出队：覆盖集 ∩ 快照哈希未变。未跟踪条目按既有 note
+            // 处理并从队列删除（否则 peek 永远返回它们）。
+            cg::util::StringSet covered_fold;
+            covered_fold.reserve(last.covered_files.size());
+            for (const std::string& path : last.covered_files)
+            {
+                covered_fold.insert(fold_path(path));
+            }
+            std::vector<cg::db::PendingClearInput> clear_inputs;
+            clear_inputs.reserve(tu_files.size());
+            for (const std::string& f : tu_files)
+            {
+                cg::db::PendingClearInput input;
+                input.path = f;
+                const auto snap = snapshot.find(f);
+                if (snap == snapshot.end())
+                {
+                    input.tracked = false; // 未跟踪：直接出队
+                    if (recheck_after_capture)
+                    {
+                        // 重查轮的拒收：按新 cdb 仍不在语料面
+                        // （enqueue-reject 审计，detail 带重查标记
+                        // 与库路径——误投当场留痕）。
+                        (void)store.log_coord_event(
+                            cg::db::CoordEventInput{
+                                .event = cg::db::CoordEvent::EnqueueReject,
+                                .actor_holder = std::format(
+                                    "ccg-update:pid:{}",
+                                    cg::util::platform::current_pid()),
+                                .reason = "not-in-corpus",
+                                .detail = recheck_reject_detail(f),
+                            });
+                    }
+                    clear_inputs.push_back(std::move(input));
+                    continue;
+                }
+                input.tracked = true;
+                input.snapshot_hash = snap->second;
+                input.covered = covered_fold.contains(fold_path(f));
+                clear_inputs.push_back(std::move(input));
+            }
+            recheck_after_capture = false;
+            // 当前哈希不再在事务外预计算：clear_covered 在自己的
+            // IMMEDIATE 事务里按需重算，并在删除后复核、必要时立即重
+            // 新入队，从而封住"读哈希 → DELETE"之间的编辑窗口。心跳也
+            // 放在同一事务里：出队必须发生在仍持有租约的期间。
+            store.clear_covered(clear_inputs, content_hash, holder, lease_ms);
+            ++runs;
+            return false;
+        }
+
+        auto UpdateQueueLoop::converge() -> void
+        {
             // 收敛批：--drain 排空队列后，若快速批留下 dispatch_stale 标注
             // 则重跑一次完整 RTA/类型传播/dispatch（延迟收敛就是又一个 update
             // 批次： 同一声明、同一租约协议，只是这一批不解析
@@ -1259,7 +881,7 @@ export namespace cg::cli
                             stale_dispatch == 1 ? "" : "s");
                     }
                     cg::graph::IndexOptions conv_opt;
-                    conv_opt.roots = roots;
+                    conv_opt.roots = corpus.roots;
                     conv_opt.progress = inv.verbose;
                     conv_opt.db_path = inv.db_path;
                     const cg::graph::IndexSummary conv =
@@ -1284,64 +906,115 @@ export namespace cg::cli
                     }
                 }
             }
+        }
 
+        /**
+         * @brief `ccg update` 的收尾报告：显式收尾运行审计，收集本会话的
+         *        协调事件，按调用面输出 JSON 或文本摘要。
+         */
+        class UpdateReport
+        {
+        public:
+            /** @brief 调用面。 */
+            const Invocation& inv;
+            /** @brief 会话：审计守卫、库与持有者记号都在其中。 */
+            UpdateSession& session;
+            /** @brief 队列循环的累计结果。 */
+            const UpdateQueueLoop& loop;
+
+            /** @brief 本会话的协调事件（JSON 数组的元素）。 */
+            json::Array coord;
+            /** @brief 本会话的协调事件条数。 */
+            std::size_t coord_count = 0;
+
+            UpdateReport(
+                UpdateSession&         session_in,
+                const UpdateQueueLoop& loop_in);
+
+            /** @brief run-finish 审计赶在任何输出之前显式收尾。 */
+            void finish_audit() const;
+
+            /** @brief 输出摘要：JSON 带协调事件数组，否则输出文本。 */
+            void emit();
+
+        private:
+            /** @brief 收集本会话的协调事件（按本进程的持有者记号过滤）。 */
+            void collect_coord_events();
+        };
+
+        UpdateReport::UpdateReport(
+            UpdateSession&         session_in,
+            const UpdateQueueLoop& loop_in)
+            : inv(session_in.inv), session(session_in), loop(loop_in)
+        {
+        }
+
+        auto UpdateReport::finish_audit() const -> void
+        {
             // run-finish 赶在输出之前显式收尾（带结果数据）——coordEvents
             // 数组因此能带上本会话的这对事件；被偷让位用 stolen 点名。
-            run_audit.finish(
-                claim_lost ? "stolen" : "done",
+            session.run_audit->finish(
+                loop.claim_lost ? "stolen" : "done",
                 0,
-                runs > 0 ? static_cast<std::int64_t>(last.covered_files.size())
-                         : 0,
+                loop.runs > 0
+                    ? static_cast<std::int64_t>(loop.last.covered_files.size())
+                    : 0,
                 std::format(
                     "{} run{}, claim_lost={}",
-                    runs,
-                    runs == 1 ? "" : "s",
-                    claim_lost));
+                    loop.runs,
+                    loop.runs == 1 ? "" : "s",
+                    loop.claim_lost));
+        }
 
+        auto UpdateReport::collect_coord_events() -> void
+        {
+            try
+            {
+                for (const cg::db::CoordEventRow& row :
+                     session.store.coord_events_since(session.coord_since_ms))
+                {
+                    if (row.actor_holder != session.holder
+                        && row.other_holder != session.holder)
+                    {
+                        continue;
+                    }
+                    ++coord_count;
+                    json::Object e;
+                    e.set("event", row.event);
+                    e.set("actorHolder", row.actor_holder);
+                    e.set("otherHolder", row.other_holder);
+                    e.set("reason", row.reason);
+                    e.set("tsMs", row.ts_ms);
+                    e.set("detail", row.detail);
+                    coord.add(std::move(e));
+                }
+            }
+            catch (const std::exception&)
+            {
+            }
+        }
+
+        auto UpdateReport::emit() -> void
+        {
             if (inv.json)
             {
                 // 本会话协调事件（steal/rollback/orphan-recover，按本进程
                 // 的 holder 记号过滤；enqueue-reject 的 actor 是钩子记号，
                 // 属 hook status --json 的计数面）。
-                json::Array coord;
-                std::size_t coord_count = 0;
-                try
-                {
-                    for (const cg::db::CoordEventRow& row :
-                         store.coord_events_since(coord_since_ms))
-                    {
-                        if (row.actor_holder != holder
-                            && row.other_holder != holder)
-                        {
-                            continue;
-                        }
-                        ++coord_count;
-                        json::Object e;
-                        e.set("event", row.event);
-                        e.set("actorHolder", row.actor_holder);
-                        e.set("otherHolder", row.other_holder);
-                        e.set("reason", row.reason);
-                        e.set("tsMs", row.ts_ms);
-                        e.set("detail", row.detail);
-                        coord.add(std::move(e));
-                    }
-                }
-                catch (const std::exception&)
-                {
-                }
-                if (runs > 0)
+                collect_coord_events();
+                if (loop.runs > 0)
                 {
                     std::println(
                         "{}",
                         render::index_json(
-                            last,
-                            project_refresh_state.empty()
+                            loop.last,
+                            loop.project_refresh_state.empty()
                                 ? std::nullopt
                                 : std::optional<
                                       std::pair<std::string, std::string>>(
                                       std::pair<std::string, std::string>{
                                           "projectRefresh",
-                                          project_refresh_state}),
+                                          loop.project_refresh_state}),
                             std::make_optional(
                                 std::make_pair(
                                     "coordEvents",
@@ -1352,9 +1025,9 @@ export namespace cg::cli
                     json::Object o;
                     o.set("updated", static_cast<std::int64_t>(0));
                     o.set("queued", static_cast<std::int64_t>(0));
-                    if (!project_refresh_state.empty())
+                    if (!loop.project_refresh_state.empty())
                     {
-                        o.set("projectRefresh", project_refresh_state);
+                        o.set("projectRefresh", loop.project_refresh_state);
                     }
                     if (coord_count > 0)
                     {
@@ -1363,11 +1036,11 @@ export namespace cg::cli
                     std::println("{}", json::stringify(std::move(o)));
                 }
             }
-            else if (runs > 0)
+            else if (loop.runs > 0)
             {
-                std::print("{}", render::index_text(last, inv.db_path));
+                std::print("{}", render::index_text(loop.last, inv.db_path));
             }
-            else if (!project_refresh_state.empty())
+            else if (!loop.project_refresh_state.empty())
             {
                 // 纯联动轮（本批没有 TU 行）：结论行代替索引摘要（细节各行
                 // 已在联动内部按状态打印到 stderr）。
@@ -1378,6 +1051,96 @@ export namespace cg::cli
                     std::cerr,
                     "ccg update: nothing to do (queue empty)");
             }
+        }
+
+        /**
+         * @brief `ccg update` 运行器。
+         *
+         * @internal
+         * 一条连接管所有事：下方的短协调事务与引擎自己的批次事务在其上交错
+         * （WAL 加武装的 busy timeout 使并发写者按序等待而非失败）。协调旋钮
+         * （逐库 meta，`ccg config set`；schema 默认）：租约须超过最坏情况的
+         * 单个批次（循环在批次间心跳），busy timeout 须等得过持有写锁的并发
+         * 引擎批次。入队：一个短事务（INSERT .. DO NOTHING——同路径的并发
+         * 入队是同一工作，PRIMARY KEY 折叠它）；busy timeout 覆盖并发引擎
+         * 批次。取声明：一个短 IMMEDIATE 事务；落败不是等待——持有者把队列
+         * 排空到空为止，该工作无论如何都会发生——毫秒之后、在获胜的进程里。
+         * 持有者路径的语料身份来自数据库 meta（上次索引运行记录的编译数据
+         * 库与项目根）；--compile-commands 只为本次运行覆盖编译数据库。无
+         * 记录根（meta 记账之前的库、或内存草稿库）时从编译数据库目录（否则
+         * 库自身目录）推导根。没有记录编译数据库的库与 `ccg index` 同样报错：
+         * 更新无从知道语料旗标，绝不扫描兜底。引擎解析与索引尾部完全一致：
+         * resolve_loaded_commands 为经典语料返回未准备引擎（只有模块路由顺路
+         * 准备一个），故在此按文档化优先级（库钉 >
+         * --llvm-root > $CCG_LLVM_ROOT > PATH）加载——在驱动器首次被询问
+         * 之前，与 run_index_tail 相同。引擎纪律同索引尾部：开放存储的权威
+         * 钉胜出，引擎身份变化强制全覆盖（世界观变化 = 无增量捷径）。折叠的
+         * 被跟踪文件视图用于未跟踪种子提示（既非编译数据库主文件也非已索引
+         * 文件的种子只能是尚无人包含的全新文件或笔误——点名它；这类条目在
+         * 批后直接出队）。持有者循环（租约心跳循环）：每次迭代一个短
+         * IMMEDIATE 事务（租约心跳 + peek 全部 pending_updates，不删除），
+         * 随后在任何协调事务之外跑引擎批次；首次 peek 折入自己的文件——它们
+         * 与任何人的入队方式相同，故恰有一条刷新路径。批次结束后的
+         * clear_covered 是唯一出队点：覆盖集 ∩ 快照哈希未变。租约运行中途
+         * 到期被偷时立即停：偷取者拥有队列，已落地的批次是幂等引擎运行。
+         * 守卫在每个退栈路径释放声明（仅自己的行）。
+         * 项目文件联动（实时变更队列协调）：peek 出的 .sln/.vcxproj/.props
+         * 等行不走 TU 解析——经注册表反查（库 meta project_root +
+         * .ccg/msbuild.json，在场才联动，天然平台中立）触发该配置的重采集：
+         * 静默窗去抖（msbuild_refresh_debounce_ms）→ capture 锁探测 → 触发即
+         * 出队 → 让位声明 → 派生 ccg msbuild（内部自带增量索引尾与失败保旧，
+         * 空队列使它不再派生自己的收敛 drain）；失败把行重新入队，下一个事
+         * 件重试。旧库永远是上一个完整好态，绝无半库。
+         */
+        inline auto run_update(const Invocation& inv) -> int
+        {
+            if (inv.db_path.empty())
+            {
+                throw std::runtime_error(
+                    "ccg update needs a resolved database (dispatch resolves "
+                    "the layout; a memory database cannot be coordinated "
+                    "across processes)");
+            }
+            std::error_code ec;
+            if (!fs::is_regular_file(fs::path{inv.db_path}, ec) || ec)
+            {
+                throw std::runtime_error(
+                    std::format(
+                        "cannot update database '{}': file not found (run "
+                        "`ccg index` first; update refreshes an indexed "
+                        "database)",
+                        inv.db_path));
+            }
+            // 跨库并发时"看到一个 ccg.exe 不知道它在更新谁"的失认问题：
+            // 启动即亮明目标库（stderr 不进注入信封——钩子派生路径的
+            // stderr 一律经 capture_exec_timed 的临时文件，见派生点注释）。
+            std::println(
+                std::cerr,
+                "ccg update: target database: {}",
+                inv.db_path);
+
+            UpdateSession session{inv};
+            if (const std::optional<int> early = session.claim())
+            {
+                return *early;
+            }
+            if (const std::optional<int> early = session.test_injections())
+            {
+                return *early;
+            }
+
+            UpdateCorpus corpus{session.store, session.inv};
+            corpus.load();
+            corpus.sync_engine();
+            corpus.rebuild_tracked();
+
+            UpdateQueueLoop loop{session, corpus};
+            loop.run();
+            loop.converge();
+
+            UpdateReport report{session, loop};
+            report.finish_audit();
+            report.emit();
             return 0;
         }
 

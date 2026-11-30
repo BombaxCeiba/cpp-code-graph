@@ -3,6 +3,8 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     cli.parse.model.ixx
     cli.parse.usage.ixx
     cli.parse.opts.ixx
+    cli.parse.parse.flags.ixx
+    cli.parse.parse.checks.ixx
     cli.parse.parse.ixx
     cli.parse.ixx
     cli.render.base.ixx
@@ -28,9 +30,31 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     cli.runners.tail.ixx
     cli.runners.ixx
     cli.index.ixx
+    cli.update.refresh.ixx
     cli.update.ixx
     cli.msbuild.ixx
+    cli.msbuild.setup.ixx
+    cli.msbuild.channel.ixx
+    cli.msbuild.run.ixx
     cli.config.ixx
     cli.hook.lookup.ixx
+    cli.hook.settings.ixx
+    cli.hook.text.ixx
+    cli.hook.childproc.ixx
+    cli.hook.inject.ixx
+    cli.hook.edit.ixx
+    cli.hook.brief.ixx
+    cli.hook.symbol.ixx
+    cli.hook.locate.ixx
+    cli.hook.impact.ixx
+    cli.hook.changes.ixx
+    cli.hook.digest.ixx
+    cli.hook.inject.facts.ixx
+    cli.hook.refs.ixx
+    cli.hook.posttool.fast.ixx
+    cli.hook.sessionstart.ixx
+    cli.hook.pretooluse.ixx
+    cli.hook.posttooluse.ixx
+    cli.hook.commands.ixx
     cli.hook.ixx
     cli.ixx)

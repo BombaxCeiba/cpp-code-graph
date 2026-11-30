@@ -3,6 +3,12 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     util.ixx
     util.json.ixx
     util.platform.ixx
+    util.platform.process.ixx
+    util.platform.environment.ixx
+    util.platform.cpu.ixx
+    util.platform.file.ixx
+    util.platform.exec.ixx
+    util.platform.childrun.ixx
     util.handle.ixx
     util.ownedptr.ixx
     util.guard.ixx
@@ -14,6 +20,16 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     util.xxhash.ixx
     util.treesit.ixx
     util.cshost.ixx
+    util.cshost.model.ixx
+    util.cshost.engine.ixx
+    util.cshost.hostfxr.ixx
+    util.cshost.channel.ixx
+    util.cshost.chain.ixx
+    util.cshost.protocol.ixx
     util.shellscan.ixx
+    util.shellscan.model.ixx
+    util.shellscan.rg.ixx
+    util.shellscan.powershell.ixx
+    util.shellscan.bash.ixx
     util.pcre2.ixx
     util.regex.ixx)

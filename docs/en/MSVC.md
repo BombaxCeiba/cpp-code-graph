@@ -195,7 +195,9 @@ GraphStore 析构双产出）并牵出一个真实悬垂引用，共四项修复
    重建 defaulted 体并以 COMDAT 发出，link.exe 拒绝折叠。**修复**：
    改为用户提供空体 `~GraphStore() {}`（语义等价：该类本就非
    trivially destructible；BMI 不再携带"可再生成"信息，导入方回到
-   正确 UNDF 引用形态）。clang 侧无影响。
+   正确 UNDF 引用形态）。clang 侧无影响。这个析构函数随分层继承的链头
+   类改名 `GraphStoreBase::~GraphStoreBase() {}`，现在在
+   `db.store.base.ixx`，仍是用户提供的空体，不要再改回类外 `= default`。
 4. **`cg_test_clang` 运行期失败（链接治愈后首次运行暴露）**：
    `clang.m4_cl_dialect` 的 `text_header_unit_imports` 返回长度正确、
    字节全为 0xdd 的名字——`scan_import_decls(buffer.str())` 把指向
@@ -203,7 +205,8 @@ GraphStore 析构双产出）并牵出一个真实悬垂引用，共四项修复
    full-expression 末尾已析构，循环体读到已释放内存（MSVC Debug 堆
    对释放块填充 0xdd，确定性暴露；clang 侧堆不擦除、侥幸通过）。
    **修复**：`clang.bmi.ixx` 该处改为具名局部 `const std::string
-   text = buffer.str();` 再传入（消除 UB，两工具链行为不变）。
+   text = buffer.str();` 再传入（消除 UB，两工具链行为不变）。该函数现在
+   在 `clang.bmi.scan.ixx`，写法不变。
 
 修复回归验证（现状）：Debug / Release 两配置全新擦除树全量构建零错误、
 全链接，ctest 17 过 + `ccg_module_e2e` 设计性跳过（与 clang64 等价），
@@ -246,12 +249,12 @@ clang64 绊线全绿。
   冲突，报 C7622（单 TU 可确定性复现；树内现已无内部分区，本条作为
   平台规则与历史记录保留）。
 - 上一条里"不得经典包含"的例外只有 `import std;` 给不了的东西：src 下
-  33 个带全局片段的单元里有 10 个，括号里是只能文本取得的原因。
-  - `analysis.propagate.ixx`：`<cassert>`（`assert` 是宏）。
+  51 个带全局片段的单元里有 13 个，括号里是只能文本取得的原因。
+  - `analysis.propagate.symbits.ixx`：`<cassert>`（`assert` 是宏）。
   - `analysis.snapshot.ixx`：`<cstddef>`（`offsetof` 是宏）。
   - `clang.loader.ixx`：`<dlfcn.h>`，只在非 Windows 分支（`dlopen` 一族
     是 C 声明）。
-  - `db.store.ixx`：`<cstdio>`（`stderr` 是微软运行库头里的宏）。
+  - `db.store.core.ixx`：`<cstdio>`（`stderr` 是微软运行库头里的宏）。
   - `msbuild/eval.ixx`、`msbuild/compose.ixx`：`<istream>`、`<ostream>`、
     `<sstream>`（文件头写明 std 模块的导出声明面单独不足）。
   - `util/cstd.ixx`：`<cstdlib>`、`<ctime>`，只在 MSVC
@@ -262,11 +265,17 @@ clang64 绊线全绿。
     钩子与宏）。
   - `util/guard.ixx`：`<csetjmp>`、`<csignal>`，只在非 Windows 分支
     （`sigsetjmp`、`siglongjmp`、`sigaction` 与信号常量）。
-  - `util/platform.ixx`：`<io.h>`，只在 Windows 分支（`_get_osfhandle`）；
-    `<cerrno>`、`<cstdlib>`，只在非 Windows 分支（`errno` 与错误码是
-    宏、`_exit` 是 C 函数）；`<csignal>`，只在非 Windows 分支（读代码
-    没有找到使用处）；x86 上的 `<immintrin.h>`（MSVC）或 `<cpuid.h>`
-    （其它编译器）是 CPU 能力探测用到的内建函数的声明。
+  - `util/platform.process.ixx`：`<io.h>`，只在 Windows 分支
+    （`_get_osfhandle`）；`<cerrno>`、`<cstdlib>`，只在非 Windows 分支
+    （用到的是 `errno` 与错误码宏）；`<csignal>`，只在非 Windows 分支
+    （读代码没有找到使用处）。
+  - `util/platform.exec.ixx`：`<cerrno>`、`<cstdlib>`，只在非 Windows
+    分支（`errno` 与错误码是宏、`_exit` 是 C 函数）；`<csignal>`，只在
+    非 Windows 分支（读代码没有找到使用处）。
+  - `util/platform/file.ixx`：同上三个头、同样只在非 Windows 分支，目前
+    没有使用处（随家族照抄保留）。
+  - `util/platform.cpu.ixx`：x86 上的 `<immintrin.h>`（MSVC）或
+    `<cpuid.h>`（其它编译器）是 CPU 能力探测用到的内建函数的声明。
 - 名称标签宏头 `<sqlpp23/core/name/create_name_tag.h>` 只含宏，不算
   标准库头，出现在表模型模块的全局碎片里。这条规则同样管 tests，那里
   含这类头的测试单元有四个，理由同上：`clang.test.ixx` 的 `<cstdlib>`

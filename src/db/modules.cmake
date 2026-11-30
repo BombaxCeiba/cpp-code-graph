@@ -11,6 +11,16 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     db.hookjournal.connection.ixx
     db.hookjournal.ixx
     db.store.ixx
+    db.store.statements.ixx
+    db.store.core.ixx
+    db.store.base.ixx
+    db.store.files.ixx
+    db.store.symbols.ixx
+    db.store.typehints.ixx
+    db.store.payload.ixx
+    db.store.contrib.ixx
+    db.store.sidecaches.ixx
+    db.store.lease.ixx
     db.query.lookup.ixx
     db.query.batch.ixx
     db.query.members.ixx

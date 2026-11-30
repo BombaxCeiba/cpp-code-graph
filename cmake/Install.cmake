@@ -3,7 +3,7 @@
 #
 # 定义：唯一一个前缀目录装下发行二进制在其自身位置解析到的
 # 全部东西——ccg(.exe)、.ccg/{hooks,.claude}（hook 注册在
-# <exe-dir>/.ccg/hooks/ 解析跳板，见 src/cli/cli.hook.ixx 的
+# <exe-dir>/.ccg/hooks/ 解析跳板，见 src/cli/cli.hook.settings.ixx 的
 # script_path_for）、docs/（随包手册：英文在根、中文在
 # docs/zh-cn/ 子目录）、以及 PATH shim 安装器。扁平
 # 形态就是发行布局的契约；拆散它会破坏 hook 注册与随包手册的就近布局。

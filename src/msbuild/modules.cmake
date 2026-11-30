@@ -14,4 +14,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     pipeline.extract.ixx
     pipeline.ixx
     eval.ixx
+    compose.model.ixx
+    compose.fields.ixx
+    compose.invocations.ixx
     compose.ixx)

@@ -7,6 +7,24 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     graph.incrcapture.ixx
     graph.timing.ixx
     graph.build.ixx
+    graph.build.model.ixx
+    graph.build.files.ixx
+    graph.build.digest.ixx
+    graph.build.diagnostics.ixx
+    graph.build.keepalive.ixx
+    graph.build.indirect.ixx
+    graph.build.dispatchcommit.ixx
+    graph.build.base.ixx
+    graph.build.plan.ixx
+    graph.build.pool.ixx
+    graph.build.closure.ixx
+    graph.build.survivors.ixx
+    graph.build.summary.ixx
+    graph.build.commitlease.ixx
+    graph.build.commitsymbols.ixx
+    graph.build.commitanalysis.ixx
+    graph.build.commitedges.ixx
+    graph.build.commitdispatch.ixx
     graph.traverse.model.ixx
     graph.traverse.dispatchidx.ixx
     graph.traverse.include.ixx

@@ -5,8 +5,9 @@
  *
  * @internal
  * 本伞形模块再导出整个 cg.cli 家族——parse/render/commands、共享脊柱
- * cg.cli.runners、以及运行器模块 cg.cli.index/update/msbuild/config/hook
- * （曾为分区、后为实现单元——现全部是接口模块）——并持有
+ * cg.cli.runners、运行器模块 cg.cli.index/update/msbuild/config/hook
+ * （hook 即 cg.cli.hook，自身是外壳，再导出家族的各子单元；曾为分区、
+ * 后为实现单元——现全部是接口模块）——并持有
  * run_main：argv -> Invocation -> cg.cli.commands 的分派，带顶层
  * try/catch 与退出码映射（0 成功、1 未找到/运行时错误、2 用法错误）。
  * 扇入放在此处，使任何 cg.cli 子模块都不必导入一个会反向导入自己的

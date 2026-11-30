@@ -20,6 +20,17 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     clang.compile_db.load.ixx
     clang.compile_db.ixx
     clang.bmi.ixx
+    clang.bmi.model.ixx
+    clang.bmi.manifest.ixx
+    clang.bmi.toolchain.ixx
+    clang.bmi.switches.ixx
+    clang.bmi.scan.ixx
+    clang.bmi.build.ixx
+    clang.bmi.route.ixx
+    clang.bmi.plan.ixx
+    clang.bmi.cache.ixx
+    clang.bmi.graph.ixx
+    clang.bmi.compose.ixx
     clang.pch.model.ixx
     clang.pch.paths.ixx
     clang.pch.sidecar.ixx
@@ -27,6 +38,10 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     clang.pch.depfile.ixx
     clang.pch.inject.ixx
     clang.pch.manifest.ixx
+    clang.pch.plan.discovery.ixx
+    clang.pch.plan.ledger.ixx
+    clang.pch.plan.shadows.ixx
+    clang.pch.plan.rewrite.ixx
     clang.pch.plan.ixx
     clang.pch.ixx
     clang.ixx)
