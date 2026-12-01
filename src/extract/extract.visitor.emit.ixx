@@ -350,7 +350,7 @@ export namespace cg::extract
             {
                 def = base;
             }
-            if (!is_record_kind(cg::clang::kind(def)))
+            if (!cg::clang::is_record_kind(cg::clang::kind(def)))
             {
                 return;
             }
@@ -359,7 +359,7 @@ export namespace cg::extract
             {
                 const CXCursor pdef = cg::clang::definition_of(prim);
                 if (!cg::clang::is_null(pdef)
-                    && is_record_kind(cg::clang::kind(pdef)))
+                    && cg::clang::is_record_kind(cg::clang::kind(pdef)))
                 {
                     prim = pdef;
                 }
@@ -481,8 +481,9 @@ export namespace cg::extract
             }
             SymbolRec probe = base_symbol(
                 def,
-                is_record_kind(cg::clang::kind(def)) ? SymKind::Record
-                                                     : SymKind::Function,
+                cg::clang::is_record_kind(cg::clang::kind(def))
+                    ? SymKind::Record
+                    : SymKind::Function,
                 cg::clang::location(def),
                 ffile);
             probe.name = cg::clang::spelling(def);

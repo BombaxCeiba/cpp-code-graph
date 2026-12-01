@@ -397,6 +397,39 @@ int main() { return m5::mid_double(m5::base_value()) == 42 ? 0 : 1; }
             "under the Release config directory")
     endif()
 
+    # db-route-explicit-root 显式 --llvm-root 拼写回归：用户按 Windows
+    # 习惯写大写盘符加冒号加正斜杠的路径时，libc++ 源发现的守卫曾把
+    # 驱动器前缀的用户拼写与 json 解析出的 norm_path 拼写做字节比较，
+    # 同一安装被判成两个前缀而报 std-bmi-build-failed。前缀从夹具编译
+    # 数据库记录的编译器路径推导（不写死机器路径），盘符强制大写复现该拼写。
+    set(_m5comp "")
+    file(READ "${m5b}/compile_commands.json" _m5cdb)
+    string(REGEX MATCH "\"command\": \"[^\"]*clang\\+\\+\\.exe" _m5comp "${_m5cdb}")
+    string(REGEX REPLACE "\"command\": \"" "" _m5comp "${_m5comp}")
+    if(_m5comp STREQUAL "")
+        message(STATUS "module-e2e: explicit-root probe skipped (no clang++.exe command in the fixture db)")
+    else()
+        get_filename_component(_m5bin "${_m5comp}" DIRECTORY)
+        get_filename_component(_m5prefix "${_m5bin}" DIRECTORY)
+        string(SUBSTRING "${_m5prefix}" 0 1 _m5drive)
+        string(TOUPPER "${_m5drive}" _m5drive)
+        string(SUBSTRING "${_m5prefix}" 1 -1 _m5rest)
+        set(_m5prefix "${_m5drive}${_m5rest}")
+        set(m5root "${work}/m5root")
+        ccg_run(index "${m5}" --compile-commands "${m5b}/compile_commands.json"
+                --llvm-root "${_m5prefix}" -o "${m5root}" --config m5 -v)
+        expect_rc(0 "db-route-explicit-root index exit")
+        expect_err("0 TU(s) degraded to tier-1"
+                   "db-route-explicit-root no TU degrades under the explicit root")
+        expect_absent("std-bmi-build-failed"
+                      "db-route-explicit-root no std-bmi failure for an uppercase-drive root")
+        file(GLOB _m5root_rel_manifest "${m5root}/Release/bmi-self-*/*/manifest.json")
+        if(NOT _m5root_rel_manifest)
+            message(FATAL_ERROR
+                "module-e2e [db-route-explicit-root]: Release engine manifest.json missing under ${m5root}/Release")
+        endif()
+    endif()
+
     message(STATUS "module-e2e: db-route discovery UX (single vs multiple configs)")
     # 多配置：裸查询被拒绝并列出
     #    候选（规格 5）；--config 选择。

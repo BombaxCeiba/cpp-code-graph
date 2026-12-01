@@ -461,6 +461,9 @@ export namespace cg::cli
              *                    一份）。
              * @param db_file 编译数据库路径。
              * @param engine 已与库对齐的引擎（身份随追轮批记录）。
+             * @param sum 本次运行的总汇总（主轮已填好；每个跑完的追轮
+             *            并进去，收尾摘要据此报追轮的实际工作量与提交后
+             *            的库统计）。
              */
             void run_rounds(
                 cg::db::GraphStore&                           store,
@@ -469,7 +472,8 @@ export namespace cg::cli
                 const std::vector<cg::clang::CompileCommand>& commands,
                 const std::vector<std::string>&               drain_roots,
                 const std::string&                            db_file,
-                const EnginePrepared&                         engine);
+                const EnginePrepared&                         engine,
+                cg::graph::IndexSummary&                      sum);
 
             /**
              * @brief 收尾：清点残余、出结果行，残余非空时派生后台
@@ -499,6 +503,29 @@ export namespace cg::cli
             /** @brief 折叠比较走 util 的比较规范化单点。 */
             [[nodiscard]]
             static auto fold(std::string_view path) -> std::string;
+
+            /** @brief 路径列表的折叠键集合（覆盖集比对用）。 */
+            [[nodiscard]]
+            static auto folded_paths(const std::vector<std::string>& paths)
+                -> cg::util::StringSet;
+
+            /**
+             * @brief 把跑完的追轮汇总并进本次运行的总汇总。
+             *
+             * @param sum 总汇总（原地并入；covered_files 随之并成整次
+             *            运行的覆盖集）。
+             * @param dsum 追轮自己的汇总（库统计与终态量取它的值；派发
+             *            边数就地按库统计补齐）。
+             * @param commands 本次索引的命令清单（首条目去重后数"更早
+             *            轮次解析过、这一轮跳过"的条目数）。
+             * @param covered_fold 追轮覆盖集的折叠键（本轮跑完时已构建，
+             *            出队清点也用它）。
+             */
+            static void merge_drain_round(
+                cg::graph::IndexSummary&                      sum,
+                cg::graph::IndexSummary&                      dsum,
+                const std::vector<cg::clang::CompileCommand>& commands,
+                const cg::util::StringSet&                    covered_fold);
         };
 
         auto IndexDrain::drain_knob(
@@ -515,6 +542,60 @@ export namespace cg::cli
         auto IndexDrain::fold(std::string_view path) -> std::string
         {
             return cg::util::path_compare_key(path);
+        }
+
+        auto IndexDrain::folded_paths(const std::vector<std::string>& paths)
+            -> cg::util::StringSet
+        {
+            cg::util::StringSet folded;
+            folded.reserve(paths.size());
+            for (const std::string& path : paths)
+            {
+                folded.insert(fold(path));
+            }
+            return folded;
+        }
+
+        void IndexDrain::merge_drain_round(
+            cg::graph::IndexSummary&                      sum,
+            cg::graph::IndexSummary&                      dsum,
+            const std::vector<cg::clang::CompileCommand>& commands,
+            const cg::util::StringSet&                    covered_fold)
+        {
+            // 追轮的汇总并进本次运行的汇总：收尾摘要要报这一轮实际解析
+            // 的条目数、终态失败数、耗时与提交后的库统计（派发延迟标注
+            // 也在内），不能停在主轮的数字上。一个条目都没碰的追轮由调
+            // 用方拦下（队列里只有未跟踪路径时库一个字节没变）。延迟批
+            // 不跑派发决议，引擎把派发边数留在 0；按它的口径（库内当前
+            // 派发边总数）从追轮自己的库统计补上，分析行才对得上撤边后
+            // 的库。
+            const cg::util::StringSet earlier_fold =
+                folded_paths(sum.covered_files);
+            // 更早的轮次解析过、这一轮跳过的条目数，逐首条目数：追轮的
+            // skipped 按首条目计（与引擎同一口径——同文件同摘要的重复
+            // 条目由首条目计数），减数与被减数同单位，同一文件带多条摘
+            // 要时才不会多减。并入会把本汇总的覆盖集并上这一轮的，所以
+            // 先数再并。
+            std::set<std::pair<std::string, std::string>> first_entries;
+            std::int64_t parsed_only_before = 0;
+            for (const cg::clang::CompileCommand& cmd : commands)
+            {
+                if (!first_entries
+                         .insert(
+                             {cmd.file, cg::graph::detail::parse_digest(cmd)})
+                         .second)
+                {
+                    continue;
+                }
+                const std::string key = fold(cmd.file);
+                if (earlier_fold.contains(key) && !covered_fold.contains(key))
+                {
+                    ++parsed_only_before;
+                }
+            }
+            dsum.dispatch_edges = dsum.edges_by_type[static_cast<int>(
+                cg::db::EdgeType::VirtualDispatch)];
+            sum.merge_round(dsum, parsed_only_before);
         }
 
         auto IndexDrain::configure(cg::db::GraphStore& store) -> void
@@ -563,7 +644,8 @@ export namespace cg::cli
             const std::vector<cg::clang::CompileCommand>& commands,
             const std::vector<std::string>&               drain_roots,
             const std::string&                            db_file,
-            const EnginePrepared&                         engine) -> void
+            const EnginePrepared&                         engine,
+            cg::graph::IndexSummary&                      sum) -> void
         {
             const auto drain_started = std::chrono::steady_clock::now();
             try
@@ -648,16 +730,21 @@ export namespace cg::cli
                         dopt.caller_holder = takeover.takeover_holder;
                         dopt.caller_lease_ms = takeover.takeover_lease_ms;
                         dopt.wait_limit_ms = inv.wait_limit_ms;
-                        cg::graph::Indexer drainer{store, std::move(dopt)};
-                        const cg::graph::IndexSummary dsum =
-                            drainer.run(commands);
+                        cg::graph::Indexer      drainer{store, std::move(dopt)};
+                        cg::graph::IndexSummary dsum = drainer.run(commands);
                         store.set_meta("llvm_engine_path", engine.path);
                         store.set_meta("llvm_version", engine.version);
-                        cg::util::StringSet covered_fold;
-                        covered_fold.reserve(dsum.covered_files.size());
-                        for (const std::string& path : dsum.covered_files)
+                        const cg::util::StringSet covered_fold =
+                            folded_paths(dsum.covered_files);
+                        // 一个条目都没碰的追轮（队列里只有未跟踪路径）库
+                        // 一个字节没变，不并进总汇总。
+                        if (dsum.fresh + dsum.stale + dsum.failed > 0)
                         {
-                            covered_fold.insert(fold(path));
+                            merge_drain_round(
+                                sum,
+                                dsum,
+                                commands,
+                                covered_fold);
                         }
                         std::vector<cg::db::PendingClearInput> clear_inputs;
                         clear_inputs.reserve(tu_files.size());
@@ -905,7 +992,8 @@ export namespace cg::cli
                         commands,
                         drain_roots,
                         db_file,
-                        engine);
+                        engine,
+                        sum);
                     drain.settle(*store, inv, takeover);
                 }
                 // run-finish 赶在关库之前显式收尾（带结果数据）；让位收场

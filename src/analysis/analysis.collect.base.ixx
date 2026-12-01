@@ -258,7 +258,7 @@ export namespace cg::analysis
             -> std::string
         {
             if (cg::clang::is_null(decl)
-                || !is_record_kind(cg::clang::kind(decl)))
+                || !cg::clang::is_record_kind(cg::clang::kind(decl)))
             {
                 return {};
             }
@@ -268,7 +268,7 @@ export namespace cg::analysis
             {
                 const CXCursor def = cg::clang::definition_of(primary);
                 if (!cg::clang::is_null(def)
-                    && is_record_kind(cg::clang::kind(def))
+                    && cg::clang::is_record_kind(cg::clang::kind(def))
                     && under_roots(norm(cg::clang::location(def)), opt))
                 {
                     use = def;

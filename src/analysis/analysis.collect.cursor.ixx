@@ -181,7 +181,7 @@ export namespace cg::analysis
             {
                 const CXCursor primary = cg::clang::specialized_template(decl);
                 if (cg::clang::is_null(primary) || is_invalid_cursor(primary)
-                    || !is_record_kind(cg::clang::kind(primary)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(primary)))
                 {
                     return decl;
                 }
@@ -200,14 +200,14 @@ export namespace cg::analysis
             {
                 const CXCursor decl = cg::clang::type_declaration(var);
                 if (cg::clang::is_null(decl)
-                    || !is_record_kind(cg::clang::kind(decl)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(decl)))
                 {
                     return false;
                 }
                 std::string    name = cg::clang::spelling(decl);
                 const CXCursor primary = cg::clang::specialized_template(decl);
                 if (!cg::clang::is_null(primary) && !is_invalid_cursor(primary)
-                    && is_record_kind(cg::clang::kind(primary)))
+                    && cg::clang::is_record_kind(cg::clang::kind(primary)))
                 {
                     name = cg::clang::spelling(primary);
                 }
@@ -626,7 +626,7 @@ export namespace cg::analysis
                 }
                 const CXCursor rec = cg::clang::pointee_declaration(p);
                 if (cg::clang::is_null(rec) || is_invalid_cursor(rec)
-                    || !is_record_kind(cg::clang::kind(rec)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(rec)))
                 {
                     return CXCursor{};
                 }
@@ -723,7 +723,7 @@ export namespace cg::analysis
             const CXCursor elem =
                 cg::clang::type_template_arg_declaration(var, 0);
             if (cg::clang::is_null(elem)
-                || !is_record_kind(cg::clang::kind(elem)))
+                || !cg::clang::is_record_kind(cg::clang::kind(elem)))
             {
                 return {};
             }

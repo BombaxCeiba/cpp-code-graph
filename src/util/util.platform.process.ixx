@@ -21,8 +21,6 @@ module;
 #include <crt_extern.h>
 #include <mach-o/dyld.h>
 #endif
-// 进程环境块的全局变量：各平台的头文件未必声明它，这里自行声明。
-extern "C" char** environ;
 #endif
 
 /**

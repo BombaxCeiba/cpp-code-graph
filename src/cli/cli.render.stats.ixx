@@ -313,8 +313,10 @@ export namespace cg::cli::render
             db_path,
             sum.mode.empty() ? std::string{"full"} : sum.mode,
             sum.dry_run ? ", dry run" : "");
-        // 去重后实际 job 数（原始条目可能因 (file, digest) 重复而多于 job；
-        // sum.tus 保持原始条目语义，供统计行与既有断言使用）。
+        // 四个计数的和，只用来判定"全部跳过"：追轮并入后 fresh/stale 是
+        // 整次运行的解析次数，这个和可能多于条目数，不影响下面的判定
+        // （它要求 fresh 与 stale 都为 0）。sum.tus 保持原始条目语义，
+        // 供统计行与既有断言使用。
         const std::int64_t jobs =
             sum.fresh + sum.stale + sum.skipped + sum.failed;
         const bool all_skipped =

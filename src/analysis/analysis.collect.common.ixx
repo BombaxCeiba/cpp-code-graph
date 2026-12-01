@@ -36,28 +36,6 @@ export namespace cg::analysis
         using ::CXCursor;
         using ::CXCursorKind;
 
-        [[nodiscard]]
-        inline auto is_record_kind(CXCursorKind k) -> bool
-        {
-            switch (k)
-            {
-            case CXCursor_ClassDecl:
-            case CXCursor_StructDecl:
-            case CXCursor_UnionDecl:
-            case CXCursor_ClassTemplate:
-            case CXCursor_ClassTemplatePartialSpecialization:
-                return true;
-            default:
-                return false;
-            }
-        }
-
-        [[nodiscard]]
-        inline auto is_scope_kind(CXCursorKind k) -> bool
-        {
-            return is_record_kind(k) || k == CXCursor_EnumDecl;
-        }
-
         /**
          * @brief std 容器名单（已批第三类：与 dlopen 系统名单同级的工具链
          *        常量）。容器元素槽的激活面：变量声明类型是本表内类模板
@@ -107,68 +85,27 @@ export namespace cg::analysis
             "rend",
             "crend"};
 
-        [[nodiscard]]
-        inline auto fold_eq(char a, char b) -> bool
-        {
-            return a == b
-                   || cg::util::ascii_lower_char(a)
-                          == cg::util::ascii_lower_char(b);
-        }
-
+        /** @brief 路径段边界的根测试，判定走 util 平台路径工具的单点。 */
         [[nodiscard]]
         inline auto under_roots(
             const std::string&    file,
             const CollectOptions& opt) -> bool
         {
-            if (file.empty())
-            {
-                return false;
-            }
-            for (const std::string& root : opt.roots)
-            {
-                if (root.empty())
-                {
-                    continue;
-                }
-                if (file == root)
-                {
-                    return true;
-                }
-                if (file.starts_with(root)
-                    && (root.back() == '/' || file[root.size()] == '/'))
-                {
-                    return true;
-                }
-            }
-            return false;
+            return cg::util::platform::path_under_roots(file, opt.roots);
         }
 
+        /**
+         * @brief 用编译数据库教授的拼写，重写磁盘规范化路径的最长匹配
+         *        已授前缀。
+         */
         [[nodiscard]]
         inline auto anchored_at_spelling(
             std::string           canonical,
             const CollectOptions& opt) -> std::string
         {
-            for (const std::string& taught : opt.spellings)
-            {
-                if (taught.empty() || canonical.size() < taught.size())
-                {
-                    continue;
-                }
-                bool under = true;
-                for (std::size_t i = 0; i < taught.size() && under; ++i)
-                {
-                    under = fold_eq(taught[i], canonical[i]);
-                }
-                if (under
-                    && (canonical.size() == taught.size()
-                        || taught.back() == '/'
-                        || canonical[taught.size()] == '/'))
-                {
-                    canonical.replace(0, taught.size(), taught);
-                    return canonical;
-                }
-            }
-            return canonical;
+            return cg::util::path_reanchor_at_spelling(
+                canonical,
+                opt.spellings);
         }
 
         [[nodiscard]]
@@ -187,7 +124,7 @@ export namespace cg::analysis
                         parts.push_back(name);
                     }
                 }
-                else if (!is_scope_kind(pk))
+                else if (!cg::clang::is_scope_kind(pk))
                 {
                     break;
                 }
@@ -222,7 +159,7 @@ export namespace cg::analysis
                         parts.push_back(name);
                     }
                 }
-                else if (is_scope_kind(k))
+                else if (cg::clang::is_scope_kind(k))
                 {
                     parts.push_back(cg::clang::spelling(p));
                 }
@@ -249,7 +186,8 @@ export namespace cg::analysis
         inline auto parent_record_name(const CXCursor& c) -> std::string
         {
             const CXCursor p = cg::clang::semantic_parent(c);
-            if (cg::clang::is_null(p) || !is_scope_kind(cg::clang::kind(p)))
+            if (cg::clang::is_null(p)
+                || !cg::clang::is_scope_kind(cg::clang::kind(p)))
             {
                 return {};
             }

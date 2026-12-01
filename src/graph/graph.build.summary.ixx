@@ -138,7 +138,12 @@ export namespace cg::graph
          *           限重跑）加闭包传播触及的既有文件；保守：路径无法确
          *           定的（尚未入库的新头文件）不放入；盘缺主文件不进
          *           jobs（无从解析），但引擎已把它们处理成 Failed，不
-         *           纳入会让同一队列条目永远无法出队、反复重跑。
+         *           纳入会让同一队列条目永远无法出队、反复重跑。历史失败
+         *           跳过的条目同理纳入：也是引擎对条目做出的终态判定，
+         *           索引收尾把追轮并入总汇总时按覆盖集对照命令清单，才
+         *           能把它们与"从未解析"分开。批后出队判定不受影响：队
+         *           列路径都是种子，种子一律强制重试，不会以历史失败跳
+         *           过的形态出现。
          */
         void persist_run_counters_(
             const RunSnapshot&                        snap,
@@ -352,7 +357,7 @@ export namespace cg::graph
                 }
                 for (const MainPlan& plan : batch.plans)
                 {
-                    if (plan.missing)
+                    if (plan.missing || plan.failure_skip != nullptr)
                     {
                         covered.insert(plan.cmd->file);
                     }

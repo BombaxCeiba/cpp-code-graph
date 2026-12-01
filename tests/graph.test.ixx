@@ -778,6 +778,149 @@ namespace
         fs::remove(path.string() + "-shm", ec);
     }
 
+    // 排空追轮的汇总并进本次运行的总汇总。字段分三类：库统计取追轮的值
+    // （收尾行对得上库里的现状，延迟批撤掉的派发边与滞后文件数都在
+    // 内）；终态量（failed、failure_classes）取追轮的值——历史失败的条
+    // 目两轮各记一次失败，累加会翻倍；工作量按轮累加。skipped 取追轮的
+    // 跳过数减去调用方数出的"更早轮次解析过、这一轮跳过"的首条目数；
+    // 覆盖集并成整次运行的。
+    void summary_merge_round(R& r)
+    {
+        // 主轮：全量库原地重跑（数字取自存量观察的现场，3 秒），只重解析
+        // 了索引开始前改过的 canvas.cpp，另有一条历史失败的条目按失败跳
+        // 过（引擎把盘缺与历史失败跳过的条目也放进覆盖集）。
+        cg::graph::IndexSummary total;
+        total.tus = 687;
+        total.stale = 1;
+        total.skipped = 685;
+        total.failed = 1;
+        total.failure_classes = {{"parse-failed", 1}};
+        total.symbols = 76673;
+        total.edges = 291657;
+        total.edges_by_type[static_cast<int>(db::EdgeType::VirtualDispatch)] =
+            22783;
+        total.dispatch_edges = 22783;
+        total.dispatch_fallback_sites = 3;
+        total.analysis_rounds = 1;
+        total.elapsed_seconds = 3;
+        total.pch_unusable = 2;
+        total.pch_fallbacks = 3;
+        total.pch_fallback_ok = 2;
+        total.pch_fallback_failed = 1;
+        total.roots = {"e:/corpus"};
+        total.mode = "incremental";
+        total.covered_files = {"e:/corpus/bad.cpp", "e:/corpus/canvas.cpp"};
+        // 追轮（延迟批）：重解析 558 条、提交后库里的派发边只剩 887、滞后
+        // 946 个文件、212 秒；那条历史失败仍按失败跳过。派发边数由调用
+        // 方按库统计补齐（延迟批的引擎汇总把它留在 0，见索引尾部的追轮
+        // 循环）；回退站点数延迟批同样不跑，留在 0。主轮覆盖过的两个主
+        // 文件追轮都又碰到了，调用方数出 0。
+        cg::graph::IndexSummary round;
+        round.tus = 687;
+        round.stale = 558;
+        round.skipped = 128;
+        round.failed = 1;
+        round.failure_classes = {{"parse-failed", 1}};
+        round.symbols = 76673;
+        round.edges = 268897;
+        round.edges_by_type[static_cast<int>(db::EdgeType::VirtualDispatch)] =
+            887;
+        round.dispatch_edges = 887;
+        round.dispatch_fallback_sites = 0;
+        round.dispatch_stale_files = 946;
+        round.unresolved = 33215;
+        round.analysis_rounds = 0;
+        round.elapsed_seconds = 212;
+        round.pch_fallbacks = 2;
+        round.pch_fallback_ok = 2;
+        round.pch_fallback_failed = 0;
+        round.pch_notes = {"b.cpp: no usable pch"};
+        round.covered_files = {
+            "e:/corpus/a.cpp",
+            "e:/corpus/bad.cpp",
+            "e:/corpus/canvas.cpp"};
+        total.merge_round(round, 0);
+        cg::test::check(
+            r,
+            total.stale == 559 && total.skipped == 128 && total.failed == 1
+                && total.fresh == 0,
+            "drain round's entry counts reach the summary");
+        cg::test::check(
+            r,
+            total.failed == 1 && total.failure_classes.size() == 1
+                && total.failure_classes[0].first == "parse-failed"
+                && total.failure_classes[0].second == 1,
+            "failed entries are an end state taken from the drain round, "
+            "not summed across rounds");
+        cg::test::check(
+            r,
+            total.edges == 268897
+                && total.edges_by_type[static_cast<int>(
+                       db::EdgeType::VirtualDispatch)]
+                       == 887,
+            "library snapshot fields take the drain round's values");
+        cg::test::check(
+            r,
+            total.dispatch_stale_files == 946 && total.dispatch_edges == 887
+                && total.dispatch_fallback_sites == 3,
+            "deferred dispatch disclosure comes from the drain round; "
+            "fallback sites stay the last full resolution's");
+        cg::test::check(
+            r,
+            total.elapsed_seconds == 215 && total.unresolved == 33215
+                && total.analysis_rounds == 1,
+            "work counters add across rounds");
+        cg::test::check(
+            r,
+            total.pch_unusable == 2 && total.pch_notes.size() == 1
+                && total.pch_notes[0] == "b.cpp: no usable pch"
+                && total.pch_fallbacks == 5 && total.pch_fallback_ok == 4
+                && total.pch_fallback_failed == 1,
+            "pch_unusable keeps the larger value, notes append, and text "
+            "fallbacks stay the sum of their two outcomes across rounds");
+        cg::test::check(
+            r,
+            total.tus == 687 && total.mode == "incremental"
+                && total.roots.size() == 1,
+            "identity fields stay the main round's");
+        cg::test::check(
+            r,
+            total.covered_files.size() == 3
+                && total.covered_files[0] == "e:/corpus/a.cpp"
+                && total.covered_files[1] == "e:/corpus/bad.cpp"
+                && total.covered_files[2] == "e:/corpus/canvas.cpp",
+            "covered files accumulate across rounds, sorted");
+
+        // 第二个追轮：再解析一次 canvas.cpp，跳过 a.cpp（第一个追轮解析
+        // 过、这一次没碰——调用方数出 1）与 main.cpp（从没解析过），那条
+        // 历史失败换了一个失败类。
+        cg::graph::IndexSummary again;
+        again.tus = 687;
+        again.stale = 1;
+        again.skipped = 2;
+        again.failed = 1;
+        again.failure_classes = {{"b-class", 1}};
+        again.elapsed_seconds = 1;
+        again.covered_files = {
+            "e:/corpus/b.hpp",
+            "e:/corpus/bad.cpp",
+            "e:/corpus/canvas.cpp"};
+        total.merge_round(again, 1);
+        cg::test::check(
+            r,
+            total.stale == 560 && total.skipped == 1 && total.failed == 1
+                && total.failure_classes.size() == 1
+                && total.failure_classes[0].first == "b-class",
+            "skipped drops only the entries parsed in earlier rounds; "
+            "failure classes follow the last round");
+        cg::test::check(
+            r,
+            total.covered_files.size() == 4
+                && total.covered_files[1] == "e:/corpus/b.hpp"
+                && total.covered_files[3] == "e:/corpus/canvas.cpp",
+            "covered files union dedups and stays sorted");
+    }
+
     // 环境变量门控的库转储（调试辅助：CCG_DUMP=1）。
     void dump_db()
     {
@@ -3636,6 +3779,9 @@ namespace
     const cg::test::Registrar reg_persist{
         "graph.persistence",
         &file_db_persistence};
+    const cg::test::Registrar reg_summary_merge{
+        "graph.summary-merge-round",
+        &summary_merge_round};
     const cg::test::Registrar reg_pool{
         "graph.pool-determinism",
         &parallel_pool_determinism};

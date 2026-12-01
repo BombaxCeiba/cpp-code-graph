@@ -395,7 +395,7 @@ export namespace cg::analysis
                         : by_ref;
                 if (cg::clang::is_null(param_rec)
                     || is_invalid_cursor(param_rec)
-                    || !is_record_kind(cg::clang::kind(param_rec)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(param_rec)))
                 {
                     return CXCursor{};
                 }
@@ -446,13 +446,13 @@ export namespace cg::analysis
             }
             CXCursor cls = cg::clang::semantic_parent(pm);
             if (cg::clang::is_null(cls) || is_invalid_cursor(cls)
-                || !is_record_kind(cg::clang::kind(cls)))
+                || !cg::clang::is_record_kind(cg::clang::kind(cls)))
             {
                 return std::nullopt;
             }
             const CXCursor primary = cg::clang::specialized_template(cls);
             if (!cg::clang::is_null(primary) && !is_invalid_cursor(primary)
-                && is_record_kind(cg::clang::kind(primary)))
+                && cg::clang::is_record_kind(cg::clang::kind(primary)))
             {
                 cls = primary; // 特化归一到类模板 pattern
             }
@@ -719,7 +719,7 @@ export namespace cg::analysis
             const CXCursor iface = type_refs.front();
             const CXCursor iface_decl = cg::clang::referenced(iface);
             if (cg::clang::is_null(iface_decl) || is_invalid_cursor(iface_decl)
-                || !is_record_kind(cg::clang::kind(iface_decl))
+                || !cg::clang::is_record_kind(cg::clang::kind(iface_decl))
                 || !has_pure_virtual_member(iface_decl))
             {
                 return CXCursor{};

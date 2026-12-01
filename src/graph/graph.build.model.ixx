@@ -309,6 +309,123 @@ export namespace cg::graph
          * 快照哈希 == 当前哈希"的判定。dry-run 为空。
          */
         std::vector<std::string> covered_files;
+
+        /**
+         * @brief 把同一进程里主轮之后的一个追轮（索引收尾的排空批）的汇总
+         *        并进本汇总。
+         *
+         * @internal 字段分三类。库统计（symbols、edges、edges_by_type、
+         *           includes、imports、type_hints、call_sites、dispatch_edges、
+         *           dispatch_stale_files、headcache_enabled）是提交后的库快
+         *           照：取追轮的值，收尾行才对得上库里的现状（延迟批撤掉
+         *           的派发边、滞后文件数都在内）。dispatch_fallback_sites
+         *           保持主轮的：延迟批不跑派发决议，追轮那一份是 0 而不是
+         *           "库里没有回退站点"，拿它覆盖会让分析行出现"N dispatch
+         *           edges, 0 fallback sites"的自相矛盾。终态量（failed、
+         *           failure_classes）同样取追轮的值：追轮对同一份命令清单
+         *           逐条目重新分类过，历史失败跳过的条目两轮各记一次，累
+         *           加会把同一个坏翻译单元记成两个；pch_unusable 是失败类
+         *           的派生量，取两轮较大值（主轮那一份含规划面的计数）。
+         *           工作量计数（fresh、stale、unresolved、elapsed_seconds、
+         *           analysis_*、c1_*、pch 文本回退的三格、各类注记）按轮累
+         *           加：fresh/stale 数的是解析次数，同一条目被两轮都解析
+         *           的算两次，与复核重试的既有口径一致。
+         *           skipped 取追轮的跳过数减去 parsed_only_in_main：追轮跳
+         *           过的条目里，更早轮次已经解析过的那部分不是"从未解析"。
+         *           parsed_only_in_main 由调用方数出来：命令清单的首条目
+         *           （与引擎同一口径——同文件同摘要的重复条目只由首条目
+         *           计数）里，主文件在本汇总的 covered_files（更早轮次的
+         *           累计覆盖集）里而不在追轮 covered_files 里的那些。覆盖
+         *           集对主文件而言就是"引擎对它做过终态判定"（解析、盘
+         *           缺、历史失败跳过），所以这些主文件在追轮里的每个首条
+         *           目都被跳过、各给追轮的 skipped 贡献 1，按首条目数的
+         *           parsed_only_in_main 不会超过 round.skipped。同一文件带
+         *           多条摘要、追轮只解析了其中几条时，其余几条若更早轮次
+         *           解析过也会留在 skipped 里：覆盖集按文件记，分不出条目
+         *           的命运，这是本粒度的边界。
+         *           covered_files 并成整次运行的覆盖集（拼接、排序、去
+         *           重）：后续追轮数 parsed_only_in_main 时要把更早追轮解
+         *           析过的也算进去。tus、mode、roots、dry_run、
+         *           system_includes 保持主轮的。
+         */
+        auto merge_round(
+            const IndexSummary& round,
+            std::int64_t        parsed_only_in_main) -> void
+        {
+            fresh += round.fresh;
+            stale += round.stale;
+            skipped = round.skipped - parsed_only_in_main;
+            failed = round.failed;
+            failure_classes = round.failure_classes;
+            purged_files += round.purged_files;
+            reachability_sweeps_skipped += round.reachability_sweeps_skipped;
+            symbols = round.symbols;
+            edges = round.edges;
+            includes = round.includes;
+            imports = round.imports;
+            // 文本回退总数与两种结局一起按轮累加：索引路径上引擎每轮
+            // 都把总数聚合成"回退成功 + 回退仍失败"，摘要行按同一恒等式
+            // 展示，只累加结局会让两个口径打架。
+            pch_fallbacks += round.pch_fallbacks;
+            pch_fallback_ok += round.pch_fallback_ok;
+            pch_fallback_failed += round.pch_fallback_failed;
+            pch_unusable = std::max(pch_unusable, round.pch_unusable);
+            pch_notes.insert(
+                pch_notes.end(),
+                round.pch_notes.begin(),
+                round.pch_notes.end());
+            dialect_fixit_tus += round.dialect_fixit_tus;
+            dialect_fixit_failed_tus += round.dialect_fixit_failed_tus;
+            dialect_fixit_notes.insert(
+                dialect_fixit_notes.end(),
+                round.dialect_fixit_notes.begin(),
+                round.dialect_fixit_notes.end());
+            encoding_scrub_tus += round.encoding_scrub_tus;
+            encoding_scrub_failed_tus += round.encoding_scrub_failed_tus;
+            encoding_scrub_notes.insert(
+                encoding_scrub_notes.end(),
+                round.encoding_scrub_notes.begin(),
+                round.encoding_scrub_notes.end());
+            benign_errored_tus += round.benign_errored_tus;
+            benign_error_notes.insert(
+                benign_error_notes.end(),
+                round.benign_error_notes.begin(),
+                round.benign_error_notes.end());
+            unresolved += round.unresolved;
+            type_hints = round.type_hints;
+            call_sites = round.call_sites;
+            dispatch_edges = round.dispatch_edges;
+            dispatch_escalations += round.dispatch_escalations;
+            analysis_failed_tus += round.analysis_failed_tus;
+            analysis_rounds += round.analysis_rounds;
+            analysis_work_items += round.analysis_work_items;
+            analysis_budget_exhausted =
+                analysis_budget_exhausted || round.analysis_budget_exhausted;
+            external_rta_hints += round.external_rta_hints;
+            dispatch_stale_files = round.dispatch_stale_files;
+            c1_normal_changes += round.c1_normal_changes;
+            c1_instr_changes += round.c1_instr_changes;
+            c1_first_seen += round.c1_first_seen;
+            headcache_enabled = round.headcache_enabled;
+            headcache_lookups += round.headcache_lookups;
+            headcache_hits += round.headcache_hits;
+            headcache_records += round.headcache_records;
+            for (int i = 0; i < cg::db::edge_type_count; ++i)
+            {
+                edges_by_type[i] = round.edges_by_type[i];
+            }
+            elapsed_seconds += round.elapsed_seconds;
+            dirty_bytes += round.dirty_bytes;
+            parse_lease_beats += round.parse_lease_beats;
+            covered_files.insert(
+                covered_files.end(),
+                round.covered_files.begin(),
+                round.covered_files.end());
+            std::ranges::sort(covered_files);
+            covered_files.erase(
+                std::unique(covered_files.begin(), covered_files.end()),
+                covered_files.end());
+        }
     };
 
     namespace detail

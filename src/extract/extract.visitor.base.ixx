@@ -253,7 +253,7 @@ export namespace cg::extract
             {
                 const CXCursor pdef = cg::clang::definition_of(prim);
                 if (cg::clang::is_null(pdef)
-                    || !is_record_kind(cg::clang::kind(pdef))
+                    || !cg::clang::is_record_kind(cg::clang::kind(pdef))
                     || !under_roots(norm(cg::clang::location(pdef)), opt))
                 {
                     return false; // 外部/未定义主模板：无项目节点
@@ -266,7 +266,8 @@ export namespace cg::extract
                 return true;
             }
             const CXCursor def = cg::clang::definition_of(decl);
-            if (!cg::clang::is_null(def) && is_record_kind(cg::clang::kind(def))
+            if (!cg::clang::is_null(def)
+                && cg::clang::is_record_kind(cg::clang::kind(def))
                 && under_roots(norm(cg::clang::location(def)), opt))
             {
                 dst.key = make_record_key(
@@ -276,7 +277,7 @@ export namespace cg::extract
                 dst.is_key = true;
                 return true;
             }
-            if (is_record_kind(cg::clang::kind(decl))
+            if (cg::clang::is_record_kind(cg::clang::kind(decl))
                 && under_roots(norm(cg::clang::location(decl)), opt))
             {
                 dst.meta = CalleeMeta{};

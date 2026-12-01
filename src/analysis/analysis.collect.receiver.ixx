@@ -691,7 +691,7 @@ export namespace cg::analysis
         {
             const CXCursor rec = cg::clang::semantic_parent(op);
             if (cg::clang::is_null(rec)
-                || !is_record_kind(cg::clang::kind(rec)))
+                || !cg::clang::is_record_kind(cg::clang::kind(rec)))
             {
                 return;
             }
@@ -869,7 +869,7 @@ export namespace cg::analysis
                             core,
                             tp->tp_index);
                     if (cg::clang::is_null(arg) || is_invalid_cursor(arg)
-                        || !is_record_kind(cg::clang::kind(arg)))
+                        || !cg::clang::is_record_kind(cg::clang::kind(arg)))
                     {
                         return evidence;
                     }
@@ -892,7 +892,8 @@ export namespace cg::analysis
                                     *idx);
                             if (!cg::clang::is_null(arg)
                                 && !is_invalid_cursor(arg)
-                                && is_record_kind(cg::clang::kind(arg)))
+                                && cg::clang::is_record_kind(
+                                    cg::clang::kind(arg)))
                             {
                                 evidence.related_var = ri.owner_key.empty()
                                                            ? ri.name
@@ -928,7 +929,7 @@ export namespace cg::analysis
                 }
                 const CXCursor rec = cg::clang::pointee_declaration(decl);
                 if (cg::clang::is_null(rec) || is_invalid_cursor(rec)
-                    || !is_record_kind(cg::clang::kind(rec)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(rec)))
                 {
                     return evidence;
                 }

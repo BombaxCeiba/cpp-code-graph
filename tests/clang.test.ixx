@@ -656,6 +656,54 @@ namespace
             "malformed json yields no std source (never trusted)");
     }
 
+    void bmi_std_prefix_case(R& r)
+    {
+        // 驱动器安装前缀以 norm_path 的规范拼写给出：盘符大小写、分隔符
+        // 与连跑斜杠不同的拼写折成同一个前缀（显式 --llvm-root 带进来的
+        // 驱动器路径保留用户拼写，守卫的字节比较据此才与 json 解析出的
+        // std 源路径同拼写）。
+        cg::test::check(
+            r,
+            cc::detail::driver_prefix_of("E:/fake/clang64/bin/clang++.exe")
+                    == "e:/fake/clang64"
+                && cc::detail::driver_prefix_of(
+                       "e:\\fake\\clang64\\bin\\clang++.exe")
+                       == "e:/fake/clang64"
+                && cc::detail::driver_prefix_of(
+                       "E:/fake/clang64//bin/clang++.exe")
+                       == "e:/fake/clang64",
+            "driver prefix folds drive-letter case and separators");
+        // 驱动器直接放在前缀根下（没有 bin/ 这一级）时，前缀就是它所在的目录。
+        cg::test::check(
+            r,
+            cc::detail::driver_prefix_of("E:/fake/llvm-mingw/clang++.exe")
+                == "e:/fake/llvm-mingw",
+            "driver directly under the prefix keeps the prefix");
+        // 发现守卫：libc++.modules.json 解析出的 std 源（resolve_under 的
+        // norm_path 拼写）必须被识别在以大写盘符拼写的驱动器前缀之下。
+        const std::string std_path = cc::detail::resolve_under(
+            "E:/fake/clang64/lib",
+            "../share/libc++/v1/std.cppm");
+        cg::test::check(
+            r,
+            cc::detail::under_dir(
+                std_path,
+                cc::detail::driver_prefix_of(
+                    "E:/fake/clang64/bin/clang++.exe")),
+            "libc++ guard accepts the std source under an uppercase-drive "
+            "driver spelling");
+        // 守卫没有被放宽：不在该前缀下的 std 源仍然被拒。
+        cg::test::check(
+            r,
+            !cc::detail::under_dir(
+                cc::detail::resolve_under(
+                    "E:/other/libc++/lib",
+                    "../v1/std.cppm"),
+                cc::detail::driver_prefix_of(
+                    "E:/fake/clang64/bin/clang++.exe")),
+            "libc++ guard still rejects a std source outside the prefix");
+    }
+
     void bmi_helper_rules(R& r)
     {
         // pcm 名字清理：分区与冲突。
@@ -7292,6 +7340,9 @@ namespace
     const cg::test::Registrar reg_bmi_modjson{
         "clang.bmi_modules_json",
         &bmi_modules_json_parse};
+    const cg::test::Registrar reg_bmi_prefix_case{
+        "clang.bmi_std_prefix_case",
+        &bmi_std_prefix_case};
     const cg::test::Registrar reg_bmi_helpers{
         "clang.bmi_helpers",
         &bmi_helper_rules};
@@ -8365,6 +8416,57 @@ namespace
     const cg::test::Registrar reg_skip_gate{
         "clang.instantiation_skip_gate",
         &instantiation_skip_gate};
+
+    // 游标种类判定：记录五种、作用域链六种，其余种类一律为假。
+    void cursor_kind_predicates(R& r)
+    {
+        const CXCursorKind records[] = {
+            CXCursor_ClassDecl,
+            CXCursor_StructDecl,
+            CXCursor_UnionDecl,
+            CXCursor_ClassTemplate,
+            CXCursor_ClassTemplatePartialSpecialization};
+        for (const CXCursorKind k : records)
+        {
+            cg::test::check(
+                r,
+                cc::is_record_kind(k),
+                std::format(
+                    "is_record_kind({}) is true",
+                    cc::kind_spelling(k)));
+            cg::test::check(
+                r,
+                cc::is_scope_kind(k),
+                std::format("is_scope_kind({}) is true", cc::kind_spelling(k)));
+        }
+        const CXCursorKind others[] = {
+            CXCursor_EnumDecl,
+            CXCursor_CXXMethod,
+            CXCursor_Namespace,
+            CXCursor_FunctionDecl};
+        for (const CXCursorKind k : others)
+        {
+            cg::test::check(
+                r,
+                !cc::is_record_kind(k),
+                std::format(
+                    "is_record_kind({}) is false",
+                    cc::kind_spelling(k)));
+        }
+        cg::test::check(
+            r,
+            cc::is_scope_kind(CXCursor_EnumDecl),
+            "is_scope_kind(EnumDecl) is true: enumerations join scope chains");
+        cg::test::check(
+            r,
+            !cc::is_scope_kind(CXCursor_CXXMethod)
+                && !cc::is_scope_kind(CXCursor_Namespace),
+            "is_scope_kind is false for methods and namespaces");
+    }
+
+    const cg::test::Registrar reg_kind_predicates{
+        "clang.cursor_kind_predicates",
+        &cursor_kind_predicates};
 
 } // namespace
 

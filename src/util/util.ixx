@@ -851,6 +851,42 @@ export namespace cg::util
     }
 
     /**
+     * @brief 用已授拼写表重写规范化路径的最长匹配前缀，其余路径原样返回。
+     *
+     * @internal 前缀匹配按 ASCII 折叠（磁盘大小写规范化后的拼写与已授
+     *           拼写只差字母大小写时仍命中），命中边界用与路径段边界的
+     *           根测试相同的段规则（已授前缀是整个路径、以分隔符结尾、
+     *           或其后一个字符是分隔符）；命中即把前缀替换成已授拼写并
+     *           返回。逐表项取首个命中（表按最长前缀优先排）；空表项与
+     *           短于表项的路径跳过。非 ASCII 字节原值比较，不做大小写
+     *           折叠。
+     */
+    [[nodiscard]]
+    inline auto path_reanchor_at_spelling(
+        std::string                     canonical,
+        const std::vector<std::string>& spellings) -> std::string
+    {
+        for (const std::string& taught : spellings)
+        {
+            if (taught.empty() || canonical.size() < taught.size())
+            {
+                continue;
+            }
+            const bool under = ascii_iequals(
+                std::string_view{canonical}.substr(0, taught.size()),
+                taught);
+            if (under
+                && (canonical.size() == taught.size() || taught.back() == '/'
+                    || canonical[taught.size()] == '/'))
+            {
+                canonical.replace(0, taught.size(), taught);
+                return canonical;
+            }
+        }
+        return canonical;
+    }
+
+    /**
      * @brief 在已规范化路径上按词典法折叠 "." 与 "seg/.." 段。
      *
      * 纯文本操作，不碰文件系统；前导 ".." 段存活，使相对爬出保持可辨认。

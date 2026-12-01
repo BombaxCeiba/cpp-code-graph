@@ -33,6 +33,43 @@ set(work    "${CMAKE_ARGV5}")
 # 收纳在同目录 ccg-harness.cmake，供各闸门脚本共享。
 include("${CMAKE_CURRENT_LIST_DIR}/ccg-harness.cmake")
 
+# 只占声明不干活的第一写者陪跑：写按平台的占声明保持脚本（update
+# --drain 在占声明上长睡）、后台拉起，轮询占声明标记出现（至多 20
+# 秒），超时即致命。marker 路径由调用方给定，后文要断言提交时机的
+# 场景（如连续编辑追轮）可继续读它。
+function(e2e_claim_holder exe work config marker)
+    file(REMOVE "${marker}")
+    file(WRITE "${work}/${config}-hold.sh"
+"#!/bin/sh
+export CCG_TEST_CLAIM_HOLD_MS=15000
+export CCG_TEST_CLAIM_MARKER=\"${marker}\"
+\"${exe}\" update --drain -o \"${work}\" --config ${config} >/dev/null 2>&1
+")
+    if(WIN32)
+        file(WRITE "${work}/${config}-hold.cmd"
+"@echo off
+set CCG_TEST_CLAIM_HOLD_MS=15000
+set CCG_TEST_CLAIM_MARKER=${marker}
+\"${exe}\" update --drain -o \"${work}\" --config ${config} >nul 2>&1
+")
+        execute_process(COMMAND powershell -NoProfile -Command
+            "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/${config}-hold.cmd' -WindowStyle Hidden")
+    else()
+        execute_process(COMMAND sh -c "\"${work}/${config}-hold.sh\" >/dev/null 2>&1 &")
+    endif()
+    set(_held FALSE)
+    foreach(_attempt RANGE 1 20)
+        if(EXISTS "${marker}")
+            set(_held TRUE)
+            break()
+        endif()
+        execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 1)
+    endforeach()
+    if(NOT _held)
+        message(FATAL_ERROR "e2e [${config}]: the claim-only holder never claimed")
+    endif()
+endfunction()
+
 # ---------------------------------------------------------------- 索引 ------
 file(REMOVE_RECURSE "${work}")
 file(MAKE_DIRECTORY "${work}")
@@ -2320,37 +2357,7 @@ file(COPY "${fixture}/" DESTINATION "${work}/lease7")
 ccg_run(index "${work}/lease7" -o "${work}" --config lease7)
 expect_rc(0 "lease7 index fixture")
 file(APPEND "${work}/lease7/canvas.cpp" "\nint dg_drain_a() { return 1; }\n")
-set(_l7_marker "${work}/lease7-holder.marker")
-file(REMOVE "${_l7_marker}")
-file(WRITE "${work}/lease7-hold.sh"
-"#!/bin/sh
-export CCG_TEST_CLAIM_HOLD_MS=15000
-export CCG_TEST_CLAIM_MARKER=\"${_l7_marker}\"
-\"${exe}\" update --drain -o \"${work}\" --config lease7 >/dev/null 2>&1
-")
-if(WIN32)
-    file(WRITE "${work}/lease7-hold.cmd"
-"@echo off
-set CCG_TEST_CLAIM_HOLD_MS=15000
-set CCG_TEST_CLAIM_MARKER=${_l7_marker}
-\"${exe}\" update --drain -o \"${work}\" --config lease7 >nul 2>&1
-")
-    execute_process(COMMAND powershell -NoProfile -Command
-        "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease7-hold.cmd' -WindowStyle Hidden")
-else()
-    execute_process(COMMAND sh -c "\"${work}/lease7-hold.sh\" >/dev/null 2>&1 &")
-endif()
-set(_l7_held FALSE)
-foreach(_attempt RANGE 1 20)
-    if(EXISTS "${_l7_marker}")
-        set(_l7_held TRUE)
-        break()
-    endif()
-    execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 1)
-endforeach()
-if(NOT _l7_held)
-    message(FATAL_ERROR "e2e [lease7]: the claim-only holder never claimed")
-endif()
+e2e_claim_holder("${exe}" "${work}" lease7 "${work}/lease7-holder.marker")
 # 单写者不变性：活租约在场，第二个 update 只入队不处理（rc 0 + 排队
 # 注记），绝不与持有者并发写库。
 ccg_run(update "${work}/lease7/canvas.cpp" -o "${work}" --config lease7)
@@ -2363,6 +2370,15 @@ expect_err("took over the update lease" "lease7 index takeover")
 expect_err("changed while indexing" "lease7 drain notice")
 expect_err("canvas.cpp" "lease7 drain file list")
 expect_err("drain finished: 1 round" "lease7 drain result line")
+# 排空轮的工作量与提交后的库统计要进收尾摘要（曾经只打印主轮的数字）。
+# 主轮把改过的 canvas.cpp 解析了一次，排空轮被点名又解析一次：stale 按
+# 解析次数计 2；circle.cpp 与 main.cpp 两轮都没碰，skipped 仍是 2（追轮
+# 重解析的是主轮解析过的条目，不是跳过的条目）；延迟批撤掉了 canvas.cpp
+# 站点上的派发边，边数 28->27；滞后标注行必须出现。
+expect_out("stale: 2" "lease7 drain work reaches the summary")
+expect_out("skipped: 2" "lease7 skipped counts only never-parsed entries")
+expect_out("edges: 27" "lease7 summary shows the post-drain library")
+expect_out("dispatch analysis deferred:" "lease7 deferred dispatch disclosed")
 # 顶替活声明的接管留 steal 审计行（与偷取同事务提交）。放在 index 的
 # stderr 断言之后：ccg_run 会覆写 out/err，先取用先断言。
 ccg_run(hook status --project -o "${work}" --config lease7 --json)
@@ -2385,37 +2401,7 @@ file(COPY "${fixture}/" DESTINATION "${work}/lease7b")
 ccg_run(index "${work}/lease7b" -o "${work}" --config lease7b)
 expect_rc(0 "lease7b index fixture")
 file(APPEND "${work}/lease7b/canvas.cpp" "\nint dg_drain_b() { return 2; }\n")
-set(_l7b_marker "${work}/lease7b-holder.marker")
-file(REMOVE "${_l7b_marker}")
-file(WRITE "${work}/lease7b-hold.sh"
-"#!/bin/sh
-export CCG_TEST_CLAIM_HOLD_MS=15000
-export CCG_TEST_CLAIM_MARKER=\"${_l7b_marker}\"
-\"${exe}\" update --drain -o \"${work}\" --config lease7b >/dev/null 2>&1
-")
-if(WIN32)
-    file(WRITE "${work}/lease7b-hold.cmd"
-"@echo off
-set CCG_TEST_CLAIM_HOLD_MS=15000
-set CCG_TEST_CLAIM_MARKER=${_l7b_marker}
-\"${exe}\" update --drain -o \"${work}\" --config lease7b >nul 2>&1
-")
-    execute_process(COMMAND powershell -NoProfile -Command
-        "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease7b-hold.cmd' -WindowStyle Hidden")
-else()
-    execute_process(COMMAND sh -c "\"${work}/lease7b-hold.sh\" >/dev/null 2>&1 &")
-endif()
-set(_l7b_held FALSE)
-foreach(_attempt RANGE 1 20)
-    if(EXISTS "${_l7b_marker}")
-        set(_l7b_held TRUE)
-        break()
-    endif()
-    execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 1)
-endforeach()
-if(NOT _l7b_held)
-    message(FATAL_ERROR "e2e [lease7b]: the claim-only holder never claimed")
-endif()
+e2e_claim_holder("${exe}" "${work}" lease7b "${work}/lease7b-holder.marker")
 ccg_run(update "${work}/lease7b/canvas.cpp" -o "${work}" --config lease7b)
 expect_rc(0 "lease7b second writer queues only")
 if(WIN32)
@@ -2464,36 +2450,7 @@ ccg_run(index "${work}/lease7c" -o "${work}" --config lease7c)
 expect_rc(0 "lease7c index fixture")
 file(APPEND "${work}/lease7c/canvas.cpp" "\nint dg_drain_c1() { return 3; }\n")
 set(_l7c_marker "${work}/lease7c-commit.marker")
-file(REMOVE "${_l7c_marker}")
-file(WRITE "${work}/lease7c-hold.sh"
-"#!/bin/sh
-export CCG_TEST_CLAIM_HOLD_MS=15000
-export CCG_TEST_CLAIM_MARKER=\"${_l7c_marker}\"
-\"${exe}\" update --drain -o \"${work}\" --config lease7c >/dev/null 2>&1
-")
-if(WIN32)
-    file(WRITE "${work}/lease7c-hold.cmd"
-"@echo off
-set CCG_TEST_CLAIM_HOLD_MS=15000
-set CCG_TEST_CLAIM_MARKER=${_l7c_marker}
-\"${exe}\" update --drain -o \"${work}\" --config lease7c >nul 2>&1
-")
-    execute_process(COMMAND powershell -NoProfile -Command
-        "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease7c-hold.cmd' -WindowStyle Hidden")
-else()
-    execute_process(COMMAND sh -c "\"${work}/lease7c-hold.sh\" >/dev/null 2>&1 &")
-endif()
-set(_l7c_held FALSE)
-foreach(_attempt RANGE 1 20)
-    if(EXISTS "${_l7c_marker}")
-        set(_l7c_held TRUE)
-        break()
-    endif()
-    execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 1)
-endforeach()
-if(NOT _l7c_held)
-    message(FATAL_ERROR "e2e [lease7c]: the claim-only holder never claimed")
-endif()
+e2e_claim_holder("${exe}" "${work}" lease7c "${_l7c_marker}")
 ccg_run(update "${work}/lease7c/canvas.cpp" -o "${work}" --config lease7c)
 expect_rc(0 "lease7c second writer queues only")
 file(WRITE "${work}/lease7c-index.err" "")
@@ -2562,6 +2519,22 @@ endforeach()
 if(NOT _l7c_done)
     message(FATAL_ERROR "e2e [lease7c]: expected a 2-round drain result line within 90 seconds:\n${_l7c_err}")
 endif()
+# 两轮追轮的工作量都累加进收尾摘要：主轮解析 canvas.cpp 一次、追轮 1 与
+# 追轮 2 各再解析一次，stale 按解析次数计 3；circle.cpp 与 main.cpp 三轮
+# 都没碰，skipped 仍是 2。收尾摘要在本进程 stderr 的 drain finished 行
+# 之后才落到 stdout 文件，等它出现。
+set(_l7c_summary FALSE)
+foreach(_attempt RANGE 1 20)
+    file(READ "${work}/lease7c-index.out" _l7c_out)
+    if(_l7c_out MATCHES "fresh: ")
+        set(_l7c_summary TRUE)
+        break()
+    endif()
+    execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 1)
+endforeach()
+if(NOT _l7c_summary OR NOT _l7c_out MATCHES "stale: 3  skipped: 2  failed: 0")
+    message(FATAL_ERROR "e2e [lease7c drain rounds accumulate in the summary]: stdout was:\n${_l7c_out}")
+endif()
 ccg_run(query dg_drain_c1 -o "${work}" --config lease7c)
 expect_rc(0 "lease7c query first-edit symbol")
 expect_out("dg_drain_c1" "lease7c query first-edit symbol")
@@ -2570,6 +2543,60 @@ expect_rc(0 "lease7c query second-edit symbol")
 expect_out("dg_drain_c2" "lease7c query second-edit symbol")
 ccg_run(update --drain -o "${work}" --config lease7c)
 expect_rc(0 "lease7c post-drain convergence run")
+
+# (7d) 终态失败数不跨轮翻倍：历史失败的条目在主轮与追轮里各记一次失败
+# （追轮按历史失败跳过它、不重试），并入总汇总时取追轮的终态值；追轮解
+# 析过的主文件不再算"从未解析"，skipped 只剩真没碰的 main.cpp。
+file(COPY "${fixture}/" DESTINATION "${work}/lease7d")
+file(APPEND "${work}/lease7d/circle.cpp" "\n#error ccg_e2e_drain_failed\n")
+ccg_run(index "${work}/lease7d" -o "${work}" --config lease7d)
+expect_rc(0 "lease7d index fixture with one broken unit")
+expect_out("failed: 1" "lease7d broken unit counted once")
+e2e_claim_holder("${exe}" "${work}" lease7d "${work}/lease7d-holder.marker")
+ccg_run(update "${work}/lease7d/canvas.cpp" -o "${work}" --config lease7d)
+expect_rc(0 "lease7d second writer queues only")
+ccg_run(index "${work}/lease7d" -o "${work}" --config lease7d)
+expect_rc(0 "lease7d index takeover")
+expect_err("drain finished: 1 round" "lease7d drain result line")
+expect_out("stale: 1  skipped: 1  failed: 1" "lease7d terminal failure is not doubled")
+expect_out("parse-failed x1" "lease7d failure class is the drain round's end state")
+
+# (7e) 同一文件带两条摘要（canvas.cpp 多一条带宏定义的命令）：主轮改动了
+# canvas.cpp 所以它的两条摘要各解析一次，追轮只碰 main.cpp。追轮跳过的
+# canvas.cpp 两条摘要都在主轮解析过，skipped 里一条都不该留——减数按首条
+# 目数，与追轮 skipped 的计数单位相同；只有 circle.cpp 整次运行没解析。
+file(COPY "${fixture}/" DESTINATION "${work}/lease7e")
+file(READ "${fixture}/compile_commands.json" _l7e_cdb)
+# 第二条命令从夹具里 canvas.cpp 那条派生（带盘符的工具链目录是夹具的
+# 合成数据，本脚本只引用、不复写）：添一个宏、换一个输出名，同一文件
+# 因此有第二种编译身份，第一条命令保持与夹具逐字相同。
+string(REGEX MATCH "\"file\": \"canvas\\.cpp\",[^}]*" _l7e_canvas_entry
+    "${_l7e_cdb}")
+if(NOT _l7e_canvas_entry)
+    message(FATAL_ERROR
+        "e2e [lease7e]: the fixture lost its canvas.cpp entry")
+endif()
+string(REGEX MATCH "\"command\": \"[^\"]*\"" _l7e_canvas_cmd
+    "${_l7e_canvas_entry}")
+string(REPLACE "-std=c++23 " "-std=c++23 -DCCG_E2E_EXTRA "
+    _l7e_canvas_cmd "${_l7e_canvas_cmd}")
+string(REPLACE "-o canvas.o\"" "-o canvas-extra.o\""
+    _l7e_canvas_cmd "${_l7e_canvas_cmd}")
+string(REPLACE "\"file\": \"main.cpp\""
+    "\"file\": \"canvas.cpp\",\n    ${_l7e_canvas_cmd}\n  },\n  {\n    \"directory\": \".\",\n    \"file\": \"main.cpp\""
+    _l7e_cdb "${_l7e_cdb}")
+file(WRITE "${work}/lease7e/compile_commands.json" "${_l7e_cdb}")
+ccg_run(index "${work}/lease7e" -o "${work}" --config lease7e)
+expect_rc(0 "lease7e index fixture with a two-digest unit")
+expect_out("fresh: 4" "lease7e both digests of canvas.cpp indexed")
+file(APPEND "${work}/lease7e/canvas.cpp" "\n// lease7e touch\n")
+e2e_claim_holder("${exe}" "${work}" lease7e "${work}/lease7e-holder.marker")
+ccg_run(update "${work}/lease7e/main.cpp" -o "${work}" --config lease7e)
+expect_rc(0 "lease7e second writer queues only")
+ccg_run(index "${work}/lease7e" -o "${work}" --config lease7e)
+expect_rc(0 "lease7e index takeover")
+expect_err("drain finished: 1 round" "lease7e drain result line")
+expect_out("stale: 3  skipped: 1  failed: 0" "lease7e skipped counts first entries, not files")
 
 # --- (8) 解析期租约心跳（真库终验 F-1 的修复）------------------------
 # 解析段远超租约时长（短租约 3 秒 + 解析拉长 15 秒）的现场：

@@ -313,7 +313,7 @@ export namespace cg::extract
                                               ? std::string{}
                                               : norm(cg::clang::location(pdef));
                 if (!cg::clang::is_null(pdef) && under_roots(pfile, opt)
-                    && is_record_kind(cg::clang::kind(pdef)))
+                    && cg::clang::is_record_kind(cg::clang::kind(pdef)))
                 {
                     EdgeRec e;
                     e.src_key = key;

@@ -167,7 +167,7 @@ export namespace cg::analysis
                 CXCursor cls =
                     cg::clang::semantic_parent(pattern_function_of(fn));
                 if (cg::clang::is_null(cls) || is_invalid_cursor(cls)
-                    || !is_record_kind(cg::clang::kind(cls)))
+                    || !cg::clang::is_record_kind(cg::clang::kind(cls)))
                 {
                     return CXCursor{};
                 }
@@ -860,7 +860,7 @@ export namespace cg::analysis
             }
             const CXCursor rec = cg::clang::referenced(type_refs.front());
             if (cg::clang::is_null(rec) || is_invalid_cursor(rec)
-                || !is_record_kind(cg::clang::kind(rec)))
+                || !cg::clang::is_record_kind(cg::clang::kind(rec)))
             {
                 return CXCursor{};
             }

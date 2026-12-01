@@ -47,6 +47,26 @@ export namespace cg::clang
             return cg::util::norm_path(abs.lexically_normal().generic_string());
         }
 
+        /**
+         * @brief 驱动器可执行文件所在的安装前缀（bin/ 布局取上一级），以
+         * norm_path 的规范拼写给出。
+         *
+         * @internal 守卫要与 resolve_under 解析出的模块源路径比较，后者经
+         * norm_path 小写了盘符；显式 --llvm-root 带进来的驱动器路径保留用户
+         * 拼写的大小写，不规范化就会让同一安装的两个拼写在字节比较下不等。
+         */
+        [[nodiscard]]
+        inline auto driver_prefix_of(const std::string& driver) -> std::string
+        {
+            namespace fs = std::filesystem;
+            fs::path dir = fs::path{driver}.parent_path();
+            if (dir.filename() == "bin")
+            {
+                dir = dir.parent_path();
+            }
+            return cg::util::norm_path(dir.lexically_normal().generic_string());
+        }
+
         [[nodiscard]]
         auto parse_modules_json(
             const std::string& text,
@@ -690,13 +710,7 @@ export namespace cg::clang
             none.note = "no clang driver resolved for the loaded engine";
             return none;
         }
-        fs::path driver_prefix_dir = fs::path{info.driver}.parent_path();
-        if (driver_prefix_dir.filename() == "bin")
-        {
-            driver_prefix_dir = driver_prefix_dir.parent_path();
-        }
-        const std::string driver_prefix =
-            driver_prefix_dir.lexically_normal().generic_string();
+        const std::string driver_prefix = detail::driver_prefix_of(info.driver);
 
         if (const auto env = cg::util::cstd::get_env("CCG_STD_SOURCE"))
         {

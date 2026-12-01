@@ -42,6 +42,38 @@ export namespace cg::clang
         return Str{detail::api().clang_getCursorKindSpelling(k)}.std_str();
     }
 
+    /**
+     * @brief 游标种类是否为记录：类、结构体、联合、类模板及其偏特化。
+     *
+     * @internal 纯种类查表，不触碰引擎接口；作用域链拼接与记录成员归属
+     *           判定共用。
+     */
+    [[nodiscard]]
+    inline auto is_record_kind(CXCursorKind k) noexcept -> bool
+    {
+        switch (k)
+        {
+        case CXCursor_ClassDecl:
+        case CXCursor_StructDecl:
+        case CXCursor_UnionDecl:
+        case CXCursor_ClassTemplate:
+        case CXCursor_ClassTemplatePartialSpecialization:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /**
+     * @brief 作用域链种类：记录加枚举（枚举常量经其枚举进入作用域；枚举
+     *        不是合法的 extends 目标，因此不在 is_record_kind 里）。
+     */
+    [[nodiscard]]
+    inline auto is_scope_kind(CXCursorKind k) noexcept -> bool
+    {
+        return is_record_kind(k) || k == CXCursor_EnumDecl;
+    }
+
     [[nodiscard]]
     auto spelling(const CXCursor& c) -> std::string
     {

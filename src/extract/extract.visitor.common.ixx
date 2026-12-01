@@ -48,32 +48,6 @@ export namespace cg::extract
         using ::CXCursorKind;
 
         [[nodiscard]]
-        inline auto is_record_kind(CXCursorKind k) -> bool
-        {
-            switch (k)
-            {
-            case CXCursor_ClassDecl:
-            case CXCursor_StructDecl:
-            case CXCursor_UnionDecl:
-            case CXCursor_ClassTemplate:
-            case CXCursor_ClassTemplatePartialSpecialization:
-                return true;
-            default:
-                return false;
-            }
-        }
-
-        /**
-         * @brief 作用域链种类：记录加枚举（枚举常量经其枚举进入作用域；枚举
-         *        不是合法的 extends 目标，因此不在 is_record_kind 里）。
-         */
-        [[nodiscard]]
-        inline auto is_scope_kind(CXCursorKind k) -> bool
-        {
-            return is_record_kind(k) || k == CXCursor_EnumDecl;
-        }
-
-        [[nodiscard]]
         inline auto is_template_param_kind(CXCursorKind k) -> bool
         {
             switch (k)
@@ -93,37 +67,7 @@ export namespace cg::extract
             const std::string&    file,
             const ExtractOptions& opt) -> bool
         {
-            if (file.empty())
-            {
-                return false;
-            }
-            for (const std::string& root : opt.roots)
-            {
-                if (root.empty())
-                {
-                    continue;
-                }
-                if (file == root)
-                {
-                    return true;
-                }
-                if (file.starts_with(root)
-                    && (root.back() == '/' || file[root.size()] == '/'))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        /** @brief 两字符在 ASCII
-         * 大小写映射下折叠是否相等（与图构建器的文件身份用同一折叠）。 */
-        [[nodiscard]]
-        inline auto fold_eq(char a, char b) -> bool
-        {
-            return a == b
-                   || cg::util::ascii_lower_char(a)
-                          == cg::util::ascii_lower_char(b);
+            return cg::util::platform::path_under_roots(file, opt.roots);
         }
 
         /**
@@ -136,37 +80,17 @@ export namespace cg::extract
          * 会铸造出重复子图）；统一重拼写的数据库则保持其自己的拼写（大小写
          * 漂移契约）——数据库 main 文件目录正是统一重拼写
          * 改写的东西，恢复它们让两者兼得。数据库从未授过的拼写（系统路径、
-         * 纯头文件目录）保持磁盘大小写。
-         *
-         * 段边界判定与 under_roots 同规则：已授前缀是整个路径、以分隔符结尾、
-         * 或其后一个字符是分隔符。
+         * 纯头文件目录）保持磁盘大小写。判定与折叠的实现走 util 的单点
+         * （根测试在 cg.util.platform.file，拼写折叠在 cg.util）。
          */
         [[nodiscard]]
         inline auto anchored_at_spelling(
             std::string           canonical,
             const ExtractOptions& opt) -> std::string
         {
-            for (const std::string& taught : opt.spellings)
-            {
-                if (taught.empty() || canonical.size() < taught.size())
-                {
-                    continue;
-                }
-                bool under = true;
-                for (std::size_t i = 0; i < taught.size() && under; ++i)
-                {
-                    under = fold_eq(taught[i], canonical[i]);
-                }
-                if (under
-                    && (canonical.size() == taught.size()
-                        || taught.back() == '/'
-                        || canonical[taught.size()] == '/'))
-                {
-                    canonical.replace(0, taught.size(), taught);
-                    return canonical;
-                }
-            }
-            return canonical;
+            return cg::util::path_reanchor_at_spelling(
+                canonical,
+                opt.spellings);
         }
 
         /**
@@ -210,7 +134,7 @@ export namespace cg::extract
                         parts.push_back(name);
                     }
                 }
-                else if (!is_scope_kind(pk))
+                else if (!cg::clang::is_scope_kind(pk))
                 {
                     break; // 函数局部作用域终止上行
                 }
@@ -401,7 +325,7 @@ export namespace cg::extract
                         parts.push_back(name);
                     }
                 }
-                else if (is_scope_kind(k))
+                else if (cg::clang::is_scope_kind(k))
                 {
                     parts.push_back(display_name_of(p));
                 }
@@ -420,7 +344,8 @@ export namespace cg::extract
         inline auto parent_record_name(const CXCursor& c) -> std::string
         {
             const CXCursor p = cg::clang::semantic_parent(c);
-            if (cg::clang::is_null(p) || !is_scope_kind(cg::clang::kind(p)))
+            if (cg::clang::is_null(p)
+                || !cg::clang::is_scope_kind(cg::clang::kind(p)))
             {
                 return {};
             }

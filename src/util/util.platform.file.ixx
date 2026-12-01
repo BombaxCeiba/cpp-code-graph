@@ -20,8 +20,6 @@ module;
 #include <crt_extern.h>
 #include <mach-o/dyld.h>
 #endif
-// 进程环境块的全局变量：各平台的头文件未必声明它，这里自行声明。
-extern "C" char** environ;
 #endif
 
 /**
@@ -83,6 +81,43 @@ export namespace cg::util::platform
 #endif
 
     } // namespace detail
+
+    /**
+     * @brief 带路径段边界的根列表判定：文件等于某根，或在其下（整段
+     *        目录前缀），即为真。
+     *
+     * @internal 段边界规则与编译数据库的根过滤同语义：根不得匹配仅共享
+     *           字面前缀的更长姊妹路径（根 "src" 不含 "srcx/abc.cpp"），
+     *           分隔符落在根尾或其紧后一个字符。空根跳过（不把空串当
+     *           万能根）；空文件恒假。纯文本判定，不碰文件系统。
+     */
+    [[nodiscard]]
+    inline auto path_under_roots(
+        const std::string&              file,
+        const std::vector<std::string>& roots) -> bool
+    {
+        if (file.empty())
+        {
+            return false;
+        }
+        for (const std::string& root : roots)
+        {
+            if (root.empty())
+            {
+                continue;
+            }
+            if (file == root)
+            {
+                return true;
+            }
+            if (file.starts_with(root)
+                && (root.back() == '/' || file[root.size()] == '/'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * @brief 删除单个文件（失败静默）；Windows 上走扩展长度路径。

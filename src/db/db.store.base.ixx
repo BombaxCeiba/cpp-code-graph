@@ -251,8 +251,6 @@ namespace cg::db::store_detail
 
         /** @internal 连接与语句表的拥有者；实现结构见 cg.db.store.core。 */
         std::unique_ptr<Impl> impl_;
-        /** @internal FileId -> 路径文本的小缓存（失效规则见 file_path）。 */
-        std::unordered_map<FileId, std::string> file_path_cache_;
 
     private:
         auto store_str_(std::string_view s) -> StrId;
@@ -276,7 +274,16 @@ namespace cg::db::store_detail
          */
         void seed_dictionaries_();
 
+        /**
+         * @internal 字符串驻留器。三个数据成员按连接、驻留器、文件路径缓存的
+         *           次序声明，析构次序反之（文件路径缓存先于驻留器，二者都先于
+         *           连接）。
+         */
         cg::util::Interner interner_;
+
+    protected:
+        /** @internal FileId -> 路径文本的小缓存（失效规则见 file_path）。 */
+        std::unordered_map<FileId, std::string> file_path_cache_;
     };
 
     GraphStoreBase::GraphStoreBase(std::string_view path)

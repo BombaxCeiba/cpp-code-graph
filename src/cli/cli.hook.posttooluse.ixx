@@ -501,7 +501,7 @@ export namespace cg::cli
             }
             else if (ctx.symbol.kind == "enum")
             {
-                // uses 边只接纳 record/struct/union（extract 侧
+                // uses 边只接纳 record/struct/union（游标门面 cg.clang 的
                 // is_record_kind），枚举的入边恒为 0；不能写成
                 // “uses 已计入”来断言无使用。
                 ctx.line = std::format(

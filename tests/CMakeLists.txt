@@ -158,6 +158,14 @@ add_test(NAME ccg_portability_scan
                  "${CMAKE_CURRENT_SOURCE_DIR}/portability_scan.cmake"
                  "${CMAKE_SOURCE_DIR}")
 
+# 源码镜像闸门：三条只看源文本的约定（存储层链头数据成员的声明次序与
+# 访问段、environ 自声明的唯一归属、游标种类判定与折叠比较的唯一定义），
+# 漂移即以文件名+行号报失败。
+add_test(NAME ccg_source_mirror_scan
+         COMMAND ${CMAKE_COMMAND} -P
+                 "${CMAKE_CURRENT_SOURCE_DIR}/source_mirror_scan.cmake"
+                 "${CMAKE_SOURCE_DIR}")
+
 # 自取件冒烟：presets 在树内构建的 sqlite 合并源
 # （cmake/CcgDeps.cmake）在每条工具链上自证（打开、DDL、绑定
 # 插入、回读往返、版本一致性）。按测试数据豁免用纯 C 编写。

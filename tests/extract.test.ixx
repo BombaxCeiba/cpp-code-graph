@@ -1112,6 +1112,50 @@ namespace
 
     const cg::test::Registrar reg_uses{"extract.uses_matrix", &uses_matrix};
 
+    // 已授拼写前缀的折叠比较：ASCII 字母折叠、分隔符边界、非 ASCII 字节原值。
+    void anchored_spelling_fold(R& r)
+    {
+        const ex::ExtractOptions opt{
+            .roots = {},
+            .spellings = {"c:/src", "E:/Proj"}};
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("C:/SRC/x.cpp", opt)
+                == "c:/src/x.cpp",
+            "ASCII-folded prefix hit rewrites to the taught spelling");
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("C:/SRCX/A.CPP", opt)
+                == "C:/SRCX/A.CPP",
+            "prefix ending mid-segment is not a hit");
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("c:/sr", opt) == "c:/sr",
+            "path shorter than every taught spelling is untouched");
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("e:/proj/a.h", opt)
+                == "E:/Proj/a.h",
+            "second taught spelling hit via fold");
+        const ex::ExtractOptions umlaut{
+            .roots = {},
+            .spellings = {"c:/\xC4/src"}};
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("c:/\xC4/SRC/x.cpp", umlaut)
+                == "c:/\xC4/src/x.cpp",
+            "non-ASCII byte equal as-is counts as a hit");
+        cg::test::check(
+            r,
+            ex::detail::anchored_at_spelling("c:/\xE4/SRC/x.cpp", umlaut)
+                == "c:/\xE4/SRC/x.cpp",
+            "non-ASCII bytes are compared as-is, not case-folded");
+    }
+
+    const cg::test::Registrar reg_spelling_fold{
+        "extract.anchored_spelling_fold",
+        &anchored_spelling_fold};
+
     // 环境变量门控的原始转储（调试辅助：CCG_DUMP=1 打印合并
     // 提取产出的每条记录，而非跑用例）。
     void dump_merged()
