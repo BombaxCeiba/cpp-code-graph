@@ -237,12 +237,6 @@ function(ccg_add_test name)
     ccg_add_modules(${name} "${CMAKE_CURRENT_SOURCE_DIR}"
         ${ARGN} test_harness.ixx)
     target_link_libraries(${name} PRIVATE cg_core)
-    if(MSVC)
-        # 测试 TU 与 cg_core 同为巨型单文件模块：无优化的 Debug 配置
-        # 不合并节区，模板/lambda 实例化可推过 COFF 节区上限
-        # （C1128，与 cg_core 的 /bigobj 同因）；/bigobj 无语义影响。
-        target_compile_options(${name} PRIVATE /bigobj)
-    endif()
     add_test(NAME ${name} COMMAND ${name})
     ccg_test_path_mods(_path_mods)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION

@@ -68,10 +68,14 @@ target_link_libraries(cg_core PUBLIC
     sqlpp23::sqlite3_module
     cpp_yyjson::cpp_yyjson)
 if(MSVC)
-    # db.store.ixx 的模板实例化（sqlpp23 表模型 + 全部 upsert 体型）在
-    # 无优化的 Debug 配置下节区数超 COFF 上限（C1128，实测复现；
-    # Release 因节区合并不触发）。/bigobj 是标准解，无语义影响。
-    target_compile_options(cg_core PRIVATE /bigobj)
+    # 存储层单元家族（src/db/db.store.*.ixx 一带）的模板实例化
+    # （sqlpp23 表模型 + 全部 upsert 体型）在无优化的 Debug 配置下
+    # 节区数超 COFF 上限（C1128，实测复现；Release 因节区合并不
+    # 触发）。/bigobj 是标准解，无语义影响。设为 PUBLIC：它随库传给
+    # 所有直接链接核心库的目标（主程序、测试程序），让它们与核心库
+    # 对模块产物的编译条件保持一致，构建系统才让它们共用同一套模块
+    # 产物，不再为核心库另编一套。
+    target_compile_options(cg_core PUBLIC /bigobj)
 endif()
 if(WIN32)
     # cg.util.platform 的命令行参数取值函数（包装模式的命令行来源）使用

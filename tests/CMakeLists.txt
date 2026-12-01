@@ -333,11 +333,6 @@ if(WIN32)
         crashdump.probe.ixx)
     target_link_libraries(ccg_crashprobe PRIVATE cg_core)
     if(MSVC)
-        # 与其他模块 TU 同因：Debug 无优化时节区数可越 COFF 上限
-        # （C1128），/bigobj 无语义影响。
-        target_compile_options(ccg_crashprobe PRIVATE /bigobj)
-    endif()
-    if(MSVC)
         set(_crashdump_msvc "1")
     else()
         set(_crashdump_msvc "0")
