@@ -668,8 +668,11 @@ export namespace cg::cli
                 }
                 // 纯投递载体：Read/Glob 不做意图提取、不做符号查询，进处理
                 // 器即走快速投递检查——这两个工具是无人值守阶段的最高频事
-                // 件，绝不能让它们付四臂解析成本。
-                if (*tool_name == "Read" || *tool_name == "Glob")
+                // 件，绝不能让它们付四臂解析成本。工具名比较一律经 ASCII
+                // 大小写折叠：宿主的小写原生名（MiniMax Code 的 grep/read）
+                // 与 Claude Code 拼法同享分发。
+                if (cg::util::ascii_iequals(*tool_name, "Read")
+                    || cg::util::ascii_iequals(*tool_name, "Glob"))
                 {
                     return pretooluse_opportunistic_flush(inv);
                 }
@@ -678,12 +681,14 @@ export namespace cg::cli
                 // 享的意图判定与查询接口层。
                 std::vector<std::string> patterns;
                 std::string              path_filter;
-                if (*tool_name == "Grep")
+                if (cg::util::ascii_iequals(*tool_name, "Grep"))
                 {
                     patterns.push_back(member_string(*tool_input, "pattern"));
                     path_filter = member_string(*tool_input, "path");
                 }
-                else if (*tool_name == "Bash" || *tool_name == "PowerShell")
+                else if (
+                    cg::util::ascii_iequals(*tool_name, "Bash")
+                    || cg::util::ascii_iequals(*tool_name, "PowerShell"))
                 {
                     const std::string command =
                         member_string(*tool_input, "command");
@@ -696,7 +701,7 @@ export namespace cg::cli
                     // PowerShell 臂的预筛在提取入口内部完成，未命中不付引
                     // 擎成本，命中才付一次进程内解析（毫秒级）。
                     shellscan::ShellExtractOutcome outcome;
-                    if (*tool_name == "Bash")
+                    if (cg::util::ascii_iequals(*tool_name, "Bash"))
                     {
                         if (!shellscan::bash_mentions_search(command))
                         {
@@ -720,7 +725,7 @@ export namespace cg::cli
                     }
                     path_filter = std::move(lookup->path_filter);
                 }
-                else if (*tool_name == "Search")
+                else if (cg::util::ascii_iequals(*tool_name, "Search"))
                 {
                     const auto outcome =
                         shellscan::search_tool_queries(*tool_input);

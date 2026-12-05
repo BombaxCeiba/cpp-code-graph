@@ -155,15 +155,20 @@ export namespace cg::cli::detail::lookup
         failure  ///< 搜索类工具失败（事件 PostToolUseFailure）
     };
 
-    /** @brief 四种搜索工具：它们跑完之后搜索后钩子要去看记录。 */
+    /** @brief 四种搜索工具：它们跑完之后搜索后钩子要去看记录。表内拼写
+     *        只写 Claude Code 的正字法，比较经 ASCII 大小写折叠——MiniMax
+     *        Code 等宿主用小写原生名发同族工具，分发结果不受拼写差异影响。 */
     inline constexpr std::string_view search_tools[] =
         {"Grep", "Bash", "PowerShell", "Search"};
 
-    /** @brief 工具名是不是四种搜索工具之一。 */
+    /** @brief 工具名是不是四种搜索工具之一（ASCII 大小写不敏感）。 */
     [[nodiscard]]
     inline auto is_search_tool(std::string_view tool) -> bool
     {
-        return std::ranges::find(search_tools, tool) != std::end(search_tools);
+        return std::ranges::any_of(
+            search_tools,
+            [&](std::string_view known)
+            { return cg::util::ascii_iequals(tool, known); });
     }
 
     /** @brief 读负载根对象的一个字符串成员；缺失或不是字符串带回空。 */

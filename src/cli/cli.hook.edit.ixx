@@ -266,7 +266,7 @@ export namespace cg::cli
                 }
             }
 
-            if (tool_name == "Write")
+            if (cg::util::ascii_iequals(tool_name, "Write"))
             {
                 const auto content = tool_input.get("content");
                 const auto original = tool_response.has_value()

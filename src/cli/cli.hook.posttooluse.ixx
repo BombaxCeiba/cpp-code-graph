@@ -114,9 +114,15 @@ export namespace cg::cli
             const auto tool_name = tool->as_string();
             // 工具名白名单与搜索后条目匹配器里的编辑工具那一段镜像（四种
             // 搜索工具走记录分支，进不了这里）。Update 载荷同为 file_path。
-            if (!tool_name.has_value()
-                || (*tool_name != "Edit" && *tool_name != "Write"
-                    && *tool_name != "MultiEdit" && *tool_name != "Update"))
+            // 比较经 ASCII 大小写折叠：宿主的小写原生名（MiniMax Code 的
+            // edit/write）与 Claude Code 拼法同享分发。
+            const bool edit_family =
+                tool_name.has_value()
+                && (cg::util::ascii_iequals(*tool_name, "Edit")
+                    || cg::util::ascii_iequals(*tool_name, "Write")
+                    || cg::util::ascii_iequals(*tool_name, "MultiEdit")
+                    || cg::util::ascii_iequals(*tool_name, "Update"));
+            if (!edit_family)
             {
                 return std::nullopt;
             }
