@@ -208,14 +208,25 @@ export namespace cg::graph
         }
 
         /**
-         * @brief 单文件对账：库内键集减 fresh 并集，死者入册。
+         * @brief 单文件对账：库内键集减 fresh 并集，缺席键按两档口径判
+         *        死入册。
          *
-         * @internal 新死者收进 stale 供级联 frontier（同文件级联保留）。
+         * @internal 文件在重写集内（观察它的每个翻译单元都在本批解析，
+         *           require_unanimous 为假）时，键缺席并集即是死亡证据；
+         *           文件在重写集外（require_unanimous 为真）时，缺席键
+         *           只有给它投票的条目全体是本批成功条目才是死亡证据
+         *           （与重写集内文件的缺席判死同构）——只要有一个批外
+         *           投票条目，它就没有重新提取、仍可能发射该键，缺席可
+         *           能是伪前提，不收死（差集撤票与归零删行仍走票通道）。
+         *           新死者收进 stale 供级联 frontier（同文件级联保留）。
          */
         void reconcile_fresh_file_(
             const std::unordered_map<cg::db::FileId, cg::util::StringSet>&
-                                               fresh_union,
-            cg::db::FileId                     f,
+                           fresh_union,
+            cg::db::FileId f,
+            bool           require_unanimous,
+            const std::vector<std::pair<cg::db::FileId, std::string>>&
+                                               batch_ok_entries,
             std::unordered_set<cg::db::SymId>& doomed,
             std::vector<cg::db::SymId>&        stale)
         {
@@ -223,6 +234,11 @@ export namespace cg::graph
                  cg::db::file_symbol_keys(store_, f))
             {
                 if (fb_.fresh_union_has_(fresh_union, f, store_.str_of(k.key)))
+                {
+                    continue;
+                }
+                if (require_unanimous
+                    && !voters_all_in_batch_(k.id, batch_ok_entries))
                 {
                     continue;
                 }
@@ -234,23 +250,59 @@ export namespace cg::graph
         }
 
         /**
-         * @brief 覆盖末日对账域收死：fresh 提取并集覆盖的文件上判键失配。
+         * @brief 符号的全部投票条目是否都是本批成功条目。
+         *
+         * @internal 条目身份用（主文件编号，命令摘要）这对值与排好序
+         *           的本批成功条目集二分比对，不拼成字符串。
+         */
+        [[nodiscard]]
+        auto voters_all_in_batch_(
+            cg::db::SymId id,
+            const std::vector<std::pair<cg::db::FileId, std::string>>&
+                batch_ok_entries) -> bool
+        {
+            for (const std::pair<cg::db::FileId, std::string>& voter :
+                 store_.voters_of_symbol(id))
+            {
+                if (!std::binary_search(
+                        batch_ok_entries.begin(),
+                        batch_ok_entries.end(),
+                        voter))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * @brief 覆盖末日对账域收死：fresh 提取并集覆盖的文件上判键失
+         *        配，重写集内缺席即死，重写集外须投票条目全体本批成功。
          *
          * @internal fresh 提取并集按文件分组（fb 分解下为成员槽
          *           fb_.fb_fresh_union_，已 intern 化——分解期身份回查同为只
-         *           读单点 fid_of，经 intern 号判定同一成员关系）。未重
-         *           解析文件的键缺席 fresh 并集是伪前提——它们没有重新
-         *           提取，不代表死亡（旧机制靠第二遍全库重解析把误判死
-         *           者捞回，曾把 66 颗种子滚成 56392 个死者、卷入 761 个
-         *           文件）。跨文件扩散（死者社会关系经边站点/定义文件引
-         *           新文件入域）整体删除——跨文件影响由分析层全站点重
-         *           做兜住；同文件级联（级联子：父键死子键失配）保留。
+         *           读单点 fid_of，经 intern 号判定同一成员关系）。对账
+         *           域是并集覆盖的全部文件，判死分两档：文件在重写集
+         *           reached 内（观察它的每个翻译单元都在本批解析），键
+         *           缺席并集即是死亡证据；文件在重写集外，缺席键只有给
+         *           它投票的条目全是本批成功条目（条目身份是主文件编号
+         *           与命令摘要这对值，经贡献表反查）才是死亡证据——有
+         *           一个批外投票条目，缺席就是伪前提（伪死的代价不止多
+         *           算警报：被判死的行被退役，解析跳过它、边换落点，差
+         *           集撤票撤走它在本批条目上的票；旧机制靠第二遍全库重
+         *           解析把误判死者捞回，曾把 66 颗种子滚成 56392 个死
+         *           者、卷入 761 个文件）。未重解析文件本身不在并集里，
+         *           天然不对账。两档共用同一条文件循环，判死规则只写一
+         *           遍。跨文件扩散（死者社会关系经边站点/定义文件引新
+         *           文件入域）整体删除——跨文件影响由分析层全站点重做
+         *           兜住；同文件级联（级联子：父键死子键失配）保留。
          */
         void settle_fresh_union_(
-            const std::vector<StaleTu>&        jobs,
-            const std::vector<TuResult>&       results,
-            const detail::PathLookup&          fid_of,
-            std::unordered_set<cg::db::SymId>& doomed)
+            const std::vector<StaleTu>&               jobs,
+            const std::vector<TuResult>&              results,
+            const detail::PathLookup&                 fid_of,
+            const std::unordered_set<cg::db::FileId>& reached,
+            std::unordered_set<cg::db::SymId>&        doomed)
         {
             std::unordered_map<cg::db::FileId, cg::util::StringSet> fresh_union;
             if (!fb_.fb_active_)
@@ -274,24 +326,44 @@ export namespace cg::graph
             }
             std::size_t domain_files = 0;
             {
-                std::vector<cg::db::SymId> stale;
-                if (!fb_.fb_active_)
+                // 本批成功条目的身份集（主文件编号，命令摘要）：批外投
+                // 票条目没有重新提取、仍可能发射缺席键，它投过票的键不
+                // 能凭本批缺席判死。
+                std::vector<std::pair<cg::db::FileId, std::string>>
+                    batch_ok_entries;
+                batch_ok_entries.reserve(jobs.size());
+                for (std::size_t i = 0; i < jobs.size(); ++i)
                 {
-                    domain_files = fresh_union.size();
-                    for (const auto& [f, keys] : fresh_union)
+                    if (jobs[i].fid != 0 && results[i].failure.empty())
                     {
-                        (void)keys;
-                        reconcile_fresh_file_(fresh_union, f, doomed, stale);
+                        batch_ok_entries.emplace_back(
+                            jobs[i].fid,
+                            jobs[i].digest);
                     }
                 }
-                else
+                std::ranges::sort(batch_ok_entries);
+                batch_ok_entries.erase(
+                    std::unique(
+                        batch_ok_entries.begin(),
+                        batch_ok_entries.end()),
+                    batch_ok_entries.end());
+                const std::vector<cg::db::FileId> reconcile_files =
+                    fb_.fb_active_
+                        ? std::ranges::to<std::vector<cg::db::FileId>>(
+                              std::views::keys(fb_.fb_fresh_union_))
+                        : std::ranges::to<std::vector<cg::db::FileId>>(
+                              std::views::keys(fresh_union));
+                domain_files = reconcile_files.size();
+                std::vector<cg::db::SymId> stale;
+                for (const cg::db::FileId f : reconcile_files)
                 {
-                    domain_files = fb_.fb_fresh_union_.size();
-                    for (const auto& [f, keys] : fb_.fb_fresh_union_)
-                    {
-                        (void)keys;
-                        reconcile_fresh_file_(fresh_union, f, doomed, stale);
-                    }
+                    reconcile_fresh_file_(
+                        fresh_union,
+                        f,
+                        !reached.contains(f),
+                        batch_ok_entries,
+                        doomed,
+                        stale);
                 }
                 detail::cascade_doomed_children(
                     store_,

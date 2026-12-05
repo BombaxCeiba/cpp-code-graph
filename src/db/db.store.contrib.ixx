@@ -102,6 +102,18 @@ namespace cg::db::store_detail
         [[nodiscard]]
         auto zero_contribution_symbols(std::span<const SymId> candidates)
             -> std::vector<SymId>;
+
+        /**
+         * @brief 按符号反查投票条目：给该符号投过票的全部条目身份（主
+         *        文件编号，命令摘要），主文件编号升序。
+         *
+         * @internal 覆盖末日对账的判死依据：缺席键只有给它投票的条目全
+         *           是本批成功条目时才是死亡证据——批外条目没有重新提
+         *           取，仍可能发射它。
+         */
+        [[nodiscard]]
+        auto voters_of_symbol(SymId sym)
+            -> std::vector<std::pair<FileId, std::string>>;
         ///@}
 
     private:
@@ -291,6 +303,22 @@ namespace cg::db::store_detail
             {
                 out.push_back(id);
             }
+        }
+        return out;
+    }
+
+    auto GraphStoreContrib::voters_of_symbol(SymId sym)
+        -> std::vector<std::pair<FileId, std::string>>
+    {
+        std::vector<std::pair<FileId, std::string>> out;
+        auto& sel = std::get<CONTRIB_VOTERS_OF_SYM>(*impl_->st_);
+        sel.parameters.symId = sym;
+        auto rows = impl_->run(sel);
+        for (const auto& row : rows)
+        {
+            out.emplace_back(
+                static_cast<FileId>(row.fileId),
+                std::string{row.cmdDigest});
         }
         return out;
     }

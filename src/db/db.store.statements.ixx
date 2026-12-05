@@ -142,7 +142,9 @@ namespace cg::db::store_detail
                               // entry_id 属于该文件的条目
         CONTRIB_EXISTS,       // select 1 from symbol_contributions where sym_id
                               // = ? limit 1
-        COUNT,                // 语句计数哨兵
+        CONTRIB_VOTERS_OF_SYM, // select file_id, cmd_digest：连接条目映射表
+                               // 取给该符号投票的全部条目，order by file_id
+        COUNT,                 // 语句计数哨兵
     };
 
     /**
@@ -730,8 +732,10 @@ namespace cg::db::store_detail
 
             // 贡献登记（schema v18 行生老病死记账制）：投票幂等、
             // 撤票按全键、条目/文件整撤配套旧票读取（差集撤票的
-            // 输入面）、归零仲裁的 EXISTS 探测走 PK 前缀。一票是
-            // （符号，条目编号）一行，条目身份经映射表换算。
+            // 输入面）、归零仲裁的 EXISTS 探测走 PK 前缀、按符号
+            // 反查投票条目（连接映射表取条目身份，主文件升序，
+            // 覆盖末日对账的判死依据）。一票是（符号，条目编号）
+            // 一行，条目身份经映射表换算。
             db.prepare(
                 sqlpp::sqlite3::insert_into(sc)
                     .set(
@@ -765,7 +769,12 @@ namespace cg::db::store_detail
                 sqlpp::select(sc.symId)
                     .from(sc)
                     .where(sc.symId == parameter(sc.symId))
-                    .limit(1)));
+                    .limit(1)),
+            db.prepare(
+                sqlpp::select(ce.fileId, ce.cmdDigest)
+                    .from(sc.join(ce).on(sc.entryId == ce.entryId))
+                    .where(sc.symId == parameter(sc.symId))
+                    .order_by(ce.fileId.asc())));
     }
 
     export auto make_statements(sqlpp::sqlite3::connection& db)

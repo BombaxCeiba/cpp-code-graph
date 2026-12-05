@@ -220,8 +220,13 @@ export namespace cg::graph
          *
          * 【覆盖末日】doomed 集来自已解析主文件的缺失键、抹除/失败/缺失
          * 文件与同文件级联（级联子：父键死子键失配）。覆盖末日的对账域
-         * 收死在本批 fresh 提取并集覆盖的文件内——未重解析文件的键缺席
-         * fresh 并集是伪前提（它们没有重新提取，不代表死亡），跨文件扩散
+         * 收死在本批 fresh 提取并集覆盖的文件内，判死分两档：文件在重写
+         * 集 reached（与下文【重写规则】同一集合）内，键缺席并集即是死
+         * 亡证据——观察它的每个翻译单元都在本批重新提取过；重写集外的
+         * 文件，键缺席只有给它投票的条目全是本批成功条目（主文件编号加
+         * 命令摘要）时才是死亡证据——有一个批外投票条目，缺席就是伪前
+         * 提（键的发射者没有重新提取，不代表死亡；判死即退役，解析会跳
+         * 过它、边换落点，差集撤票撤走它在本批条目上的票）。跨文件扩散
          * （死者社会关系经边站点/定义文件引新文件入域）整体删除，跨文件
          * 影响由分析层全站点重做兜住。随后探测清除提升歧义：第 3 层因被
          * 调用者名字匹配多候选而丢弃的调用点，在本运行清除到只剩一个时
@@ -468,8 +473,7 @@ export namespace cg::graph
                 reached);
             std::vector<cg::db::FileId>& seeds = seed_domain.seeds;
             std::unordered_map<cg::db::FileId, std::vector<std::string>>&
-                old_includes = seed_domain.old_includes;
-            std::unordered_set<cg::db::FileId>& seeded = seed_domain.seeded;
+                       old_includes = seed_domain.old_includes;
             const bool main_entries_retired = seed_domain.main_entries_retired;
             std::unordered_set<cg::db::FileId>& retired_digest_fids =
                 seed_domain.retired_digest_fids;
@@ -487,7 +491,7 @@ export namespace cg::graph
                 reached,
                 seed_domain);
 
-            settle_fresh_union_(jobs, results, fid_of, doomed);
+            settle_fresh_union_(jobs, results, fid_of, reached, doomed);
 
             TerminalReview review = run_terminal_review_(
                 plans,

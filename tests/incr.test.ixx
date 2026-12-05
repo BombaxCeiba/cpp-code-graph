@@ -24,7 +24,10 @@ export module cg.test.incr;
 // （import=modules 时代的包含），增量库与全量重建逐位等价，
 // 以及清扫复活的行生命周期：退役条目触发可达性清扫删掉的
 // 头文件行，在新 TU 重新包含同一路径时按首见语义复活
-// （符号重挂、提交零外键失败、票账无零票行）。
+// （符号重挂、提交零外键失败、票账无零票行），外加覆盖
+// 末日对账的两档口径：部分观察者重读不得冤判别的条目仍在
+// 发射的行（票账与调用落点仍与全量参照相同）、发射者真离
+// 开的行照判真死（对账域不得收窄）。
 
 import std;
 import cg.util;
@@ -498,13 +501,63 @@ namespace
             std::format("[{}] incremental == full reindex", label));
     }
 
+    /** @brief 全量参照的树与库路径（建与删由一对辅助函数包办）。 */
+    struct FullReference
+    {
+        fs::path tree;
+        fs::path db;
+    };
+
+    /**
+     * @brief 全量参照库：把当前树复制一份、从零索引一次，返回参照的树
+     *        与库路径。
+     *
+     * @internal 比对前还要对参照库另取投影（票账、调用边）的用例走不
+     *           了 compare_full_reference 的一次性尾——投影取完、
+     *           expect_equal 比完，参照的树与库由调用方删除。sub 用作
+     *           副本目录与库文件的名字，同一用例内各步不重名。force
+     *           透传 index_tree（播种用例的全量参照要绕过指纹短路）。
+     */
+    [[nodiscard]]
+    FullReference build_full_reference(
+        const fs::path&  base,
+        const fs::path&  tree,
+        std::string_view sub,
+        R&               r,
+        std::string_view label,
+        bool             force = false)
+    {
+        std::error_code ec;
+        const fs::path  tree2 = base / ("tree-" + std::string{sub});
+        const fs::path  db2 = base / (std::string{sub} + ".db");
+        (void)fs::remove_all(tree2, ec);
+        (void)fs::remove(db2, ec);
+        copy_tree(tree, tree2);
+        const cg::graph::IndexSummary ref =
+            force ? index_tree(tree2, db2, {.force = true})
+                  : index_tree(tree2, db2);
+        cg::test::check(
+            r,
+            ref.failed == 0,
+            std::format("[{}] full reference run is clean", label));
+        return {.tree = tree2, .db = db2};
+    }
+
+    /** @brief 参照的树与库用完即删（build_full_reference 的配对收尾）。 */
+    void drop_full_reference(const FullReference& ref)
+    {
+        std::error_code ec;
+        (void)fs::remove_all(ref.tree, ec);
+        (void)fs::remove(ref.db, ec);
+    }
+
     /**
      * @brief 全量参照尾：增量树复制一份做从零全量索引，与增量库比对。
      *
-     * @internal 各等价用例手写的收尾三件套（副本树复制 / full.db 从零
-     * 索引 / expect_equal 比对）收口；副本树与库以 sub 命名（默认 full：
-     * tree-full/full.db），先清旧再复制——同一 sub 重复调用安全，比完即删。
-     * force 透传 index_tree（播种用例的全量参照要绕过指纹短路）。
+     * @internal 建参照与删参照走 build_full_reference 与
+     *           drop_full_reference 一套脚手架，本函数只剩比对本身；
+     *           比对前要对参照库另取投影的用例改走
+     *           compare_full_reference_with。
      */
     void compare_full_reference(
         R&                                             r,
@@ -516,29 +569,48 @@ namespace
         bool                                           force = false,
         const std::function<bool(const std::string&)>& ignore_edge = nullptr)
     {
-        std::error_code ec;
-        const fs::path  tree2 = base / ("tree-" + std::string{sub});
-        const fs::path  db_full = base / (std::string{sub} + ".db");
-        (void)fs::remove_all(tree2, ec);
-        (void)fs::remove(db_full, ec);
-        copy_tree(tree, tree2);
-        const cg::graph::IndexSummary fresh =
-            force ? index_tree(tree2, db_full, {.force = true})
-                  : index_tree(tree2, db_full);
-        cg::test::check(
-            r,
-            fresh.failed == 0,
-            std::format("[{}] full reference run is clean", label));
+        const FullReference ref =
+            build_full_reference(base, tree, sub, r, label, force);
         expect_equal(
             r,
             db_inc,
-            db_full,
+            ref.db,
             label,
             cg::util::norm_path(tree.generic_string()),
-            cg::util::norm_path(tree2.generic_string()),
+            cg::util::norm_path(ref.tree.generic_string()),
             ignore_edge);
-        (void)fs::remove_all(tree2, ec);
-        (void)fs::remove(db_full, ec);
+        drop_full_reference(ref);
+    }
+
+    /**
+     * @brief 全量参照比对的带额外断言变体：建参照 → 额外断言 →
+     *        expect_equal 比对 → 删参照。
+     *
+     * @internal 比对前要对参照库另取投影（票账、调用边）的等价用例共
+     *           用这一套流程；额外断言以模板参数收进来，参照的树与库
+     *           路径经 FullReference 递给它们。
+     */
+    template <typename ExtraChecks>
+    void compare_full_reference_with(
+        R&               r,
+        const fs::path&  base,
+        const fs::path&  tree,
+        const fs::path&  db_inc,
+        std::string_view label,
+        std::string_view sub,
+        ExtraChecks      extra_checks)
+    {
+        const FullReference ref =
+            build_full_reference(base, tree, sub, r, label);
+        extra_checks(ref);
+        expect_equal(
+            r,
+            db_inc,
+            ref.db,
+            label,
+            cg::util::norm_path(tree.generic_string()),
+            cg::util::norm_path(ref.tree.generic_string()));
+        drop_full_reference(ref);
     }
 
     // 单编辑场景：基线索引、把编辑应用到树上、增量
@@ -1850,8 +1922,8 @@ namespace
     }
 
     /**
-     * @brief 库内全部符号键清单，树根路径的首次出现处替换成 "<tree>"
-     *        占位。
+     * @brief 库内全部符号键清单，树根路径替换成 "<tree>" 占位（剥树根
+     *        走现成的 strip_tree）。
      *
      * @internal 符号键内嵌所属树根，而临时目录每次运行位置不同——剥成
      *           占位后，键上的断言才与树的位置无关。
@@ -1866,12 +1938,7 @@ namespace
         std::vector<std::string> keys;
         for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
         {
-            std::string key = s.unique_key;
-            if (const auto at = key.find(strip); at != std::string::npos)
-            {
-                key.replace(at, strip.size(), "<tree>");
-            }
-            keys.push_back(std::move(key));
+            keys.push_back(strip_tree(s.unique_key, strip));
         }
         return keys;
     }
@@ -1910,6 +1977,114 @@ namespace
                 "no symbol row exists without at least one vote ({} "
                 "zero-vote rows)",
                 zeroed.size()));
+    }
+
+    /**
+     * @brief 剥树根后以 `prefix` 开头的符号键条数。
+     *
+     * @internal 同一声明按语言拼写分裂出的多条记录共享键前缀、只差签
+     *           名哈希后缀——按前缀计数，断言不必写死哈希常量，也不必
+     *           辨认哪条记录是哪种拼写；键清单走现成的
+     *           stripped_symbol_keys，剥树根的口径全文件一致。
+     */
+    [[nodiscard]]
+    auto count_symbols_with_key_prefix(
+        const fs::path&  db_file,
+        const fs::path&  tree,
+        std::string_view prefix) -> std::size_t
+    {
+        std::size_t n = 0;
+        for (const std::string& key : stripped_symbol_keys(db_file, tree))
+        {
+            if (key.starts_with(prefix))
+            {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * @brief 以 `prefix` 开头的各符号的票数表（剥后键 → 票数）。
+     *
+     * @internal 票数从条目侧数：逐条指纹条目问它给哪些符号投了票，
+     *           同一符号被几条投中就是几票，与索引器判死所问的是同一
+     *           张票表、断言的口径就是判死的口径；两条量尺各走各的查
+     *           询方向，量尺错了不会与被测的判定错成同一个样子。剥树
+     *           根走现成的 strip_tree。
+     */
+    [[nodiscard]]
+    auto vote_counts_by_key(
+        const fs::path&  db_file,
+        const fs::path&  tree,
+        std::string_view prefix) -> std::map<std::string, std::size_t>
+    {
+        db::GraphStore    store{db_file.string()};
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        std::map<db::SymId, std::size_t> votes;
+        for (const db::FingerprintRow& fp : db::all_fingerprints(store))
+        {
+            if (fp.cmd_digest.empty())
+            {
+                continue; // 无命令摘要的行不是编译条目，从不投票
+            }
+            for (const db::SymId id :
+                 store.contributions_of_entry(fp.file_id, fp.cmd_digest))
+            {
+                votes[id] += 1;
+            }
+        }
+        std::map<std::string, std::size_t> out;
+        for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+        {
+            const std::string key = strip_tree(s.unique_key, strip);
+            if (key.starts_with(prefix))
+            {
+                const auto it = votes.find(s.id);
+                out.emplace(key, it == votes.end() ? 0 : it->second);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief 以 `prefix` 开头的全部符号的 calls 边目标键集（并集，剥树
+     *        根，升序去重）。
+     *
+     * @internal 一遍全表扫描同时建编号到剥后键的映射（剥树根走现成的
+     *           strip_tree），前缀筛选直接在这份映射上做，不再二次开
+     *           库；目标按剥后键比对——边的目标编号在两个库里分配不
+     *           同，键才是跨库稳定的身份。
+     */
+    [[nodiscard]]
+    auto calls_target_keys(
+        const fs::path&  db_file,
+        const fs::path&  tree,
+        std::string_view src_prefix) -> std::vector<std::string>
+    {
+        db::GraphStore    store{db_file.string()};
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        std::map<db::SymId, std::string> key_of;
+        for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+        {
+            key_of.emplace(s.id, strip_tree(s.unique_key, strip));
+        }
+        std::vector<std::string> out;
+        for (const auto& [id, key] : key_of)
+        {
+            if (!key.starts_with(src_prefix))
+            {
+                continue;
+            }
+            for (const db::EdgeRow& e :
+                 store.edges_of_raw(id, true, db::EdgeType::Calls))
+            {
+                out.push_back(key_of.at(e.dst));
+            }
+        }
+        std::ranges::sort(out);
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
     }
 
     // 形态二：使用处实例化的死实例（Extends
@@ -2925,6 +3100,290 @@ namespace
         check_no_zero_vote_rows(r, db_inc);
     }
 
+    // ---------------------------------------------------- 覆盖末日对账
+    //
+    // 两条覆盖末日对账用例的共用语料与基线：hdr.h 的 pick 包在
+    // #ifdef WITH_PICK 里，两个形态的参数类型不同（是真正不同的两个
+    // 函数，键只差签名哈希后缀）；a.c 是编译数据库第一项、自定义
+    // WITH_PICK，是 int 形那一行的发射者；b.cpp 与 c.cpp 不定义它，经
+    // tmpl.h 的模板 create_primitive 以依赖实参调用 pick。全量批里按
+    // 名字面的票两条都沾：int 形那行带 a.c 的发射票加两个 C++ 条目的
+    // 按名字面票、long 形那行带两个发射票，两行的票数形状是 {2, 3}。
+
+    constexpr std::string_view pick_key_prefix =
+        "function||pick|<tree>/hdr.h|p";
+    constexpr std::string_view pick_caller_prefix =
+        "method|Writer|create_primitive|<tree>/tmpl.h|p";
+
+    /** @brief 覆盖末日对账用例的共用语料：建树，宏开关决定 pick 拼写。 */
+    void write_pick_corpus(const fs::path& tree)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "hdr.h",
+            "#pragma once\n"
+            "#ifdef WITH_PICK\n"
+            "static inline int pick(void* doc, int val)\n"
+            "{\n"
+            "    (void)doc;\n"
+            "    return val;\n"
+            "}\n"
+            "#else\n"
+            "static inline int pick(void* doc, long val)\n"
+            "{\n"
+            "    (void)doc;\n"
+            "    return (int)val;\n"
+            "}\n"
+            "#endif\n");
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "#include \"hdr.h\"\n"
+            "struct Writer\n"
+            "{\n"
+            "    template <class T>\n"
+            "    int create_primitive(T v) noexcept\n"
+            "    {\n"
+            "        return pick(nullptr, v);\n"
+            "    }\n"
+            "};\n");
+        write_file(
+            tree / "a.c",
+            "#define WITH_PICK 1\n"
+            "#include \"hdr.h\"\n"
+            "int use_in_c(void) { return pick(0, 1); }\n");
+        const std::string cpp_body =
+            "#include \"tmpl.h\"\n"
+            "int use_in_cpp() { Writer w; return w.create_primitive(true); }\n";
+        write_file(tree / "b.cpp", cpp_body);
+        write_file(tree / "c.cpp", cpp_body);
+        write_file(
+            tree / "compile_commands.json",
+            "[\n"
+            "  {\"directory\": \".\", \"file\": \"a.c\", \"command\": "
+            "\"cc -I . -c a.c -o a.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"b.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c b.cpp -o b.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"c.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c c.cpp -o c.o\"}]\n");
+    }
+
+    /**
+     * @brief 覆盖末日对账用例的基线：全量索引加语料前提校验。
+     *
+     * @internal 前提破了，两条用例后面的红绿都失真：全量无失败、pick
+     *           两行共存、模板调用方一行、票数形状 {2, 3}。
+     */
+    void index_pick_corpus_baseline(
+        R&               r,
+        const fs::path&  tree,
+        const fs::path&  db_inc,
+        std::string_view label)
+    {
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            std::format("[{}] baseline indexes full and clean", label));
+        cg::test::check(
+            r,
+            count_symbols_with_key_prefix(db_inc, tree, pick_key_prefix) == 2,
+            std::format("[{}] baseline holds both spellings of pick", label));
+        cg::test::check(
+            r,
+            count_symbols_with_key_prefix(db_inc, tree, pick_caller_prefix)
+                == 1,
+            std::format("[{}] baseline holds the template caller row", label));
+        std::vector<std::size_t> counts = std::ranges::to<std::vector>(
+            vote_counts_by_key(db_inc, tree, pick_key_prefix)
+            | std::views::values);
+        std::ranges::sort(counts);
+        cg::test::check(
+            r,
+            counts == std::vector<std::size_t>{2, 3},
+            std::format("[{}] baseline vote shape is {{2, 3}}", label));
+    }
+
+    /**
+     * @brief 断言增量库与全量参照的 pick 票数投影相同。
+     *
+     * @internal 投影口径见 vote_counts_by_key；两库各取一次投影再比较，
+     *           失败消息随用例步骤经 `what` 传入。
+     */
+    void check_pick_votes_with_reference(
+        R&                   r,
+        const fs::path&      db_inc,
+        const fs::path&      tree,
+        const FullReference& ref,
+        std::string_view     what)
+    {
+        cg::test::check(
+            r,
+            vote_counts_by_key(db_inc, tree, pick_key_prefix)
+                == vote_counts_by_key(ref.db, ref.tree, pick_key_prefix),
+            what);
+    }
+
+    /**
+     * @brief 断言增量库与全量参照的模板调用落点投影相同。
+     *
+     * @internal 投影口径见 calls_target_keys；边目标按剥后键比对——边
+     *           的目标编号在两个库里分配不同，键才是跨库稳定的身份。
+     */
+    void check_pick_calls_with_reference(
+        R&                   r,
+        const fs::path&      db_inc,
+        const fs::path&      tree,
+        const FullReference& ref,
+        std::string_view     what)
+    {
+        cg::test::check(
+            r,
+            calls_target_keys(db_inc, tree, pick_caller_prefix)
+                == calls_target_keys(ref.db, ref.tree, pick_caller_prefix),
+            what);
+    }
+
+    // 覆盖末日对账两档口径的两条等价用例（语料与基线见上方共用的
+    // write_pick_corpus / index_pick_corpus_baseline）。
+    //
+    // 用例甲（部分重读不得冤判）：只改 b.cpp 与 c.cpp 时，hdr.h 仍在
+    // 新提取并集的对账域里，但缺席的 int 形键的发射者 a.c 不在批内—
+    // —缺席是伪前提，不得判死（修前：行被冤判退役，按名字面的调用
+    // 改投 long 形那行，票账偏离全量）。第二步只比票（两行的票数与
+    // 全量参照相同）；第三步再改 tmpl.h（它的两个观察者都重解析，a.c
+    // 仍不在批内），靠调用边（重发的站点边落点不动）。
+    //
+    // 用例乙（发射者真离开时真死照判，钉住对账域不能收窄）：第二步
+    // 让 a.c 撤掉宏与调用、tmpl.h 连同两个观察者一起重解析——int 形
+    // 那一行的投票条目全在本批且都不再发射它，必须判死，按名字面的
+    // 调用边落到 long 形那一行。修前修后都必须绿。
+    void equiv_partial_reread_no_false_death(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "reconcile-partial"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        write_pick_corpus(tree);
+        const fs::path db_inc = base / "inc.db";
+        index_pick_corpus_baseline(r, tree, db_inc, "reconcile-partial");
+
+        // 第二步：只改两个 C++ 条目（各追加一行注释）——hdr.h 的观察者
+        // 没全在批内，int 形那行的发射者不重解析。
+        append_file(tree / "b.cpp", "// partial: re-parse b.cpp only\n");
+        append_file(tree / "c.cpp", "// partial: re-parse c.cpp only\n");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0,
+            "reconcile-partial C++-only edit run is incremental and clean");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference_with(
+            r,
+            base,
+            tree,
+            db_inc,
+            "reconcile-partial-2",
+            "partial-ref-2",
+            [&](const FullReference& ref)
+            {
+                check_pick_votes_with_reference(
+                    r,
+                    db_inc,
+                    tree,
+                    ref,
+                    "reconcile-partial step-2 pick votes match the full "
+                    "reference");
+            });
+
+        // 第三步：改 tmpl.h——两个观察者都重解析、a.c 仍不在批内。修前：
+        // 第二步里被冤判退役的那行让重发的站点边换落点；修后：落点不动。
+        append_file(
+            tree / "tmpl.h",
+            "// partial: re-parse tmpl.h so both observers re-parse\n");
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0,
+            "reconcile-partial site-file edit run is incremental and clean");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference_with(
+            r,
+            base,
+            tree,
+            db_inc,
+            "reconcile-partial-3",
+            "partial-ref-3",
+            [&](const FullReference& ref)
+            {
+                check_pick_votes_with_reference(
+                    r,
+                    db_inc,
+                    tree,
+                    ref,
+                    "reconcile-partial step-3 pick votes match the full "
+                    "reference");
+                check_pick_calls_with_reference(
+                    r,
+                    db_inc,
+                    tree,
+                    ref,
+                    "reconcile-partial step-3 dependent-call target matches "
+                    "the full reference");
+            });
+    }
+
+    void equiv_emitter_leaving_true_death(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "reconcile-truedeath"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        write_pick_corpus(tree);
+        const fs::path db_inc = base / "inc.db";
+        index_pick_corpus_baseline(r, tree, db_inc, "reconcile-truedeath");
+
+        // 第二步：a.c 撤掉宏与调用，tmpl.h 连同两个观察者一起重解析——
+        // int 形那一行的投票条目（a.c 加上按名字找到它的 b/c）全在本批
+        // 且都不再发射它，缺席是死亡证据，行必须死。
+        write_file(
+            tree / "a.c",
+            "#include \"hdr.h\"\n"
+            "int use_in_c(void) { return 0; }\n");
+        append_file(tree / "b.cpp", "// true-death: re-parse b.cpp\n");
+        append_file(tree / "c.cpp", "// true-death: re-parse c.cpp\n");
+        append_file(
+            tree / "tmpl.h",
+            "// true-death: re-parse tmpl.h so both observers re-parse\n");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0,
+            "reconcile-truedeath edit run is incremental and clean");
+        cg::test::check(
+            r,
+            count_symbols_with_key_prefix(db_inc, tree, pick_key_prefix) == 1,
+            "reconcile-truedeath leaves exactly the long spelling alive");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference_with(
+            r,
+            base,
+            tree,
+            db_inc,
+            "reconcile-truedeath",
+            "truedeath-ref",
+            [&](const FullReference& ref)
+            {
+                check_pick_calls_with_reference(
+                    r,
+                    db_inc,
+                    tree,
+                    ref,
+                    "reconcile-truedeath dependent-call target matches the "
+                    "full reference");
+            });
+    }
+
     // 同样的清除但死类完全内联在头文件里：类的方法符号于是属于
     // 非 main 文件，其陈旧只能经存储层的头文件
     // 重写覆盖清除进入运行——歧义探针过去
@@ -3723,6 +4182,12 @@ namespace
     const cg::test::Registrar reg_sweepresurrect{
         "incr.behavior.swept_file_row_resurrects_on_reuse",
         &behavior_swept_file_row_resurrects_on_reuse};
+    const cg::test::Registrar reg_reconpartial{
+        "incr.equiv.partial_reread_no_false_death",
+        &equiv_partial_reread_no_false_death};
+    const cg::test::Registrar reg_recontruedeath{
+        "incr.equiv.emitter_leaving_true_death",
+        &equiv_emitter_leaving_true_death};
     const cg::test::Registrar reg_specanchor{
         "incr.equiv.specializes_anchor_instance_rows",
         &equiv_specializes_anchor_instance_rows};
