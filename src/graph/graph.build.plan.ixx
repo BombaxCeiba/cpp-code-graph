@@ -276,6 +276,96 @@ export namespace cg::graph
             return out;
         }
 
+        /**
+         * @brief 计划层退役与盘缺清单：按运行前快照与本批计划条目算出全部
+         *        不再存活的指纹、失败记录与盘缺主文件，供对账与提交段共用。
+         *
+         * @internal 仅需检查已有文件行（p.fid != 0）：新主文件在快照前的
+         *           fp_by_file 与 fail_by_file 里必然不存在。盘缺主文件保留
+         *           其 main_fids 身份（不回落到非主文件空摘要）而不写入任何
+         *           存活摘要，其旧主指纹与失败记录自然落入退役清单。
+         */
+        [[nodiscard]]
+        auto plan_retirements_(
+            const std::vector<MainPlan>& plans,
+            const std::map<std::pair<std::string, std::string>, std::size_t>&
+                               dedup,
+            const RunSnapshot& snap) const -> PlannedRetirements
+        {
+            PlannedRetirements                 out;
+            std::unordered_set<cg::db::FileId> main_fids;
+            std::unordered_map<cg::db::FileId, std::vector<std::string>>
+                live_digests;
+            for (std::size_t i = 0; i < plans.size(); ++i)
+            {
+                const MainPlan& p = plans[i];
+                if (dedup.at(std::pair{p.cmd->file, p.digest}) != i
+                    || p.fid == 0)
+                {
+                    continue;
+                }
+                main_fids.insert(p.fid);
+                if (p.missing)
+                {
+                    out.missing_main_fids.insert(p.fid);
+                }
+                else
+                {
+                    live_digests[p.fid].push_back(p.digest);
+                }
+            }
+            for (const cg::db::FileRow& fr : snap.existing_files)
+            {
+                if (!main_fids.contains(fr.id))
+                {
+                    live_digests[fr.id].emplace_back("");
+                }
+            }
+            for (const auto& [fid, rows] : snap.fp_by_file)
+            {
+                const auto keep = live_digests.find(fid);
+                for (const cg::db::FingerprintRow& fp : rows)
+                {
+                    if (keep == live_digests.end()
+                        || std::ranges::find(keep->second, fp.cmd_digest)
+                               == keep->second.end())
+                    {
+                        out.retired_fingerprints.emplace_back(
+                            fid,
+                            fp.cmd_digest);
+                    }
+                }
+            }
+            std::ranges::sort(out.retired_fingerprints);
+            out.retired_fingerprints.erase(
+                std::unique(
+                    out.retired_fingerprints.begin(),
+                    out.retired_fingerprints.end()),
+                out.retired_fingerprints.end());
+            for (const auto& [fid, rows] : snap.fail_by_file)
+            {
+                const auto keep = live_digests.find(fid);
+                for (const cg::db::FailureRow& failure : rows)
+                {
+                    if (keep == live_digests.end()
+                        || std::ranges::find(keep->second, failure.cmd_digest)
+                               == keep->second.end())
+                    {
+                        out.retired_failures.emplace_back(
+                            fid,
+                            failure.cmd_digest);
+                    }
+                }
+            }
+            std::ranges::sort(out.retired_failures);
+            out.retired_failures.erase(
+                std::unique(
+                    out.retired_failures.begin(),
+                    out.retired_failures.end()),
+                out.retired_failures.end());
+            return out;
+        }
+
         auto build_file_graph_(
             const std::vector<MainPlan>&                  plans,
             const std::vector<cg::clang::CompileCommand>& commands,

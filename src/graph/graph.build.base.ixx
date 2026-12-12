@@ -135,6 +135,25 @@ export namespace cg::graph
         };
 
         /**
+         * @brief 本运行必然退役与盘缺的计划清单（计划层算好，对账与提交段
+         *        共用同一份清单）。
+         *
+         * @internal retired_fingerprints 与 retired_failures 按（文件编号，命令
+         *           摘要）排序去重：指纹结算时逐条删指纹、整条目撤票并删失败
+         *           记录；对账时直接把 retired_fingerprints 当作必然撤票条目
+         *           清单。missing_main_fids 是既有主文件里盘上缺失的编号，提交
+         *           段整文件撤票与对账共用。
+         */
+        struct PlannedRetirements
+        {
+            std::vector<std::pair<cg::db::FileId, std::string>>
+                retired_fingerprints;
+            std::vector<std::pair<cg::db::FileId, std::string>>
+                                               retired_failures;
+            std::unordered_set<cg::db::FileId> missing_main_fids;
+        };
+
+        /**
          * @brief 提交段的共享状态：run 的计划/解析产物与库快照以引用
          *        打包过给 commit_batch（纯搬迁，无所有权转移）。
          *
@@ -177,12 +196,13 @@ export namespace cg::graph
              * @internal 根集失守信号：头形态主文件离开编译库时不进抹除集
              *           也无人包含，行还在、根已失——在场则不可跳过清扫。
              */
-            bool                                main_entries_retired = false;
+            bool main_entries_retired = false;
+            /** @brief 计划层算好的退役指纹、退役失败记录与盘缺主文件清单。 */
+            const PlannedRetirements&           retirements;
             const cg::util::StringSet&          main_paths;
             std::unordered_set<cg::db::FileId>& ok_entries;
             std::unordered_set<cg::db::FileId>& failed_entries;
             std::unordered_set<cg::db::FileId>& all_failed_fids;
-            std::unordered_set<cg::db::SymId>&  doomed;
             /**
              * @brief 重写集（首遍解析的包含闭包 ∪
              * 配置变更域第二遍种子的闭包）。
@@ -192,21 +212,6 @@ export namespace cg::graph
              *           升格进此面（升格文件的行清除将无重提取回填）。
              */
             const std::unordered_set<cg::db::FileId>& reached;
-            /**
-             * @brief 终态确证真死的键行（挂在行清除面够不到的文件上）。
-             *
-             * @internal 复核闸同一判据收集（编辑/模板实例档精确比对）；
-             *           提交段显式删行，外键级联清边/线索/站点/子成员。
-             */
-            const std::vector<cg::db::SymId>& dead_symbol_rows;
-            /**
-             * @brief 名字桶真触发（复核闸放行）置位的分析层升级开关。
-             *
-             * @internal 消费点是 commit 段 dispatch 的 escalation 判定
-             *           （全站点决议重做+派发边整类清空）；延迟批落 meta
-             *           dispatch_name_escalation 跨批传递。
-             */
-            bool name_lift_escalation = false;
             /**
              * @brief 新鲜度扫描攒下的指纹/哈希载荷（引用 run 局部向量）。
              *
@@ -323,10 +328,9 @@ export namespace cg::graph
             std::unordered_map<cg::db::FileId, std::string> hash_writes;
         };
 
-        /** @brief 幸存者判定的产物：末日集与四类条目存活面。 */
+        /** @brief 幸存者判定的产物：四类条目存活面。 */
         struct SurvivorSets
         {
-            std::unordered_set<cg::db::SymId>  doomed;
             std::unordered_set<cg::db::FileId> ok_entries;
             std::unordered_set<cg::db::FileId> failed_entries;
             std::unordered_set<cg::db::FileId> all_failed_fids;
@@ -342,16 +346,6 @@ export namespace cg::graph
             std::unordered_set<cg::db::FileId> seeded;
             bool                               main_entries_retired = false;
             std::unordered_set<cg::db::FileId> retired_digest_fids;
-        };
-
-        /** @brief 终态复核的判定输入与结论（存活判定的单一数据面）。 */
-        struct TerminalReview
-        {
-            bool                               name_lift_escalation = false;
-            std::unordered_set<cg::db::FileId> edited_fids;
-            std::unordered_set<cg::db::FileId> rewrite_will;
-            cg::util::StringSet                successful_tu_fresh_keys;
-            cg::util::StringSet                failed_entry_revived_keys;
         };
 
         /** @brief 提交段租约协调的产物（认领守卫与协调参数）。 */
@@ -408,7 +402,8 @@ export namespace cg::graph
             std::unordered_set<cg::db::SymId> votes;
         };
 
-        /** @brief 提交段的消费视图族：批 TU、统一视图、选票集与重写面。 */
+        /** @brief 提交段的消费视图族：批
+         * TU、统一视图、选票集、重写面与对账结果。 */
         struct BatchViews
         {
             std::vector<RunTu>      batch;
@@ -417,6 +412,21 @@ export namespace cg::graph
             /** @brief 归零仲裁候选：本批全部撤票动作触及的符号。 */
             std::unordered_set<cg::db::SymId>  retracted_votes;
             std::unordered_set<cg::db::FileId> rewrite;
+            /**
+             * @brief 从确死集经三锚收集的待删符号行编号。
+             *
+             * @internal 在提交前新鲜度复核之后按最终解析结果对账产出；提交
+             *           段显式删行，外键级联清边/线索/站点/子成员。
+             */
+            std::vector<cg::db::SymId> dead_symbol_rows;
+            /**
+             * @brief 确死集解除名字桶歧义时置位的分析层升级开关。
+             *
+             * @internal 消费点是提交段派发的升级判定（全站点决议重做加派发
+             *           边整类清空）；延迟批落 meta dispatch_name_escalation
+             *           跨批传递。
+             */
+            bool name_lift_escalation = false;
         };
 
         /** @brief 事务内心跳状态（跨段共享的节流视图；定义在细节命名空间，
@@ -644,25 +654,6 @@ export namespace cg::graph
             std::string_view                              key)
         {
             return detail::owner_id_of(store_, &key_id, key);
-        }
-
-        /**
-         * @brief 把一个文件的全部既有符号并入末日集合（run 的符号末日段
-         *        与提交段的重写覆盖共用）。
-         */
-        void doom_symbols_of_file_(
-            std::unordered_set<cg::db::SymId>& doomed,
-            cg::db::FileId                     fid) const
-        {
-            if (fid == 0)
-            {
-                return;
-            }
-            for (const cg::db::FileSymbolKey& k :
-                 cg::db::file_symbol_keys(store_, fid))
-            {
-                doomed.insert(k.id);
-            }
         }
 
         /**

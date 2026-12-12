@@ -128,8 +128,6 @@ export namespace cg::graph
 
             bool      fb_active_ = false; // 本运行启用了波式分解
             long long fb_wave_size_ = 0;  // 波大小（TU 数；0 = 关）
-            /** @brief keep 集消费游标（账本与 jobs 序同序，单调推进）。 */
-            std::size_t                        fb_keep_cursor_ = 0;
             std::vector<FlushLamSlot>          fb_lams_;
             cg::util::StringMap<std::uint32_t> fb_lam_of_;
             /** @brief 类型线索槽：首现定序+首写胜出（upsert 冲突忽略不刷列）。
@@ -504,7 +502,6 @@ export namespace cg::graph
             /** @brief 复核退路：清空全部波式缓冲（整批重解析前调用）。 */
             void fb_reset_()
             {
-                fb_keep_cursor_ = 0;
                 std::vector<FlushLamSlot>().swap(fb_lams_);
                 cg::util::StringMap<std::uint32_t>().swap(fb_lam_of_);
                 std::vector<cg::analysis::TypeHintRec>().swap(fb_hints_);

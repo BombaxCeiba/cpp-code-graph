@@ -218,24 +218,19 @@ export namespace cg::graph
          * 处理（播前向闭包进第二遍）。批次中带新鲜包含行的文件：逐文件
          * 对已记录行做差；每个新增或移除目标的闭包都改变观察者集合。
          *
-         * 【覆盖末日】doomed 集来自已解析主文件的缺失键、抹除/失败/缺失
-         * 文件与同文件级联（级联子：父键死子键失配）。覆盖末日的对账域
-         * 收死在本批 fresh 提取并集覆盖的文件内，判死分两档：文件在重写
-         * 集 reached（与下文【重写规则】同一集合）内，键缺席并集即是死
-         * 亡证据——观察它的每个翻译单元都在本批重新提取过；重写集外的
-         * 文件，键缺席只有给它投票的条目全是本批成功条目（主文件编号加
-         * 命令摘要）时才是死亡证据——有一个批外投票条目，缺席就是伪前
-         * 提（键的发射者没有重新提取，不代表死亡；判死即退役，解析会跳
-         * 过它、边换落点，差集撤票撤走它在本批条目上的票）。跨文件扩散
-         * （死者社会关系经边站点/定义文件引新文件入域）整体删除，跨文件
-         * 影响由分析层全站点重做兜住。随后探测清除提升歧义：第 3 层因被
-         * 调用者名字匹配多候选而丢弃的调用点，在本运行清除到只剩一个时
-         * 变得可解析——但丢弃的站点没留存储行，无行可循。复核闸（终态
-         * 三档）放行的真触发不再升级解析，而是置分析层升级开关：commit
-         * 段 dispatch 走全站点决议重做+派发边整类清空重写（既有
-         * escalation 机制；延迟批经 meta dispatch_name_escalation 跨批传
-         * 递）。反方向（新添符号使干净文件的边变得可解析）不做重试——
-         * 未解析的 callee 本不入库，无行可循，这是文档化的已知边界。
+         * 【覆盖末日】提交前新鲜度复核完成后，按唯一判死规则产出确死集
+         * （CertainDeadSymbols）：对账域为本批成功条目的主文件（哪怕一个自
+         * 己的符号都没发射）、本批新提取覆盖到的文件（含 lambda 符号），并
+         * 上本运行必然撤票清单涉及的文件（抹除文件、盘缺主文件、全败无载荷
+         * 文件、摘要退役主文件）。域内一个本批没人交出来的行，当且仅当给它
+         * 投过票的每一条条目要么是本批成功的条目、要么是本运行必然撤票的条
+         * 目，才收入确死集；必然撤票清单直接接计划层算好的唯一数据源，与提
+         * 交段撤票共用。不再按文件是否在重写集分两档，也不再对多条目主文件
+         * 逐条目比对。名字桶歧义解除警报与三锚删除名单只收确死集，两者不与
+         * 暂退集混用。跨文件扩散已删，由分析层全站点重做兜住；名字桶真触发
+         * 置分析层升级开关（延迟批经 meta dispatch_name_escalation 跨批传
+         * 递）。反方向（新添符号使干净文件的边变得可解析）不做重试——未解析
+         * 的 callee 本不入库，无行可循，这是文档化的已知边界。
          *
          * 【计划输出】计划级 purgedFiles：已提交计数来自批次后状态的孤儿
          * 清扫，故计划模拟该状态。文件：快照加每个成功提取点名的文件
@@ -253,11 +248,11 @@ export namespace cg::graph
          * 内容与观察者集合未变，其存储出现计数已等于全量重索引的。
          *
          * 【退役】解析不得落到本运行删除的行上；阶段 A 复活它重新 upsert
-         * 的 id（upsert_entry 从 retired_ 抹除）。过期键 doomed 集覆盖已解析
-         * 主文件的内容编辑；重写集另退役清除可删行的文件的每个运行前符号
-         * ——强制级覆盖（大小写漂移改变每个唯一键内的路径拼写）下即重写
-         * 覆盖文件曾有的一切行，死 id 上的解析命中会插入 FK 必拒的边。
-         * 保留的行在任何解析运行前于阶段 A 复活。
+         * 的 id（upsert_entry 从 retired_ 抹除）。提交段开头的暂退集
+         * （ProvisionalRetireSymbols）由确死集并上重写集覆盖文件的全部运行
+         * 前符号并向子成员级联得到，允许近似——保留的行在任何解析运行前于阶
+         * 段 A 复活，而确死集里的行与被替换的过期行保持跳过，避免阶段 B 落
+         * 到已删行上触发外键失败。
          *
          * 【单一批次事务】重建专属批量调优：为 upsert
          * 风暴设 64 MB 页缓存，提交后立即恢复；journal/synchronous 保持
@@ -372,6 +367,8 @@ export namespace cg::graph
             std::vector<MainPlan>& plans = batch.plans;
             std::map<std::pair<std::string, std::string>, std::size_t>& dedup =
                 batch.dedup;
+            const PlannedRetirements retirements =
+                plan_retirements_(plans, dedup, snap);
 
             FileGraph graph = build_file_graph_(plans, commands, snap, fid_of);
             cg::util::StringSet& main_paths = graph.main_paths;
@@ -449,16 +446,7 @@ export namespace cg::graph
             }
 
             SurvivorSets survivors =
-                collect_survivors_(plans, dedup, jobs, results, erased);
-            std::unordered_set<cg::db::SymId>&  doomed = survivors.doomed;
-            std::unordered_set<cg::db::FileId>& ok_entries =
-                survivors.ok_entries;
-            std::unordered_set<cg::db::FileId>& failed_entries =
-                survivors.failed_entries;
-            std::unordered_set<cg::db::FileId>& all_failed_fids =
-                survivors.all_failed_fids;
-            std::unordered_set<cg::db::FileId>& prune_seed_fids =
-                survivors.prune_seed_fids;
+                collect_survivors_(plans, dedup, jobs, results);
             // 死者社会关系种子收集已删（见 expand_doomed_closure_ 的说
             // 明）；seeds 此后只收配置/内容变更驱动的种子。
             DoomedSeeds seed_domain = expand_doomed_closure_(
@@ -468,7 +456,7 @@ export namespace cg::graph
                 snap,
                 dedup,
                 erased,
-                prune_seed_fids,
+                survivors.prune_seed_fids,
                 fwd,
                 reached);
             std::vector<cg::db::FileId>& seeds = seed_domain.seeds;
@@ -484,50 +472,16 @@ export namespace cg::graph
                 results,
                 plans,
                 erased,
-                all_failed_fids,
+                survivors.all_failed_fids,
                 retired_digest_fids,
                 content_dirty,
                 fwd,
                 reached,
                 seed_domain);
 
-            settle_fresh_union_(jobs, results, fid_of, reached, doomed);
-
-            TerminalReview review = run_terminal_review_(
-                plans,
-                dedup,
-                jobs,
-                results,
-                content_dirty,
-                reached,
-                seeds,
-                erased,
-                doomed);
-            const bool name_lift_escalation = review.name_lift_escalation;
-            std::vector<cg::db::SymId> dead_symbol_rows =
-                escalate_name_buckets_(review, erased, doomed);
-            if (const auto v = cg::util::cstd::get_env("CCG_DEBUG_PURGE");
-                v.has_value())
-            {
-                try
-                {
-                    std::println(
-                        std::cerr,
-                        "PURGE lifted_ambiguity={} -> analysis escalation "
-                        "(full-site dispatch resolve) existing_files={} "
-                        "seeds={} reached={}",
-                        name_lift_escalation,
-                        existing_files.size(),
-                        seeds.size(),
-                        reached.size());
-                }
-                catch (...)
-                {
-                }
-            }
-
             // 配置变更域的第二遍解析（解析范围封死规则的合法扩张，见
             // run_config_change_pass2_ 的说明）。
+            const std::size_t jobs_before_pass2 = jobs.size();
             run_config_change_pass2_(
                 plans,
                 dedup,
@@ -556,8 +510,15 @@ export namespace cg::graph
                 return sum;
             }
 
-            // ===== 提交段（租约协调 → 提交前新鲜度复核 → 单事务写库 →
-            // 释放与记账）整体落在 commit_batch 成员函数 =====
+            // 第二遍新增了解析作业时按最新成败重算条目存活面，使提交前复核
+            // 与随后的对账/提交段共享一致的 all_failed_fids。
+            if (jobs.size() != jobs_before_pass2)
+            {
+                survivors = collect_survivors_(plans, dedup, jobs, results);
+            }
+
+            // ===== 提交段（租约协调 → 提交前新鲜度复核 → 统一判死对账与视图
+            // → 单事务写库 → 释放与记账）整体落在 commit_batch 成员函数 =====
             commit_batch(
                 {.sum = sum,
                  .plans = plans,
@@ -574,14 +535,12 @@ export namespace cg::graph
                  .erased = erased,
                  .old_includes = old_includes,
                  .main_entries_retired = main_entries_retired,
+                 .retirements = retirements,
                  .main_paths = main_paths,
-                 .ok_entries = ok_entries,
-                 .failed_entries = failed_entries,
-                 .all_failed_fids = all_failed_fids,
-                 .doomed = doomed,
+                 .ok_entries = survivors.ok_entries,
+                 .failed_entries = survivors.failed_entries,
+                 .all_failed_fids = survivors.all_failed_fids,
                  .reached = reached,
-                 .dead_symbol_rows = dead_symbol_rows,
-                 .name_lift_escalation = name_lift_escalation,
                  .fp_writes = fp_writes,
                  .hash_writes = hash_writes,
                  .roots_digest = roots_digest,

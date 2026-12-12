@@ -1,8 +1,8 @@
 /**
  * @module cg.graph.symledger
  *
- * @brief 符号与仲裁账目域（值语义域对象）：symbols 表之上的内存解析
- *        索引、未解析名观测与 heal 清票受影响集。
+ * @brief 符号与仲裁账目域（值语义域对象）：确死集与暂退集两种判死类型、
+ *        symbols 表之上的内存解析索引、未解析名观测与 heal 清票受影响集。
  *
  * @internal cg.graph.build 以值成员嵌入并再导出本单元。
  */
@@ -20,6 +20,234 @@ export namespace cg::graph
 {
     namespace detail
     {
+        /**
+         * @brief 判死规则认可的投票条目清单：本批成功条目，加上本运行必然
+         *        撤票的条目与文件。
+         *
+         * @internal 条目身份是（主文件编号，命令摘要）这对值，与贡献表
+         *           的行同构；三份名单都不含“本批失败、本批跳过重试”且未
+         *           全败撤票的条目——它们的旧票按增量契约默认有效。
+         */
+        struct CertainVoters
+        {
+            /** @brief 本批成功条目（排序去重，供二分）：提交段差集撤票。 */
+            std::vector<std::pair<cg::db::FileId, std::string>> ok_entries;
+            /**
+             * @brief 编译命令摘要退役或盘缺留下的条目（指向计划层已算好的
+             *        排序去重清单）：指纹结算时整条目撤票。
+             */
+            std::span<const std::pair<cg::db::FileId, std::string>>
+                retired_entries;
+            /**
+             * @brief 必然整文件撤票的文件编号（抹除文件、盘缺主文件、全败
+             *        且本批无载荷的文件）：提交段整文件撤票。
+             */
+            std::unordered_set<cg::db::FileId> retracted_files;
+
+            /** @brief 一条投票条目是否必然在本批重新判定或撤票。 */
+            [[nodiscard]]
+            auto contains(const std::pair<cg::db::FileId, std::string>& voter)
+                const -> bool
+            {
+                return retracted_files.contains(voter.first)
+                       || std::binary_search(
+                           ok_entries.begin(),
+                           ok_entries.end(),
+                           voter)
+                       || std::binary_search(
+                           retired_entries.begin(),
+                           retired_entries.end(),
+                           voter);
+            }
+        };
+
+        /**
+         * @brief 确死集：经唯一判死规则确认“本批之后没有任何活着的投票者”
+         *        的符号集合。
+         *
+         * @internal 没有公开的插入接口，只能由 reconcile 产生。名字桶警报与
+         *           删除名单只接受本类型，杜绝近似集合混入删除路径。
+         */
+        class CertainDeadSymbols
+        {
+        public:
+            CertainDeadSymbols() = default;
+
+            /**
+             * @brief 唯一判死规则：对账域内一个本批没人交出来的符号行，当且
+             *        仅当给它投过票的每一条条目要么是本批成功的条目、要么是
+             *        本运行必然撤票的条目时，才收入确死集。
+             *
+             * @tparam FreshHas 判定 (FileId, const std::string&) 是否在本批
+             *         新提取并集里的谓词。
+             *
+             * @internal 不再按文件是否在重写集分两档：顺着包含关系进入重写
+             *           集的文件、多条目主文件、以及本运行必然撤票的文件都走
+             *           这一条规则。只要存在任一条既不在本批成功名单也不在必
+             *           然撤票名单的投票条目，该条目就没有重新提取、仍可能保
+             *           留该行，缺席不构成死亡证据，行留给票数通道判定。
+             */
+            template <typename FreshHas>
+            [[nodiscard]]
+            static auto reconcile(
+                cg::db::GraphStore&             store,
+                std::span<const cg::db::FileId> reconcile_files,
+                FreshHas&&                      fresh_has,
+                const CertainVoters&            certain) -> CertainDeadSymbols
+            {
+                std::unordered_set<cg::db::SymId> dead;
+                for (const cg::db::FileId f : reconcile_files)
+                {
+                    for (const cg::db::FileSymbolKey& k :
+                         cg::db::file_symbol_keys(store, f))
+                    {
+                        if (fresh_has(f, store.str_of(k.key)))
+                        {
+                            continue;
+                        }
+                        if (!voters_all_certain(store, k.id, certain))
+                        {
+                            continue;
+                        }
+                        dead.insert(k.id);
+                    }
+                }
+                return CertainDeadSymbols{std::move(dead)};
+            }
+
+            [[nodiscard]]
+            auto contains(cg::db::SymId id) const -> bool
+            {
+                return ids_.contains(id);
+            }
+
+            [[nodiscard]]
+            auto empty() const -> bool
+            {
+                return ids_.empty();
+            }
+
+            [[nodiscard]]
+            auto size() const -> std::size_t
+            {
+                return ids_.size();
+            }
+
+            [[nodiscard]]
+            auto begin() const
+            {
+                return ids_.begin();
+            }
+
+            [[nodiscard]]
+            auto end() const
+            {
+                return ids_.end();
+            }
+
+        private:
+            explicit CertainDeadSymbols(std::unordered_set<cg::db::SymId> ids)
+                : ids_(std::move(ids))
+            {
+            }
+
+            /** @brief 符号的全部投票条目是否都在认可集合内。 */
+            [[nodiscard]]
+            static auto voters_all_certain(
+                cg::db::GraphStore&  store,
+                cg::db::SymId        id,
+                const CertainVoters& certain) -> bool
+            {
+                for (const std::pair<cg::db::FileId, std::string>& voter :
+                     store.voters_of_symbol(id))
+                {
+                    if (!certain.contains(voter))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            std::unordered_set<cg::db::SymId> ids_;
+        };
+
+        /**
+         * @brief 暂退集：本轮边解析前先从内存解析索引里跳过的符号集合，
+         *        由确死集与重写集里的既有符号合并并向子成员级联得到。
+         *
+         * @internal 允许近似：重写集里实际存活的行会在阶段 A 重新写入时自动
+         *           从 retired_ 复活；只有本轮确实不再写入的过期行继续跳过。
+         *           与 CertainDeadSymbols 刻意分成两种类型，避免近似集合流向
+         *           删除名单或名字桶警报。
+         */
+        class ProvisionalRetireSymbols
+        {
+        public:
+            ProvisionalRetireSymbols() = default;
+
+            /** @brief 并入确死集的全部符号。 */
+            void insert_all(const CertainDeadSymbols& dead)
+            {
+                ids_.insert(dead.begin(), dead.end());
+            }
+
+            /** @brief 并入一个文件的全部既有符号。 */
+            void insert_file_symbols(
+                cg::db::GraphStore& store,
+                cg::db::FileId      fid)
+            {
+                if (fid == 0)
+                {
+                    return;
+                }
+                for (const cg::db::FileSymbolKey& k :
+                     cg::db::file_symbol_keys(store, fid))
+                {
+                    ids_.insert(k.id);
+                }
+            }
+
+            /**
+             * @brief 把暂退集向子成员级联至不动点。
+             *
+             * @internal 增量驱动：首轮以当前集合起查，其后每轮只把上一轮新
+             *           并入的子行交给 child_symbols，直到无新增。
+             */
+            void cascade_children(cg::db::GraphStore& store)
+            {
+                std::vector<cg::db::SymId> frontier(ids_.begin(), ids_.end());
+                while (!frontier.empty())
+                {
+                    const std::vector<cg::db::SymId> kids =
+                        cg::db::child_symbols(store, frontier);
+                    frontier.clear();
+                    for (const cg::db::SymId id : kids)
+                    {
+                        if (ids_.insert(id).second)
+                        {
+                            frontier.push_back(id);
+                        }
+                    }
+                }
+            }
+
+            [[nodiscard]]
+            auto begin() const
+            {
+                return ids_.begin();
+            }
+
+            [[nodiscard]]
+            auto end() const
+            {
+                return ids_.end();
+            }
+
+        private:
+            std::unordered_set<cg::db::SymId> ids_;
+        };
+
         /**
          * @brief 整个 symbols 表之上的内存解析索引，在每个 TU 的阶段 A 之后
          *        增长，使后续 TU 能对早先 TU 解析（两阶段导入）。
@@ -101,37 +329,35 @@ export namespace cg::graph
             }
 
             /**
-             * @brief 标记本运行清除的符号：阶段 B 不得把新边解析到逐文件清除
-             *        将删除的行上（全量重索引也会看到它们消失）。
+             * @brief 标记本运行先跳过的符号（暂退集）：阶段 B 不得把新边
+             *        解析到将被清除或删除的行上（全量重索引也会看到它们消失）。
              *
              * 阶段 A 重新 upsert 的 id 自动复活。
              */
-            void retire(std::span<const cg::db::SymId> ids)
+            void retire(const ProvisionalRetireSymbols& provisional)
             {
-                retired_.insert(ids.begin(), ids.end());
+                retired_.insert(provisional.begin(), provisional.end());
             }
 
             /**
-             * @brief 清除提升的第 3 层歧义：本运行清除某符号后，其裸名从运行前
+             * @brief 清除提升的第 3 层歧义：本运行确死某符号后，其裸名从运行前
              *        的多候选变为恰剩一个（或多候选中剩唯一主模板——无签名
              *        依赖调用在第 3 层的落点）时为真。
              *
              * @internal
-             * 此类名字的调用点在多余候选存活期间被作为歧义丢弃，现在可能解析
-             * 成功——且可能在语料任何位置，因为丢弃的站点不留任何存储行供
-             * 悬垂边波跟踪。按类别细分计数（函数形候选供 calls/overrides 的
-             * 第 3 层类别过滤；全类别计数覆盖 type_alias 过滤的超集，过近似
-             * 安全），使清除后名字仍歧义（无解析变化）或清空（无物可解析）的
-             * 情形不升级。
+             * 参数类型限定为 CertainDeadSymbols，桶内被命中的每个成员都已经
+             * 确证没有任何活着的投票者，不再需要事后终态复核回调。此类名字的
+             * 调用点在多余候选存活期间被作为歧义丢弃，现在可能解析成功——且
+             * 可能在语料任何位置，因为丢弃的站点不留任何存储行供悬垂边波跟踪。
+             * 按类别细分计数（函数形候选供 calls/overrides 的第 3 层类别过滤；
+             * 全类别计数覆盖 type_alias 过滤的超集，过近似安全），使清除后名字
+             * 仍歧义（无解析变化）或清空（无物可解析）的情形不升级。
              */
             [[nodiscard]]
             auto purge_lifts_name_ambiguity(
-                const std::unordered_set<cg::db::SymId>& purged,
-                const std::function<
-                    bool(cg::db::SymId, cg::db::FileId, std::uint32_t)>&
-                    terminal_survives = nullptr) const -> bool
+                const CertainDeadSymbols& dead) const -> bool
             {
-                if (purged.empty())
+                if (dead.empty())
                 {
                     return false;
                 }
@@ -154,10 +380,10 @@ export namespace cg::graph
                     const Entry* survivor = nullptr;
                     for (const Entry& e : bucket)
                     {
-                        const bool dead = purged.contains(e.id);
-                        touches = touches || dead;
+                        const bool is_dead = dead.contains(e.id);
+                        touches = touches || is_dead;
                         ++pre_any;
-                        if (!dead)
+                        if (!is_dead)
                         {
                             ++post_any;
                             survivor = &e;
@@ -167,14 +393,14 @@ export namespace cg::graph
                             continue;
                         }
                         ++pre_fn;
-                        if (!dead)
+                        if (!is_dead)
                         {
                             ++post_fn;
                         }
                         if ((e.flags & cg::db::sym_flags::is_template) != 0)
                         {
                             ++pre_fn_tpl;
-                            if (!dead)
+                            if (!is_dead)
                             {
                                 ++post_fn_tpl;
                             }
@@ -190,13 +416,9 @@ export namespace cg::graph
                             || (post_fn >= 2 && pre_fn_tpl >= 2
                                 && post_fn_tpl == 1)))
                     {
-                        const bool genuine = terminal_lift_genuine(
-                            terminal_survives,
-                            bucket,
-                            purged);
                         trace_purge_bucket(
                             trace_purge,
-                            genuine ? "HIT-fn" : "HIT-fn-VETOED",
+                            "HIT-fn",
                             name,
                             pre_fn,
                             post_fn,
@@ -205,21 +427,13 @@ export namespace cg::graph
                             pre_any,
                             post_any,
                             survivor != nullptr ? *survivor : Entry{});
-                        if (genuine)
-                        {
-                            return true;
-                        }
-                        continue;
+                        return true;
                     }
                     if (pre_any >= 2 && post_any == 1)
                     {
-                        const bool genuine = terminal_lift_genuine(
-                            terminal_survives,
-                            bucket,
-                            purged);
                         trace_purge_bucket(
                             trace_purge,
-                            genuine ? "HIT-any" : "HIT-any-VETOED",
+                            "HIT-any",
                             name,
                             pre_fn,
                             post_fn,
@@ -228,11 +442,7 @@ export namespace cg::graph
                             pre_any,
                             post_any,
                             survivor != nullptr ? *survivor : Entry{});
-                        if (genuine)
-                        {
-                            return true;
-                        }
-                        continue;
+                        return true;
                     }
                 }
                 if (trace_purge)
@@ -244,7 +454,7 @@ export namespace cg::graph
                             "PURGE LIFT miss touched_buckets={} "
                             "purged={}",
                             touched_buckets,
-                            purged.size());
+                            dead.size());
                     }
                     catch (...)
                     {
@@ -596,38 +806,6 @@ export namespace cg::graph
                 catch (...)
                 {
                 }
-            }
-
-            /**
-             * @brief 终态复核闸（假触发否决）：桶内被清成员在终态是否
-             *        有真死亡者。
-             *
-             * @internal 瞬态 doomed 集把桶清到单候选只是升级的必要条件；
-             *           桶若在本批终态（新提取并集 ∪ 重写集内未变文件的
-             *           完整重建）原样回来，升级要抢救的「新可解析调用
-             *           点」不存在。回调缺席（空函数）= 复核关闭。
-             */
-            [[nodiscard]]
-            static auto terminal_lift_genuine(
-                const std::function<
-                    bool(cg::db::SymId, cg::db::FileId, std::uint32_t)>&
-                                                         terminal_survives,
-                const std::vector<Entry>&                bucket,
-                const std::unordered_set<cg::db::SymId>& purged) -> bool
-            {
-                if (terminal_survives == nullptr)
-                {
-                    return true;
-                }
-                for (const Entry& e : bucket)
-                {
-                    if (purged.contains(e.id)
-                        && !terminal_survives(e.id, e.file_id, e.flags))
-                    {
-                        return true; // 有真死亡成员：桶真会缩小
-                    }
-                }
-                return false;
             }
         };
 

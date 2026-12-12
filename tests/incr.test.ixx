@@ -3384,6 +3384,226 @@ namespace
             });
     }
 
+    /**
+     * @brief 出局翻译单元的真死类继承了只在第二遍才解析的读者发射的活基类。
+     *
+     * @internal 离开编译数据库的翻译单元 x.cpp 定义了继承自 hdr.h::B 的类 D，
+     *           同批只改看不到 B 的 b.cpp，看得到 B 的 a.cpp 要等第二遍才解
+     *           析；对账不得因 hdr.h 顺着前向闭包进入重写集就把活基类 B 误
+     *           判死亡并放进删除名单，否则提交段删行后给 a.cpp 落票会触发外
+     *           键约束失败。
+     */
+    void equiv_leaving_tu_base_emitted_in_pass2(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "leaving-tu-pass2-base"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "hdr.h",
+            "#ifndef HDR_H\n"
+            "#define HDR_H\n"
+            "inline int shared(int x) { return x + 2; }\n"
+            "#ifdef WITH_B\n"
+            "class B\n"
+            "{\n"
+            "public:\n"
+            "    int f() const { return 7; }\n"
+            "};\n"
+            "#endif\n"
+            "#endif\n");
+        write_file(
+            tree / "a.cpp",
+            "#define WITH_B 1\n"
+            "#include \"hdr.h\"\n"
+            "B g_b;\n"
+            "int use_a() { return g_b.f() + shared(1); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"hdr.h\"\n"
+            "int use_b() { return shared(20); }\n");
+        write_file(
+            tree / "x.cpp",
+            "#define WITH_B 1\n"
+            "#include \"hdr.h\"\n"
+            "class D : public B\n"
+            "{\n"
+            "public:\n"
+            "    int g() const { return f() + 1; }\n"
+            "};\n"
+            "int use_x()\n"
+            "{\n"
+            "    D d;\n"
+            "    return d.g() + shared(1);\n"
+            "}\n");
+        const fs::path cdb = tree / "compile_commands.json";
+        write_file(
+            cdb,
+            "[\n"
+            "  {\"directory\": \".\", \"file\": \"a.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c a.cpp -o a.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"b.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c b.cpp -o b.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"x.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c x.cpp -o x.o\"}\n]");
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "leaving-tu-pass2-base baseline indexes full and clean");
+        cg::test::check(
+            r,
+            vote_corpus_has_symbol(db_inc, tree, "record||B|<tree>")
+                && vote_corpus_has_symbol(db_inc, tree, "record||D|<tree>"),
+            "leaving-tu-pass2-base baseline holds both B and D");
+        check_no_zero_vote_rows(r, db_inc);
+
+        // 让 x.cpp 离开编译数据库（D 真死），同批只改看不到 B 的 b.cpp，
+        // 看得到 B 的 a.cpp 留到第二遍解析。
+        write_file(cdb, drop_db_entry(read_file(cdb), "x.cpp"));
+        append_file(tree / "b.cpp", "\nint use_b2() { return shared(21); }\n");
+        cg::graph::IndexSummary second;
+        try
+        {
+            second = index_tree(tree, db_inc);
+        }
+        catch (const std::exception& e)
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "leaving-tu-pass2-base incremental run threw: {}",
+                    e.what()));
+            return;
+        }
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0,
+            "leaving-tu-pass2-base incremental run succeeds without FK error");
+        cg::test::check(
+            r,
+            vote_corpus_has_symbol(db_inc, tree, "record||B|<tree>")
+                && !vote_corpus_has_symbol(db_inc, tree, "record||D|<tree>"),
+            "leaving-tu-pass2-base keeps live base B and removes dead D");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference(r, base, tree, db_inc, "leaving-tu-pass2-base");
+    }
+
+    /**
+     * @brief 多条目主文件里真死的类继承了另一条条目独有的活基类。
+     *
+     * @internal 同一主文件按带宏与不带宏两套编译参数各建一条编译条目；删
+     *           掉派生类 DeadDerived 后，另一条不带宏的条目看不到活基类
+     *           LiveBase，对账必须按该主文件全部成功条目的并集判定，不得
+     *           按单条条目比对把活基类误判死亡并放进删除名单，否则提交段
+     *           删行后给带宏条目落票会触发外键约束失败。
+     */
+    void equiv_multi_entry_dead_derived_live_base(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "multi-entry-live-base"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "main.cpp",
+            "#ifdef WITH_MACRO\n"
+            "struct LiveBase\n"
+            "{\n"
+            "    int live_member() const { return 1; }\n"
+            "};\n"
+            "struct DeadDerived : LiveBase\n"
+            "{\n"
+            "    int dead_member() const { return 2; }\n"
+            "};\n"
+            "#endif\n\n"
+            "int main()\n"
+            "{\n"
+            "#ifdef WITH_MACRO\n"
+            "    DeadDerived d;\n"
+            "    return d.live_member() + d.dead_member();\n"
+            "#else\n"
+            "    return 0;\n"
+            "#endif\n"
+            "}\n");
+        write_file(
+            tree / "compile_commands.json",
+            "[\n"
+            "  {\"directory\": \".\", \"file\": \"main.cpp\", \"command\": "
+            "\"c++ -std=c++23 -DWITH_MACRO -c main.cpp -o main_macro.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"main.cpp\", \"command\": "
+            "\"c++ -std=c++23 -c main.cpp -o main_plain.o\"}\n]");
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "multi-entry-live-base baseline indexes full and clean");
+        cg::test::check(
+            r,
+            vote_corpus_has_symbol(db_inc, tree, "record||LiveBase|<tree>")
+                && vote_corpus_has_symbol(
+                    db_inc,
+                    tree,
+                    "record||DeadDerived|<tree>"),
+            "multi-entry-live-base baseline holds both LiveBase and "
+            "DeadDerived");
+        check_no_zero_vote_rows(r, db_inc);
+
+        // 删掉 DeadDerived，保留只在带宏条目可见的 LiveBase。
+        write_file(
+            tree / "main.cpp",
+            "#ifdef WITH_MACRO\n"
+            "struct LiveBase\n"
+            "{\n"
+            "    int live_member() const { return 1; }\n"
+            "};\n"
+            "#endif\n\n"
+            "int main()\n"
+            "{\n"
+            "#ifdef WITH_MACRO\n"
+            "    LiveBase b;\n"
+            "    return b.live_member();\n"
+            "#else\n"
+            "    return 0;\n"
+            "#endif\n"
+            "}\n");
+        cg::graph::IndexSummary second;
+        try
+        {
+            second = index_tree(tree, db_inc);
+        }
+        catch (const std::exception& e)
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "multi-entry-live-base incremental run threw: {}",
+                    e.what()));
+            return;
+        }
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0,
+            "multi-entry-live-base incremental run succeeds without FK error");
+        cg::test::check(
+            r,
+            vote_corpus_has_symbol(db_inc, tree, "record||LiveBase|<tree>")
+                && !vote_corpus_has_symbol(
+                    db_inc,
+                    tree,
+                    "record||DeadDerived|<tree>"),
+            "multi-entry-live-base keeps LiveBase and removes DeadDerived");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference(r, base, tree, db_inc, "multi-entry-live-base");
+    }
+
     // 同样的清除但死类完全内联在头文件里：类的方法符号于是属于
     // 非 main 文件，其陈旧只能经存储层的头文件
     // 重写覆盖清除进入运行——歧义探针过去
@@ -4188,6 +4408,12 @@ namespace
     const cg::test::Registrar reg_recontruedeath{
         "incr.equiv.emitter_leaving_true_death",
         &equiv_emitter_leaving_true_death};
+    const cg::test::Registrar reg_leavingbasepass2{
+        "incr.equiv.leaving_tu_base_emitted_in_pass2",
+        &equiv_leaving_tu_base_emitted_in_pass2};
+    const cg::test::Registrar reg_multientrylivebase{
+        "incr.equiv.multi_entry_dead_derived_live_base",
+        &equiv_multi_entry_dead_derived_live_base};
     const cg::test::Registrar reg_specanchor{
         "incr.equiv.specializes_anchor_instance_rows",
         &equiv_specializes_anchor_instance_rows};

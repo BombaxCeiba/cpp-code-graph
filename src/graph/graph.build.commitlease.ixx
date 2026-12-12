@@ -14,6 +14,7 @@ import cg.util;
 import cg.util.cstd;
 import cg.db;
 import cg.graph.waveflush;
+import cg.graph.symledger;
 import cg.graph.build.model;
 import cg.graph.build.files;
 import cg.graph.build.digest;
@@ -369,53 +370,15 @@ export namespace cg::graph
                     st.fid_of);
                 ++sum.stale; // 复核触发的重解析计入观感口径
             }
-            // 重跑可能翻转成败：按最新结果重算存活判定（见函数说明）。
-            ok_entries.clear();
-            failed_entries.clear();
-            for (std::size_t i = 0; i < jobs.size(); ++i)
-            {
-                if (jobs[i].fid == 0)
-                {
-                    continue;
-                }
-                if (results[i].failure.empty())
-                {
-                    ok_entries.insert(jobs[i].fid);
-                }
-                else
-                {
-                    failed_entries.insert(jobs[i].fid);
-                }
-            }
-            for (std::size_t i = 0; i < plans.size(); ++i)
-            {
-                const MainPlan& p = plans[i];
-                if (dedup.at(std::pair{p.cmd->file, p.digest}) != i
-                    || p.fid == 0 || p.parse)
-                {
-                    continue; // 重复条目 / 无行 / 已由 job 统计
-                }
-                if (p.missing || p.failure_skip != nullptr)
-                {
-                    failed_entries.insert(p.fid);
-                }
-                else
-                {
-                    ok_entries.insert(p.fid); // 历史 Ok，本次 fresh
-                }
-            }
-            std::unordered_set<cg::db::FileId> still_all_failed;
-            for (const cg::db::FileId fid : failed_entries)
-            {
-                if (!ok_entries.contains(fid))
-                {
-                    still_all_failed.insert(fid);
-                }
-            }
+            // 重跑可能翻转成败：复用幸存者层统计最新成败（见函数说明）。
+            SurvivorSets latest =
+                collect_survivors_(plans, dedup, jobs, results);
+            ok_entries = std::move(latest.ok_entries);
+            failed_entries = std::move(latest.failed_entries);
             for (auto it = all_failed_fids.begin();
                  it != all_failed_fids.end();)
             {
-                if (still_all_failed.contains(*it))
+                if (latest.all_failed_fids.contains(*it))
                 {
                     ++it;
                     continue;
@@ -430,18 +393,54 @@ export namespace cg::graph
         }
 
         /**
-         * @brief 装配统一消费视图与选票集，预演重写面的末日与退休。
+         * @brief 按最终解析结果运行统一判死对账，装配统一消费视图与选票集，
+         *        并预演重写面的暂退集退休。
          *
-         * @internal 归零仲裁候选的正确性：行从创建起至少有一票，"从有
-         *           票变零票"必经一次撤票，故归零集是撤票触及集的子
-         *           集。重写面的末日级联与 sym_index 退休在此收口（后
-         *           续阶段 A 的复活机制从 retired_ 抹除重跑成功槽）。
+         * @internal 必须在 verify_freshness_and_rerun_ 之后、搬空 results 之
+         *           前运行：若提交前复核触发了重跑（含波式模式整批重解析），
+         *           确死集、名字桶警报与三锚删除名单都基于最终成败与提取结果
+         *           计算，避免过时删除名单把刚刚写回的活行删掉。归零仲裁候选
+         *           的正确性：行从创建起至少有一票，"从有票变零票"必经一次撤
+         *           票，故归零集是撤票触及集的子集。重写面的暂退集级联与
+         *           sym_index 退休在此收口（后续阶段 A 的复活机制从 retired_
+         *           抹除重跑成功槽）。
          */
         auto build_tu_views_(CommitState& st, IndexSummary& sum) -> BatchViews
         {
             std::vector<StaleTu>&  jobs = st.jobs;
             std::vector<TuResult>& results = st.results;
             BatchViews             out;
+
+            const detail::CertainDeadSymbols certain_dead =
+                reconcile_certain_dead_(
+                    jobs,
+                    results,
+                    st.fid_of,
+                    st.erased,
+                    st.all_failed_fids,
+                    st.retirements);
+            out.name_lift_escalation =
+                syms_.sym_index_.purge_lifts_name_ambiguity(certain_dead);
+            out.dead_symbol_rows = escalate_name_buckets_(certain_dead);
+            if (const auto v = cg::util::cstd::get_env("CCG_DEBUG_PURGE");
+                v.has_value())
+            {
+                try
+                {
+                    std::println(
+                        std::cerr,
+                        "PURGE lifted_ambiguity={} -> analysis escalation "
+                        "(full-site dispatch resolve) existing_files={} "
+                        "reached={}",
+                        out.name_lift_escalation,
+                        st.existing_files.size(),
+                        st.reached.size());
+                }
+                catch (...)
+                {
+                }
+            }
+
             if (!fb_.fb_active_)
             {
                 for (std::size_t i = 0; i < jobs.size(); ++i)
@@ -514,17 +513,14 @@ export namespace cg::graph
             }
 
             out.rewrite = st.reached;
-            std::unordered_set<cg::db::SymId>& doomed = st.doomed;
+            detail::ProvisionalRetireSymbols provisional;
+            provisional.insert_all(certain_dead);
             for (const cg::db::FileId f : out.rewrite)
             {
-                doom_symbols_of_file_(doomed, f);
+                provisional.insert_file_symbols(store_, f);
             }
-            detail::cascade_doomed_children(
-                store_,
-                doomed,
-                std::vector<cg::db::SymId>{doomed.begin(), doomed.end()});
-            syms_.sym_index_.retire(
-                std::vector<cg::db::SymId>{doomed.begin(), doomed.end()});
+            provisional.cascade_children(store_);
+            syms_.sym_index_.retire(provisional);
             return out;
         }
 

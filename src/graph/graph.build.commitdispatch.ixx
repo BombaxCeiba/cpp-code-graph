@@ -268,7 +268,7 @@ export namespace cg::graph
                     incr_.incr_doomed_names_);
                 // 名字桶警报的升级腿同样跨批传递：收敛批的
                 // dispatch_commit 读到即升级并消费清除。
-                if (st.name_lift_escalation)
+                if (views.name_lift_escalation)
                 {
                     store_.set_meta("dispatch_name_escalation", "1");
                 }
@@ -290,7 +290,7 @@ export namespace cg::graph
                      .prev_callees = &incr_.incr_prev_callees_,
                      .doomed_keys = &incr_.incr_doomed_keys_,
                      .doomed_names = &incr_.incr_doomed_names_,
-                     .name_escalation = st.name_lift_escalation});
+                     .name_escalation = views.name_lift_escalation});
                 sum.dispatch_stale_files = 0;
             }
         }

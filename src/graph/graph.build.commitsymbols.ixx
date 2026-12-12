@@ -439,9 +439,9 @@ export namespace cg::graph
                     kept_emitted_files == 1 ? "" : "s");
             }
 
-            if (!st.dead_symbol_rows.empty())
+            if (!views.dead_symbol_rows.empty())
             {
-                store_.erase_symbols(st.dead_symbol_rows);
+                store_.erase_symbols(views.dead_symbol_rows);
             }
         }
 
@@ -463,19 +463,13 @@ export namespace cg::graph
         {
             std::vector<MainPlan>& plans = st.plans;
             const std::map<std::pair<std::string, std::string>, std::size_t>&
-                                                dedup = st.dedup;
-            const std::vector<cg::db::FileRow>& existing_files =
-                st.existing_files;
+                                       dedup = st.dedup;
             const cg::util::StringSet& main_paths = st.main_paths;
             const std::vector<cg::db::FingerprintRow>& fp_writes = st.fp_writes;
             const std::unordered_map<
                 cg::db::FileId,
                 std::vector<cg::db::FingerprintRow>>& fp_by_file =
                 st.fp_by_file;
-            const std::unordered_map<
-                cg::db::FileId,
-                std::vector<cg::db::FailureRow>>& fail_by_file =
-                st.fail_by_file;
             std::unordered_set<cg::db::SymId>& retracted_votes =
                 views.retracted_votes;
             for (std::size_t i = 0; i < plans.size(); ++i)
@@ -517,68 +511,20 @@ export namespace cg::graph
                 }
             }
 
+            // 直接消费计划层算好的退役清单（与对账共用同一份清单）。
+            for (const auto& [fid, digest] :
+                 st.retirements.retired_fingerprints)
             {
-                std::unordered_set<cg::db::FileId> main_fids;
-                std::unordered_map<cg::db::FileId, std::vector<std::string>>
-                    live_digests;
-                for (std::size_t i = 0; i < plans.size(); ++i)
-                {
-                    const MainPlan& p = plans[i];
-                    if (dedup.at(std::pair{p.cmd->file, p.digest}) != i)
-                    {
-                        continue;
-                    }
-                    const cg::db::FileId fid =
-                        p.fid != 0 ? p.fid : file_id_of_(reg, st, p.cmd->file);
-                    main_fids.insert(fid);
-                    if (!p.missing)
-                    {
-                        live_digests[fid].push_back(p.digest);
-                    }
-                }
-                for (const cg::db::FileRow& fr : existing_files)
-                {
-                    if (!main_fids.contains(fr.id))
-                    {
-                        live_digests[fr.id].emplace_back("");
-                    }
-                }
-                for (const auto& [fid, rows] : fp_by_file)
-                {
-                    const auto keep = live_digests.find(fid);
-                    for (const cg::db::FingerprintRow& fp : rows)
-                    {
-                        if (keep == live_digests.end()
-                            || std::ranges::find(keep->second, fp.cmd_digest)
-                                   == keep->second.end())
-                        {
-                            store_.erase_fingerprint(fid, fp.cmd_digest);
-                            // 条目退役：命令摘要不再存在的条目整撤其
-                            // 贡献票（与指纹同寿命），受影响符号进归
-                            // 零仲裁候选。
-                            retract_votes_into_(
-                                store_.retract_entry_contributions(
-                                    fid,
-                                    fp.cmd_digest),
-                                retracted_votes);
-                        }
-                    }
-                }
-                for (const auto& [fid, rows] : fail_by_file)
-                {
-                    const auto keep = live_digests.find(fid);
-                    for (const cg::db::FailureRow& failure : rows)
-                    {
-                        if (keep == live_digests.end()
-                            || std::ranges::find(
-                                   keep->second,
-                                   failure.cmd_digest)
-                                   == keep->second.end())
-                        {
-                            store_.erase_failure(fid, failure.cmd_digest);
-                        }
-                    }
-                }
+                store_.erase_fingerprint(fid, digest);
+                // 条目退役：命令摘要不再存在的条目整撤其贡献票（与指纹同
+                // 寿命），受影响符号进归零仲裁候选。
+                retract_votes_into_(
+                    store_.retract_entry_contributions(fid, digest),
+                    retracted_votes);
+            }
+            for (const auto& [fid, digest] : st.retirements.retired_failures)
+            {
+                store_.erase_failure(fid, digest);
             }
         }
 

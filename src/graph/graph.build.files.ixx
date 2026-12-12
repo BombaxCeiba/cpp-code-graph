@@ -2,8 +2,8 @@
  * @module cg.graph.build.files
  *
  * @brief 文件系统与路径身份：stat 与内容哈希、根内判定、同文件拼写
- *        判定、折叠重复的治愈、末日子项级联、路径拼写教学、只读与写
- *        侧的路径身份查找、import 反向图接边、干跑模拟的身份发放。
+ *        判定、折叠重复的治愈、路径拼写教学、只读与写侧的路径身份查找、
+ *        import 反向图接边、干跑模拟的身份发放。
  *
  * @internal cg.graph.build 再导出本单元，细节命名空间的
  *           名字对导入方照旧可见。
@@ -188,40 +188,6 @@ export namespace cg::graph
             }
             tx.commit();
             return healed_affected;
-        }
-
-        /**
-         * @brief 把符号末日集向子成员级联至不动点。
-         *
-         * @return 本次新并入 doomed 的 id（覆盖末日的 grown 增量即用此
-         *         返回值）。
-         *
-         * @internal 增量驱动：首轮以调用方给入的全部 id 起查，其后每轮只
-         * 把上一轮新并入者交给 child_symbols，直到一轮无新增——每个 id
-         * 恰好进一次查询，不再有不动点确认轮的全量重查。级联期间库对本
-         * 进程不变，增量闭包与逐轮全量展开严格同集。
-         */
-        inline auto cascade_doomed_children(
-            cg::db::GraphStore&                store,
-            std::unordered_set<cg::db::SymId>& doomed,
-            std::vector<cg::db::SymId> frontier) -> std::vector<cg::db::SymId>
-        {
-            std::vector<cg::db::SymId> new_kids;
-            while (!frontier.empty())
-            {
-                const std::vector<cg::db::SymId> kids =
-                    cg::db::child_symbols(store, frontier);
-                frontier.clear();
-                for (const cg::db::SymId id : kids)
-                {
-                    if (doomed.insert(id).second)
-                    {
-                        frontier.push_back(id);
-                        new_kids.push_back(id);
-                    }
-                }
-            }
-            return new_kids;
         }
 
         /**
