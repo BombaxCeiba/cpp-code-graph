@@ -491,7 +491,7 @@ export namespace cg::extract
             // 不承载定位。
             probe.line = 1;
             probe.col = 1;
-            probe.param_types = cg::clang::arg_type_spellings(def);
+            probe.sig_hash = sig_hash_of(cg::clang::arg_type_skeletons(def));
             probe.const_method = cg::clang::is_const_method(def);
             EdgeRec e;
             e.src_key = make_unique_key(probe);

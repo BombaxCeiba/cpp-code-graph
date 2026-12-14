@@ -304,7 +304,7 @@ export namespace cg::analysis
             -> std::string
         {
             const std::vector<std::string> params =
-                cg::clang::arg_type_spellings(c);
+                cg::clang::arg_type_skeletons(c);
             return make_function_key(
                 function_kind_of(c),
                 scope_of(c),

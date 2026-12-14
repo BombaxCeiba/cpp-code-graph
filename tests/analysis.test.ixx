@@ -5581,6 +5581,76 @@ auto write_snapshot_file(
     return {file.path, file.req};
 }
 
+namespace
+{
+
+    /**
+     * @brief 找到指定文件在库内的首条指纹记录并执行改写回调。
+     */
+    template <typename Fn>
+    [[nodiscard]]
+    auto update_first_fingerprint(
+        cg::db::GraphStore& store,
+        cg::db::FileId      file_id,
+        Fn&&                fn) -> bool
+    {
+        for (const cg::db::FingerprintRow& fp : cg::db::all_fingerprints(store))
+        {
+            if (fp.file_id == file_id)
+            {
+                fn(fp);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 改写指定文件在库内首条指纹记录的命令摘要以触发快照指纹键变化。
+     *
+     * @param store   待改写指纹表的图数据库句柄。
+     * @param file_id 要触发指纹键变化的目标文件编号。
+     * @return 找到并改写成功返回真；库内无该文件指纹行返回假。
+     */
+    [[nodiscard]]
+    auto mutate_fingerprint_digest(
+        cg::db::GraphStore& store,
+        cg::db::FileId      file_id) -> bool
+    {
+        return update_first_fingerprint(
+            store,
+            file_id,
+            [&](const cg::db::FingerprintRow& fp)
+            {
+                store.erase_fingerprint(fp.file_id, fp.cmd_digest);
+                cg::db::FingerprintRow mutated = fp;
+                mutated.cmd_digest += "#changed";
+                store.set_fingerprint(mutated);
+            });
+    }
+
+    /**
+     * @brief 仅递增指定文件首条指纹记录的修改时间与大小（保持键不变）。
+     */
+    [[nodiscard]]
+    auto touch_fingerprint_meta(
+        cg::db::GraphStore& store,
+        cg::db::FileId      file_id) -> bool
+    {
+        return update_first_fingerprint(
+            store,
+            file_id,
+            [&](const cg::db::FingerprintRow& fp)
+            {
+                cg::db::FingerprintRow mutated = fp;
+                mutated.mtime_ns += 1;
+                mutated.size += 1;
+                store.set_fingerprint(mutated);
+            });
+    }
+
+} // namespace
+
 void snapshot_roundtrip_equivalence(R& r)
 {
     db::GraphStore                store{":memory:"};
@@ -5713,22 +5783,35 @@ void snapshot_roundtrip_equivalence(R& r)
         std::filesystem::remove(snap_path_b, ec2);
     }
 
-    // 路径二：指纹脏批（改一条指纹 mtime → 该文件槽整槽重建；行内容
-    // 未变，终态仍与基准逐项相等）。
+    // 路径二前先验：只改指纹的 mtime_ns 与 size（键不变）→ 快照命中、报的
+    // 脏文件为零、重建的槽为零。
     const cg::db::FileId touched = files.front().id;
-    bool                 fp_touched = false;
-    for (const cg::db::FingerprintRow& fp : cg::db::all_fingerprints(store))
+    cg::test::check(
+        r,
+        touch_fingerprint_meta(store, touched),
+        "mutated mtime_ns and size on one fingerprint row");
     {
-        if (fp.file_id == touched)
-        {
-            cg::db::FingerprintRow mutated = fp;
-            mutated.mtime_ns += 1;
-            store.set_fingerprint(mutated);
-            fp_touched = true;
-            break;
-        }
+        cg::analysis::IncrementalPlan plan_touch;
+        plan_touch.active = true;
+        plan_touch.dirty_files = &no_dirty;
+        plan_touch.snap_request = &req;
+        const cg::analysis::PropagationState state_touch =
+            cg::analysis::run(store, oracle, nullptr, &plan_touch);
+        cg::test::check(
+            r,
+            plan_touch.snap_hit && plan_touch.snap_dirty_files == 0
+                && plan_touch.snap_rebuilt_slots == 0 && state_touch.incremental
+                && !plan_touch.degraded,
+            "mutating mtime_ns and size alone yields zero dirty files and zero "
+            "rebuilt slots");
     }
-    cg::test::check(r, fp_touched, "touched one fingerprint row");
+
+    // 路径二：指纹键脏批（改一条指纹的 cmd_digest → 该文件槽整槽重建；
+    // 行内容未变，终态仍与基准逐项相等）。
+    cg::test::check(
+        r,
+        mutate_fingerprint_digest(store, touched),
+        "changed cmd_digest on one fingerprint row");
     cg::analysis::snap::SnapshotData dump_c;
     cg::analysis::IncrementalPlan    plan_c;
     plan_c.active = true;
@@ -6074,21 +6157,12 @@ void cast_claim_incremental_equivalence(R& r)
     {
         return;
     }
-    // 脏批：上游 TU 指纹前移（模拟 b.cpp 编辑——行内容未变，闭包卷入面
-    // 与真实编辑一致：种子是"行/owner 在脏文件的槽"，与行内容无关）。
-    bool upstream_touched = false;
-    for (const cg::db::FingerprintRow& fp : cg::db::all_fingerprints(store))
-    {
-        if (fp.file_id == *upstream_tu)
-        {
-            cg::db::FingerprintRow mutated = fp;
-            mutated.mtime_ns += 1;
-            store.set_fingerprint(mutated);
-            upstream_touched = true;
-            break;
-        }
-    }
-    cg::test::check(r, upstream_touched, "upstream fingerprint row touched");
+    // 脏批：上游 TU 指纹命令摘要变更（模拟 b.cpp 编辑——行内容未变，闭包
+    // 卷入面与真实编辑一致：种子是"行/owner 在脏文件的槽"，与行内容无关）。
+    cg::test::check(
+        r,
+        mutate_fingerprint_digest(store, *upstream_tu),
+        "upstream fingerprint row cmd_digest changed");
     std::unordered_set<cg::db::FileId> upstream_dirty{*upstream_tu};
     cg::analysis::IncrementalPlan      plan_b;
     plan_b.active = true;
@@ -6202,8 +6276,54 @@ auto snapshot_format_sample() -> cg::analysis::snap::SnapshotData
 }
 
 /**
- * @brief 快照格式层的往返与写侧自检：第三版格式的记录原样映射，写侧
- *        对不合法的数据拒绝序列化。
+ * @brief 用指定字节模式覆写当前栈帧，防止优化消除栈上写入。
+ *
+ * @internal 经 volatile 字节逐位填满再异或读出，两个编译器下都保留栈上
+ *           字节模式；供快照序列化栈污染一致性用例调用。
+ */
+[[nodiscard]]
+auto scribble_stack_frame(std::uint8_t fill) -> std::uint8_t
+{
+    volatile std::uint8_t buf[2048];
+    for (std::size_t i = 0; i < sizeof(buf); ++i)
+    {
+        buf[i] = fill;
+    }
+    std::uint8_t acc = 0;
+    for (std::size_t i = 0; i < sizeof(buf); i += 64)
+    {
+        acc = static_cast<std::uint8_t>(acc ^ buf[i]);
+    }
+    return acc;
+}
+
+/**
+ * @brief 在指定栈污染字节模式下调用快照序列化。
+ *
+ * @internal 先经 volatile 函数指针执行栈帧覆写（阻止内联并让紧随其后的
+ *           同深度调用复用这片栈空间），再经 volatile 函数指针调用
+ *           serialize。
+ */
+[[nodiscard]]
+auto serialize_with_stack_fill(
+    const cg::analysis::snap::SnapshotData& data,
+    std::string_view                        identity,
+    std::uint8_t                            fill) -> std::string
+{
+    using ScribbleFn = std::uint8_t (*)(std::uint8_t);
+    using SerializeFn = std::string (*)(
+        const cg::analysis::snap::SnapshotData&,
+        std::string_view);
+    const volatile ScribbleFn   scribble = &scribble_stack_frame;
+    const volatile SerializeFn  run_serialize = &cg::analysis::snap::serialize;
+    const volatile std::uint8_t guard = scribble(fill);
+    (void)guard;
+    return run_serialize(data, identity);
+}
+
+/**
+ * @brief 快照格式层的往返与写侧自检：第四版格式的记录原样映射，两种不同
+ *        栈污染下写出的快照字节完全相同，写侧对不合法的数据拒绝序列化。
  *
  * @internal 身份串与哈希按库里记的写法造：哈希 = 带种子 xxh3（种子取自
  *           当前程序身份串），字节数 = 文件长度。
@@ -6229,6 +6349,19 @@ void snapshot_format_roundtrip(R& r)
     std::string         miss;
     const std::uint32_t slots_ver =
         static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
+    // 两种不同栈污染模式（0xAA 与 0x55）下两次序列化必须逐字节相等，
+    // 防止记录填充字节把栈上残留带进快照文件。
+    {
+        const std::string identity = snap::program_identity(slots_ver);
+        const std::string bytes_aa =
+            serialize_with_stack_fill(data, identity, std::uint8_t{0xAA});
+        const std::string bytes_55 =
+            serialize_with_stack_fill(data, identity, std::uint8_t{0x55});
+        cg::test::check(
+            r,
+            !bytes_aa.empty() && bytes_aa == bytes_55,
+            "snapshot bytes are identical under distinct stack fill patterns");
+    }
     auto restored =
         snap::SnapshotImage::open(file.req, slots_ver, data.fingerprints, miss);
     cg::test::check(
@@ -6304,9 +6437,9 @@ const cg::test::Registrar reg_snapshot_format{
     &snapshot_format_roundtrip};
 
 /**
- * @brief 快照格式层的指纹对称差与命令摘要去重：改动、新增、删除一条指
- *        纹各把对应文件报成脏；同一段命令摘要出现多次，文本段里只拼一
- *        次。
+ * @brief 快照格式层的指纹键对称差与命令摘要去重：只改修改时间或大小不报
+ *        脏；命令摘要变化、新增、删除一条指纹键各把对应文件报成脏；同一段
+ *        命令摘要出现多次，文本段里只拼一次。
  */
 void snapshot_format_fingerprints(R& r)
 {
@@ -6323,15 +6456,23 @@ void snapshot_format_fingerprints(R& r)
     std::string                 miss;
     const std::uint32_t         slots_ver =
         static_cast<std::uint32_t>(cg::analysis::analysis_slots_ver);
-    // 指纹对称差：改动一条/新增一条/删除一条。
+    // 只改 mtime_ns 与 size（键不变）：不报脏。
     std::vector<cg::db::FingerprintRow> mutated = data.fingerprints;
     mutated[0].mtime_ns += 1;
+    mutated[0].size += 1;
+    auto r_touch = snap::SnapshotImage::open(req, slots_ver, mutated, miss);
+    cg::test::check(
+        r,
+        r_touch.has_value() && r_touch->dirty_files().empty(),
+        "mutating mtime_ns and size alone yields zero dirty files");
+    // 指纹键对称差：改命令摘要/新增一条键/删除一条键。
+    mutated[0].cmd_digest = "d1-changed";
     auto r2 = snap::SnapshotImage::open(req, slots_ver, mutated, miss);
     cg::test::check(
         r,
         r2.has_value() && r2->dirty_files().size() == 1
             && r2->dirty_files().contains(3),
-        "changed fingerprint marks its file dirty");
+        "changed fingerprint cmd_digest marks its file dirty");
     mutated.push_back(
         {.file_id = 9, .mtime_ns = 1, .size = 1, .cmd_digest = "d9"});
     auto r3 = snap::SnapshotImage::open(req, slots_ver, mutated, miss);

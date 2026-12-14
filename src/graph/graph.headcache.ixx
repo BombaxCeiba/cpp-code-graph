@@ -156,6 +156,15 @@ export namespace cg::graph::headcache
                 u32(static_cast<std::uint32_t>(s.size()));
                 buf += s;
             }
+            /** @brief 编码长度前缀字符串数组。 */
+            void str_vec(std::span<const std::string> xs)
+            {
+                u32(static_cast<std::uint32_t>(xs.size()));
+                for (const std::string& x : xs)
+                {
+                    str(x);
+                }
+            }
         };
 
         /** @brief 载荷解码；越界一律返回无值（调用方按 miss 处理）。 */
@@ -241,15 +250,41 @@ export namespace cg::graph::headcache
                 pos += *n;
                 return s;
             }
+
+            /**
+             * @brief 读长度前缀字符串数组；条数超上限或任一条越界返回无值。
+             */
+            [[nodiscard]]
+            auto take_str_vec(std::uint32_t max_count)
+                -> std::optional<std::vector<std::string>>
+            {
+                const std::optional<std::uint32_t> count = take_u32();
+                if (!count || *count > max_count)
+                {
+                    bad = true;
+                    return std::nullopt;
+                }
+                std::vector<std::string> out;
+                out.reserve(*count);
+                for (std::uint32_t i = 0; i < *count; ++i)
+                {
+                    std::optional<std::string> item = take_str();
+                    if (!item)
+                    {
+                        return std::nullopt;
+                    }
+                    out.push_back(std::move(*item));
+                }
+                return out;
+            }
         };
 
         /** @brief 分区载荷格式版本（不匹配的行按 miss 丢弃）。
          *
-         * @internal v2：头部补编码归属文件路径（v1 缺它，载入侧的
-         * 「载荷文件名 vs 行 file_id 路径」一致性校验恒假——17,167 行
-         * 全部被静默丢弃、命中恒零，沙盒实测抓的实锤）。
+         * @internal v2：头部补编码归属文件路径；v4：符号记录补编码骨架签名
+         *           哈希 sig_hash，并把解码读序与编码写序逐字段对齐。
          */
-        inline constexpr std::uint8_t payload_format = 3;
+        inline constexpr std::uint8_t payload_format = 4;
 
         [[nodiscard]]
         inline auto encode_partition(
@@ -275,16 +310,9 @@ export namespace cg::graph::headcache
                 w.i32(static_cast<std::int32_t>(s.line));
                 w.i32(static_cast<std::int32_t>(s.col));
                 w.i32(static_cast<std::int32_t>(s.flags));
-                w.u32(static_cast<std::uint32_t>(s.param_types.size()));
-                for (const std::string& t : s.param_types)
-                {
-                    w.str(t);
-                }
-                w.u32(static_cast<std::uint32_t>(s.template_params.size()));
-                for (const std::string& t : s.template_params)
-                {
-                    w.str(t);
-                }
+                w.i64(s.sig_hash);
+                w.str_vec(s.param_types);
+                w.str_vec(s.template_params);
                 w.u8(s.const_method ? 1 : 0);
                 w.str(s.unique_key);
                 w.str(
@@ -374,15 +402,17 @@ export namespace cg::graph::headcache
                 const std::optional<std::int32_t> line = r.take_i32();
                 const std::optional<std::int32_t> col = r.take_i32();
                 const std::optional<std::int32_t> flags = r.take_i32();
-                const std::optional<std::uint32_t> np = r.take_u32();
-                const std::optional<std::uint32_t> nt = r.take_u32();
-                const std::optional<std::uint8_t>  cm = r.take_u8();
-                const std::optional<std::string>   unique_key = r.take_str();
-                const std::optional<std::string>   region = r.take_str();
+                const std::optional<std::int64_t> sig_hash = r.take_i64();
+                std::optional<std::vector<std::string>> params =
+                    r.take_str_vec(1u << 16);
+                std::optional<std::vector<std::string>> tpl_params =
+                    r.take_str_vec(1u << 16);
+                const std::optional<std::uint8_t> cm = r.take_u8();
+                std::optional<std::string>        unique_key = r.take_str();
+                std::optional<std::string>        region = r.take_str();
                 if (!kind || *kind > 9 || !name || !ns || !scope || !parent
-                    || !sfile || !line || !col || !flags || !np
-                    || *np > (1u << 16) || !nt || *nt > (1u << 16) || !cm
-                    || !unique_key || !region)
+                    || !sfile || !line || !col || !flags || !sig_hash || !params
+                    || !tpl_params || !cm || !unique_key || !region)
                 {
                     return std::nullopt;
                 }
@@ -395,33 +425,12 @@ export namespace cg::graph::headcache
                 s.line = static_cast<int>(*line);
                 s.col = static_cast<int>(*col);
                 s.flags = static_cast<std::uint32_t>(*flags);
+                s.sig_hash = *sig_hash;
+                s.param_types = std::move(*params);
+                s.template_params = std::move(*tpl_params);
                 s.const_method = *cm != 0;
                 s.unique_key = std::move(*unique_key);
                 out.partition.symbol_regions[si] = std::move(*region);
-                s.param_types.resize(*np);
-                for (std::string& t : s.param_types)
-                {
-                    if (const std::optional<std::string> v = r.take_str(); !v)
-                    {
-                        return std::nullopt;
-                    }
-                    else
-                    {
-                        t = std::move(*v);
-                    }
-                }
-                s.template_params.resize(*nt);
-                for (std::string& t : s.template_params)
-                {
-                    if (const std::optional<std::string> v = r.take_str(); !v)
-                    {
-                        return std::nullopt;
-                    }
-                    else
-                    {
-                        t = std::move(*v);
-                    }
-                }
             }
             const std::optional<std::uint32_t> nedge = r.take_u32();
             if (!nedge || *nedge > (1u << 26))

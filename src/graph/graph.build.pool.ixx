@@ -144,6 +144,9 @@ export namespace cg::graph
             detail::WaveFlush::FlushLedgerTu& lt,
             const detail::PathLookup&         fid_of)
         {
+            const bool tu_is_cxx =
+                lt.cmd != nullptr
+                && cg::clang::is_cxx_command(lt.cmd->file, lt.cmd->argv);
             std::unordered_map<std::size_t, std::pair<std::size_t, std::string>>
                 last_upd;
             {
@@ -190,12 +193,17 @@ export namespace cg::graph
                     }
                 }
             }
-            // 第二遍（搬移）：末次载荷进槽。
+            // 第二遍（搬移）：载荷进槽；已有来自 C++ 的载荷时，C 翻译单元
+            // 不覆写，保持显示拼写与编译数据库顺序无关。
             for (auto& [slot_idx, upd] : last_upd)
             {
                 detail::WaveFlush::FlushSymSlot& slot = fb_.fb_syms_[slot_idx];
-                slot.rec = std::move(ex.symbols[upd.first]);
-                slot.parent_key = std::move(upd.second);
+                if (tu_is_cxx || !slot.from_cxx)
+                {
+                    slot.rec = std::move(ex.symbols[upd.first]);
+                    slot.parent_key = std::move(upd.second);
+                    slot.from_cxx = tu_is_cxx;
+                }
             }
             std::ranges::sort(lt.keep_keys);
             lt.keep_keys.erase(

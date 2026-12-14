@@ -12,8 +12,10 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.clang;
+import cg.extract;
 import cg.db;
 import cg.graph;
+import cg.graph.headcache;
 import cg.test.harness;
 
 namespace
@@ -3252,14 +3254,26 @@ namespace
         "graph.name-lift-parse-scope-closed",
         &name_lift_parse_scope_closed};
 
+    /** @brief 按指定编译器与标准开关拼装 compile_commands 条目 JSON 文本。 */
+    [[nodiscard]]
+    auto lang_cdb_item(
+        const std::string& root,
+        const std::string& file,
+        std::string_view   compiler,
+        std::string_view   std_flag) -> std::string
+    {
+        return "{\"directory\":" + q(root) + ",\"file\":" + q(file)
+               + ",\"arguments\":[\"" + std::string{compiler} + "\",\"-I\","
+               + q(root) + ",\"" + std::string{std_flag} + "\",\"-c\","
+               + q(file) + "]}";
+    }
+
     /// compile_commands 条目的 JSON 文本（clang++ 直调形态，无附加旗标）。
     [[nodiscard]]
     auto plain_cdb_item(const std::string& root, const std::string& file)
         -> std::string
     {
-        return "{\"directory\":" + q(root) + ",\"file\":" + q(file)
-               + ",\"arguments\":[\"clang++\",\"-I\"," + q(root)
-               + ",\"-std=c++20\",\"-c\"," + q(file) + "]}";
+        return lang_cdb_item(root, file, "clang++", "-std=c++20");
     }
 
     /// compile_commands 条目的 JSON 文本（尾部追加变体标签旗标）。
@@ -3941,6 +3955,501 @@ namespace
             "a single-file scope has no cross-module aggregate");
     }
     const cg::test::Registrar reg_graph_export{"graph.export", &graph_export};
+
+    /**
+     * @brief 构造 C 源文件的 compile_commands 条目文本（clang -std=c11）。
+     */
+    [[nodiscard]]
+    auto c_cdb_item(const std::string& root_dir, const std::string& file)
+        -> std::string
+    {
+        return lang_cdb_item(root_dir, file, "clang", "-std=c11");
+    }
+
+    /** @brief 按给定前缀与单调时钟戳构造隔离的临时工作目录。 */
+    [[nodiscard]]
+    auto make_temp_scratch(std::string_view prefix) -> cg::test::ScratchDir
+    {
+        const auto stamp =
+            std::chrono::steady_clock::now().time_since_epoch().count();
+        return cg::test::ScratchDir{
+            fs::temp_directory_path()
+            / (std::string{prefix} + std::to_string(stamp))};
+    }
+
+    /** @brief 判定边集中是否存在 src -> dst 的 1.0 精确调用边。 */
+    [[nodiscard]]
+    auto has_exact_call(
+        const std::vector<db::EdgeRow>& edges,
+        db::SymId                       src,
+        db::SymId                       dst) -> bool
+    {
+        for (const db::EdgeRow& e : edges)
+        {
+            if (e.type == db::EdgeType::Calls && e.src == src && e.dst == dst
+                && e.confidence == 1.0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 加载编译数据库并对临时根目录执行一次强制内存索引。
+     */
+    [[nodiscard]]
+    auto run_memory_index(
+        db::GraphStore&    store,
+        const std::string& root_dir,
+        const std::string& cdb_path) -> cg::graph::IndexSummary
+    {
+        const std::vector<cg::clang::CompileCommand> cmds =
+            cg::clang::load(cdb_path, {});
+        cg::graph::IndexOptions opt;
+        opt.roots = {root_dir};
+        opt.force = true;
+        opt.progress = false;
+        opt.compile_db_path = cdb_path;
+        return run_index_commands(store, opt, cmds);
+    }
+
+    /**
+     * @brief 头缓存分区编解码往返单元测试：带形参、模板形参、签名哈希、
+     *        常量方法、区域、边、包含与卫生计数，编码再解码后逐字段相同；
+     *        旧版本号载荷应被拒绝。
+     */
+    void headcache_partition_roundtrip(R& r)
+    {
+        cg::extract::HeadPartition p;
+        p.file = "e:/proj/inc/header.hpp";
+
+        cg::extract::SymbolRec fn;
+        fn.kind = cg::extract::SymKind::Method;
+        fn.name = "transform";
+        fn.ns = "demo";
+        fn.scope = "demo::Engine";
+        fn.parent = "Engine";
+        fn.file = "e:/proj/inc/header.hpp";
+        fn.line = 42;
+        fn.col = 9;
+        fn.flags = cg::extract::sym_flags::is_const
+                   | cg::extract::sym_flags::is_template;
+        fn.sig_hash = static_cast<std::int64_t>(0x123456789ABCDEF0ULL);
+        fn.param_types = {"const T &", "bool"};
+        fn.template_params = {"typename T", "int N"};
+        fn.const_method = true;
+        fn.unique_key = cg::extract::make_unique_key(fn);
+        p.symbols.push_back(fn);
+        p.symbol_regions.push_back("e:/proj/inc/region_a.hpp");
+
+        cg::extract::SymbolRec rec;
+        rec.kind = cg::extract::SymKind::Record;
+        rec.name = "Engine";
+        rec.ns = "demo";
+        rec.scope = "demo";
+        rec.file = "e:/proj/inc/header.hpp";
+        rec.line = 10;
+        rec.col = 7;
+        rec.flags = cg::extract::sym_flags::is_struct;
+        rec.unique_key = cg::extract::make_unique_key(rec);
+        p.symbols.push_back(rec);
+        p.symbol_regions.push_back("e:/proj/inc/header.hpp");
+
+        cg::extract::EdgeRec e1;
+        e1.src_key = fn.unique_key;
+        e1.dst.is_key = false;
+        e1.dst.meta.name = "helper";
+        e1.dst.meta.ns = "demo";
+        e1.dst.meta.parent = "Engine";
+        e1.dst.meta.sig_hash = static_cast<std::int64_t>(0x778899AABBCCDDEEULL);
+        e1.dst.meta.const_method = true;
+        e1.dst.meta.kind = cg::extract::SymKind::Method;
+        e1.dst.meta.arg_dep = true;
+        e1.kind = cg::extract::EdgeKind::Calls;
+        e1.site_file = "e:/proj/inc/header.hpp";
+        e1.site_line = 45;
+        e1.attrs = cg::extract::edge_attrs::dispatch_member;
+        e1.occurrences = 3;
+        p.edges.push_back(e1);
+
+        cg::extract::IncludeRec inc;
+        inc.file = "e:/proj/inc/header.hpp";
+        inc.target = "base.hpp";
+        inc.line = 2;
+        inc.angled = false;
+        p.includes.push_back(inc);
+        p.external_dropped = 5;
+        p.operator_dropped = 11;
+
+        const std::string blob = cg::graph::headcache::detail::encode_partition(
+            p,
+            "e:/proj/src/main.cpp",
+            "deadbeef01234567");
+        const auto decoded =
+            cg::graph::headcache::detail::decode_partition(blob);
+        cg::test::check(
+            r,
+            decoded.has_value(),
+            "headcache partition with params decodes cleanly");
+        if (decoded.has_value())
+        {
+            const cg::extract::HeadPartition& got = decoded->partition;
+            cg::test::check(
+                r,
+                decoded->main_path == "e:/proj/src/main.cpp"
+                    && decoded->main_hash == "deadbeef01234567"
+                    && got.file == p.file
+                    && got.symbols.size() == p.symbols.size()
+                    && got.symbol_regions == p.symbol_regions
+                    && got.edges.size() == 1 && got.includes.size() == 1
+                    && got.external_dropped == p.external_dropped
+                    && got.operator_dropped == p.operator_dropped,
+                "headcache top-level fields and counts roundtrip identically");
+            if (got.symbols.size() == 2)
+            {
+                const cg::extract::SymbolRec& g0 = got.symbols[0];
+                const cg::extract::SymbolRec& g1 = got.symbols[1];
+                cg::test::check(
+                    r,
+                    g0.kind == fn.kind && g0.name == fn.name && g0.ns == fn.ns
+                        && g0.scope == fn.scope && g0.parent == fn.parent
+                        && g0.file == fn.file && g0.line == fn.line
+                        && g0.col == fn.col && g0.flags == fn.flags
+                        && g0.sig_hash == fn.sig_hash
+                        && g0.param_types == fn.param_types
+                        && g0.template_params == fn.template_params
+                        && g0.const_method == fn.const_method
+                        && g0.unique_key == fn.unique_key,
+                    "headcache symbol[0] (with params, template_params, "
+                    "sig_hash) roundtrips field-for-field");
+                cg::test::check(
+                    r,
+                    g1.kind == rec.kind && g1.name == rec.name
+                        && g1.flags == rec.flags && g1.sig_hash == rec.sig_hash
+                        && g1.param_types.empty() && g1.template_params.empty()
+                        && g1.unique_key == rec.unique_key,
+                    "headcache symbol[1] roundtrips field-for-field");
+            }
+            if (got.edges.size() == 1)
+            {
+                const cg::extract::EdgeRec& ge = got.edges[0];
+                cg::test::check(
+                    r,
+                    ge.src_key == e1.src_key && ge.dst.is_key == e1.dst.is_key
+                        && ge.dst.meta.name == e1.dst.meta.name
+                        && ge.dst.meta.ns == e1.dst.meta.ns
+                        && ge.dst.meta.parent == e1.dst.meta.parent
+                        && ge.dst.meta.sig_hash == e1.dst.meta.sig_hash
+                        && ge.dst.meta.const_method == e1.dst.meta.const_method
+                        && ge.dst.meta.kind == e1.dst.meta.kind
+                        && ge.dst.meta.arg_dep == e1.dst.meta.arg_dep
+                        && ge.kind == e1.kind && ge.site_file == e1.site_file
+                        && ge.site_line == e1.site_line && ge.attrs == e1.attrs
+                        && ge.occurrences == e1.occurrences,
+                    "headcache edge roundtrips field-for-field");
+            }
+            if (got.includes.size() == 1)
+            {
+                const cg::extract::IncludeRec& gi = got.includes[0];
+                cg::test::check(
+                    r,
+                    gi.file == inc.file && gi.target == inc.target
+                        && gi.line == inc.line && gi.angled == inc.angled,
+                    "headcache include roundtrips field-for-field");
+            }
+        }
+
+        // 旧格式版本号（3）必须被拒绝。
+        std::string stale = blob;
+        stale[0] = static_cast<char>(3);
+        cg::test::check(
+            r,
+            !cg::graph::headcache::detail::decode_partition(stale).has_value(),
+            "headcache rejects stale payload format version 3");
+    }
+
+    /**
+     * @brief 行为级用例：混合头文件同时被 .c 与 .cpp 包含，bool 形参函数
+     *        只占一行、显示拼写固定为 C++ 的 bool，两端调用边都精确落到该行，
+     *        两种编译数据库顺序及关波/开波结果一致；wchar_t 与无原型函数指针
+     *        仍各占两行。
+     */
+    void mixed_c_cxx_header_identity(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-mixed-sig-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "mix.h",
+            "#ifndef __cplusplus\n"
+            "#include <stdbool.h>\n"
+            "#endif\n"
+            "#include <stddef.h>\n"
+            "static inline int mix_bool(bool flag) { return flag ? 1 : 0; }\n"
+            "static inline int mix_wchar(wchar_t ch) { return (int)ch; }\n"
+            "static inline void mix_noproto(void (*cb)()) { (void)cb; }\n");
+        scratch.put(
+            base / "a.c",
+            "#include \"mix.h\"\n"
+            "int use_c(void) { return mix_bool(true); }\n");
+        scratch.put(
+            base / "b.cpp",
+            "#include \"mix.h\"\n"
+            "int use_cpp() { return mix_bool(true); }\n");
+
+        const std::string c_entry = c_cdb_item(root_dir, root_dir + "/a.c");
+        const std::string cpp_entry =
+            plain_cdb_item(root_dir, root_dir + "/b.cpp");
+
+        struct BoolRowBrief
+        {
+            std::string                 unique_key;
+            std::optional<std::int64_t> sig_hash;
+            std::optional<std::string>  param_types;
+            std::uint32_t               flags = 0;
+
+            [[nodiscard]]
+            auto operator==(const BoolRowBrief&) const -> bool = default;
+        };
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("1");
+            }
+            const std::string arm = wave ? "[wave] " : "[classic] ";
+
+            BoolRowBrief observed[2];
+            for (int order = 0; order < 2; ++order)
+            {
+                const std::string cdb_name =
+                    order == 0 ? "cdb_c_first.json" : "cdb_cpp_first.json";
+                const std::string db_text =
+                    order == 0 ? "[" + c_entry + "," + cpp_entry + "]"
+                               : "[" + cpp_entry + "," + c_entry + "]";
+                scratch.put(base / cdb_name, db_text);
+                const std::string cdb_path =
+                    cg::util::norm_path((base / cdb_name).generic_string());
+                db::GraphStore store{":memory:"};
+                const auto sum = run_memory_index(store, root_dir, cdb_path);
+                cg::test::check(
+                    r,
+                    sum.failed == 0,
+                    arm + cdb_name + " indexes without failure");
+
+                std::vector<db::FullSymbolRow> bool_rows;
+                std::size_t                    wchar_count = 0;
+                std::size_t                    noproto_count = 0;
+                for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+                {
+                    if (s.name == "mix_bool")
+                    {
+                        bool_rows.push_back(s);
+                    }
+                    else if (s.name == "mix_wchar")
+                    {
+                        ++wchar_count;
+                    }
+                    else if (s.name == "mix_noproto")
+                    {
+                        ++noproto_count;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    bool_rows.size() == 1,
+                    arm + cdb_name + " merges mix_bool into a single row");
+                if (bool_rows.size() == 1)
+                {
+                    observed[order] = BoolRowBrief{
+                        .unique_key = bool_rows[0].unique_key,
+                        .sig_hash = bool_rows[0].sig_hash,
+                        .param_types = bool_rows[0].param_types,
+                        .flags = bool_rows[0].flags};
+                    cg::test::check(
+                        r,
+                        bool_rows[0].param_types == "[\"bool\"]",
+                        arm + cdb_name
+                            + " keeps C++ spelling [\"bool\"] for mix_bool");
+
+                    const db::SymId use_c_id =
+                        find_one(store, "use_c", r, "use_c");
+                    const db::SymId use_cpp_id =
+                        find_one(store, "use_cpp", r, "use_cpp");
+                    const db::SymId mix_bool_id =
+                        find_one(store, "mix_bool", r, "mix_bool");
+                    if (use_c_id != 0 && use_cpp_id != 0 && mix_bool_id != 0)
+                    {
+                        const std::vector<db::EdgeRow> edges =
+                            db::all_edges(store);
+                        cg::test::check(
+                            r,
+                            has_exact_call(edges, use_c_id, mix_bool_id)
+                                && has_exact_call(
+                                    edges,
+                                    use_cpp_id,
+                                    mix_bool_id),
+                            arm + cdb_name
+                                + " links both use_c and use_cpp to the "
+                                  "single mix_bool row at confidence 1.0");
+                    }
+                }
+                cg::test::check(
+                    r,
+                    wchar_count == 2,
+                    arm + cdb_name + " keeps mix_wchar split across C and C++");
+                cg::test::check(
+                    r,
+                    noproto_count == 2,
+                    arm + cdb_name
+                        + " keeps mix_noproto split across C and C++");
+            }
+            cg::test::check(
+                r,
+                observed[0] == observed[1],
+                arm
+                    + "both compile database orders produce identical "
+                      "mix_bool symbol identity and display spelling");
+        }
+    }
+
+    /**
+     * @brief 行为级用例：同一头文件里的 decltype(&C::Infer) 函数模板在两个
+     *        翻译单元（一个有全局重载 operator&、一个没有）下只占一行。
+     */
+    void decltype_dependent_space_identity(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-decltype-sig-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "decl_hdr.hpp",
+            "template <typename C>\n"
+            "void set_infer(decltype(&C::Infer) fn) { (void)fn; }\n");
+        scratch.put(base / "tu_plain.cpp", "#include \"decl_hdr.hpp\"\n");
+        scratch.put(
+            base / "tu_overload.cpp",
+            "struct Tag {};\nint operator&(Tag);\n#include \"decl_hdr.hpp\"\n");
+        scratch.put(
+            base / "compile_commands.json",
+            "[" + plain_cdb_item(root_dir, root_dir + "/tu_plain.cpp") + ","
+                + plain_cdb_item(root_dir, root_dir + "/tu_overload.cpp")
+                + "]");
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, root_dir, cdb_path);
+        cg::test::check(r, sum.failed == 0, "decltype fixture indexes cleanly");
+
+        std::size_t infer_rows = 0;
+        for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+        {
+            if (s.name == "set_infer")
+            {
+                ++infer_rows;
+            }
+        }
+        cg::test::check(
+            r,
+            infer_rows == 1,
+            "set_infer(decltype(&C::Infer)) collapses into a single symbol "
+            "row");
+    }
+
+    /**
+     * @brief 行为级用例：声明与定义形参存在顶层 const、命名空间别名与
+     *        typedef 三类写法差异时，跨文件调用边全部以 1.0 精确把握连上。
+     */
+    void decl_def_spelling_diff_exact_call(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-decl-def-exact-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "api.hpp",
+            "#pragma once\n"
+            "namespace RealNs { struct Item { int v; }; }\n"
+            "namespace AliasNs = RealNs;\n"
+            "typedef RealNs::Item Handle;\n"
+            "void take_val(int v);\n"
+            "void take_ns(AliasNs::Item x);\n"
+            "void take_alias(Handle x);\n");
+        scratch.put(
+            base / "impl.cpp",
+            "#include \"api.hpp\"\n"
+            "void take_val(const int v) { (void)v; }\n"
+            "void take_ns(RealNs::Item x) { (void)x; }\n"
+            "void take_alias(RealNs::Item x) { (void)x; }\n");
+        scratch.put(
+            base / "caller.cpp",
+            "#include \"api.hpp\"\n"
+            "void call_all() {\n"
+            "    RealNs::Item it{1};\n"
+            "    take_val(1);\n"
+            "    take_ns(it);\n"
+            "    take_alias(it);\n"
+            "}\n");
+        scratch.put(
+            base / "compile_commands.json",
+            "[" + plain_cdb_item(root_dir, root_dir + "/impl.cpp") + ","
+                + plain_cdb_item(root_dir, root_dir + "/caller.cpp") + "]");
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, root_dir, cdb_path);
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "decl/def spelling difference fixture indexes cleanly");
+
+        const db::SymId call_all_id =
+            find_one(store, "call_all", r, "call_all");
+        const db::SymId take_val_id =
+            find_one(store, "take_val", r, "take_val");
+        const db::SymId take_ns_id = find_one(store, "take_ns", r, "take_ns");
+        const db::SymId take_alias_id =
+            find_one(store, "take_alias", r, "take_alias");
+        if (call_all_id == 0 || take_val_id == 0 || take_ns_id == 0
+            || take_alias_id == 0)
+        {
+            return;
+        }
+        const std::pair<std::string_view, db::SymId> targets[] = {
+            {"take_val", take_val_id},
+            {"take_ns", take_ns_id},
+            {"take_alias", take_alias_id}};
+        const std::vector<db::EdgeRow> edges = db::all_edges(store);
+        for (const auto& [callee, dst_id] : targets)
+        {
+            cg::test::check(
+                r,
+                has_exact_call(edges, call_all_id, dst_id),
+                std::format(
+                    "call_all -> {} resolves at exact confidence 1.0",
+                    callee));
+        }
+    }
+
+    const cg::test::Registrar reg_headcache_roundtrip{
+        "graph.headcache_partition_roundtrip",
+        &headcache_partition_roundtrip};
+    const cg::test::Registrar reg_mixed_c_cxx_header{
+        "graph.mixed_c_cxx_header_identity",
+        &mixed_c_cxx_header_identity};
+    const cg::test::Registrar reg_decltype_space{
+        "graph.decltype_dependent_space_identity",
+        &decltype_dependent_space_identity};
+    const cg::test::Registrar reg_decl_def_exact{
+        "graph.decl_def_spelling_diff_exact_call",
+        &decl_def_spelling_diff_exact_call};
 
 } // namespace
 

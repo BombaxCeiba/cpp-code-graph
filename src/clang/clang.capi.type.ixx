@@ -12,6 +12,7 @@ export module cg.clang.capi.type;
 import std;
 import cg.clang.loader;
 import cg.util; // 伞形模块；此处用的是 cg.util.guard（崩溃防护）
+import cg.util.cpplex;
 import cg.clang.capi.api;
 import cg.clang.capi.model;
 import cg.clang.capi.cursor;
@@ -400,7 +401,365 @@ export namespace cg::clang
             return Str{api().clang_getTypeSpelling(cur)}.std_str();
         }
 
+        /**
+         * @brief 类型骨架编码器：按规范类型种类递归产出与语言拼写无关的
+         *        签名身份串。
+         *
+         * @internal
+         * 成员持有输出缓冲以消除递归出参。先经 clang_getCanonicalType 剥掉
+         * typedef 与 elaborated 糖，再按种类编码结构：指针/引用/数组/函数
+         * 递归下钻，记录与枚举取声明的统一符号编号，内建类型取种类整数编号
+         * （C 的 _Bool 与 C++ 的 bool 同为一种编号）。函数形参最外层的 const
+         * 与 volatile 经 strip_top_cv 剥除，指针与引用指向的内层限定词照常
+         * 保留。依赖成员指针的类半边经硬件故障防护调用
+         * clang_Type_getClassType，
+         * 失败时安全回落规范拼写的词法规范化串。依赖长度数组按结构编码成
+         * DA(<元素骨架>)，元素经非剥离顶层限定词的递归编码保留其限定词；
+         * 依赖类型等无法展开结构的种类统一走词法记号规范化回退，使仅差空白的
+         * 依赖类型写法落到同一串，同时保留字符串/字符字面量、预处理数字、
+         * 标识符与运算符边界。
+         */
+        class SkeletonEncoder
+        {
+        public:
+            /** @brief 递归编码一个类型节点。 */
+            void encode(CXType t, int depth, bool strip_top_cv)
+            {
+                constexpr int max_depth = 16;
+                const CXType  can = api().clang_getCanonicalType(t);
+                if (can.kind == CXType_Invalid)
+                {
+                    return;
+                }
+                if (depth >= max_depth)
+                {
+                    append_unexposed(can, strip_top_cv);
+                    return;
+                }
+                if (can.kind != CXType_FunctionProto
+                    && can.kind != CXType_FunctionNoProto)
+                {
+                    if (!strip_top_cv)
+                    {
+                        if (api().clang_isConstQualifiedType(can) != 0)
+                        {
+                            out_.push_back('C');
+                        }
+                        if (api().clang_isVolatileQualifiedType(can) != 0)
+                        {
+                            out_.push_back('V');
+                        }
+                    }
+                    if (api().clang_isRestrictQualifiedType(can) != 0)
+                    {
+                        out_.push_back('R');
+                    }
+                }
+                switch (can.kind)
+                {
+                case CXType_Pointer:
+                    encode_wrapped(
+                        "P(",
+                        api().clang_getPointeeType(can),
+                        depth);
+                    return;
+                case CXType_LValueReference:
+                    encode_wrapped(
+                        "L(",
+                        api().clang_getPointeeType(can),
+                        depth);
+                    return;
+                case CXType_RValueReference:
+                    encode_wrapped(
+                        "R(",
+                        api().clang_getPointeeType(can),
+                        depth);
+                    return;
+                case CXType_ConstantArray:
+                    out_.append("CA");
+                    append_int(api().clang_getArraySize(can));
+                    encode_wrapped("(", api().clang_getElementType(can), depth);
+                    return;
+                case CXType_IncompleteArray:
+                    encode_wrapped(
+                        "IA(",
+                        api().clang_getElementType(can),
+                        depth);
+                    return;
+                case CXType_VariableArray:
+                    encode_wrapped(
+                        "VA(",
+                        api().clang_getElementType(can),
+                        depth);
+                    return;
+                case CXType_DependentSizedArray:
+                    encode_wrapped(
+                        "DA(",
+                        api().clang_getElementType(can),
+                        depth);
+                    return;
+                case CXType_Record:
+                case CXType_Enum:
+                {
+                    const CXCursor decl = api().clang_getTypeDeclaration(can);
+                    if (!cg::clang::is_null(decl))
+                    {
+                        const Str usr{api().clang_getCursorUSR(decl)};
+                        if (const std::string_view usr_view = usr.view();
+                            !usr_view.empty())
+                        {
+                            out_.push_back('T');
+                            append_int(static_cast<int>(can.kind));
+                            out_.push_back(':');
+                            out_.append(usr_view);
+                            return;
+                        }
+                    }
+                    append_unexposed(can, strip_top_cv);
+                    return;
+                }
+                case CXType_FunctionProto:
+                {
+                    out_.append("F(");
+                    encode(api().clang_getResultType(can), depth + 1, false);
+                    const int argc = api().clang_getNumArgTypes(can);
+                    for (int i = 0; i < argc; ++i)
+                    {
+                        out_.push_back(';');
+                        encode(
+                            api().clang_getArgType(
+                                can,
+                                static_cast<unsigned>(i)),
+                            depth + 1,
+                            true);
+                    }
+                    if (api().clang_isFunctionTypeVariadic(can) != 0)
+                    {
+                        out_.append(";...");
+                    }
+                    const CXRefQualifierKind refq =
+                        api().clang_Type_getCXXRefQualifier(can);
+                    if (refq == CXRefQualifier_LValue)
+                    {
+                        out_.append(";&");
+                    }
+                    else if (refq == CXRefQualifier_RValue)
+                    {
+                        out_.append(";&&");
+                    }
+                    // 函数类型的 const 与 volatile 限定不经
+                    // clang_isConstQualifiedType 暴露，须从规范拼写末尾提取。
+                    append_fn_trailing_cv(
+                        Str{api().clang_getTypeSpelling(can)}.view());
+                    out_.push_back(')');
+                    return;
+                }
+                case CXType_FunctionNoProto:
+                    encode_wrapped(
+                        "FN(",
+                        api().clang_getResultType(can),
+                        depth);
+                    return;
+                case CXType_MemberPointer:
+                {
+                    out_.append("M(");
+                    CXType cls{};
+                    if (cg::util::guard::run_guarded(
+                            [&] { cls = api().clang_Type_getClassType(can); })
+                        && cls.kind != CXType_Invalid)
+                    {
+                        encode(cls, depth + 1, false);
+                    }
+                    else
+                    {
+                        append_unexposed(can, false);
+                    }
+                    out_.push_back(';');
+                    encode(api().clang_getPointeeType(can), depth + 1, false);
+                    out_.push_back(')');
+                    return;
+                }
+                case CXType_Unexposed:
+                case CXType_Dependent:
+                    append_unexposed(can, strip_top_cv);
+                    return;
+                default:
+                    out_.push_back('K');
+                    append_int(static_cast<int>(can.kind));
+                    return;
+                }
+            }
+
+            /** @brief 取出已编码的骨架串。 */
+            [[nodiscard]]
+            auto take() && -> std::string
+            {
+                return std::move(out_);
+            }
+
+        private:
+            /** @brief 以固定前缀与右括号包裹单个下层类型节点。 */
+            void encode_wrapped(
+                std::string_view prefix,
+                CXType           inner,
+                int              depth)
+            {
+                out_.append(prefix);
+                encode(inner, depth + 1, false);
+                out_.push_back(')');
+            }
+
+            /** @brief 把整数直接十进制追加到输出缓冲，避免临时串分配。 */
+            template <std::integral Int>
+            void append_int(Int value)
+            {
+                char buf[32];
+                const auto [ptr, ec] =
+                    std::to_chars(buf, buf + sizeof(buf), value);
+                if (ec == std::errc{})
+                {
+                    out_.append(buf, static_cast<std::size_t>(ptr - buf));
+                }
+            }
+            /**
+             * @brief 依赖或不可展开类型的回退编码：词法切分后以单空格拼接。
+             *
+             * @internal 顶层形参要求剥除最外层限定词时，同步剥掉规范拼写
+             *           前导的 const 与 volatile 记号，使模板形参值传递的
+             *           const T 与 T 落到同一骨架。
+             */
+            void append_unexposed(CXType can, bool strip_top_cv)
+            {
+                out_.append("U:");
+                const Str spelling{api().clang_getTypeSpelling(can)};
+                const std::vector<std::string_view> tokens =
+                    cg::util::cpplex::tokenize(spelling.view());
+                std::size_t begin = 0;
+                if (strip_top_cv
+                    && (api().clang_isConstQualifiedType(can) != 0
+                        || api().clang_isVolatileQualifiedType(can) != 0))
+                {
+                    while (begin < tokens.size()
+                           && (tokens[begin] == "const"
+                               || tokens[begin] == "volatile"))
+                    {
+                        ++begin;
+                    }
+                }
+                out_.append(
+                    cg::util::cpplex::join_tokens(
+                        std::span{tokens}.subspan(begin)));
+            }
+
+            /**
+             * @brief 从函数类型规范拼写末尾提取 const 与 volatile 限定。
+             *
+             * @internal 按记号逆向跳过尾部的异常说明与引用限定，再收集
+             *           const 与 volatile，避免不同限定成员函数指针撞键。
+             */
+            void append_fn_trailing_cv(std::string_view spelling)
+            {
+                const std::vector<std::string_view> tokens =
+                    cg::util::cpplex::tokenize(spelling);
+                std::size_t end = tokens.size();
+                if (end >= 3 && tokens[end - 1] == ")")
+                {
+                    int         depth = 0;
+                    std::size_t idx = end;
+                    while (idx > 0)
+                    {
+                        --idx;
+                        if (tokens[idx] == ")")
+                        {
+                            ++depth;
+                        }
+                        else if (tokens[idx] == "(")
+                        {
+                            --depth;
+                            if (depth == 0)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    if (depth == 0 && idx > 0
+                        && (tokens[idx - 1] == "noexcept"
+                            || tokens[idx - 1] == "throw"))
+                    {
+                        end = idx - 1;
+                    }
+                }
+                if (end > 0 && tokens[end - 1] == "noexcept")
+                {
+                    --end;
+                }
+                if (end > 0
+                    && (tokens[end - 1] == "&" || tokens[end - 1] == "&&"))
+                {
+                    --end;
+                }
+                bool has_const = false;
+                bool has_volatile = false;
+                while (end > 0)
+                {
+                    if (tokens[end - 1] == "const")
+                    {
+                        has_const = true;
+                        --end;
+                    }
+                    else if (tokens[end - 1] == "volatile")
+                    {
+                        has_volatile = true;
+                        --end;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                if (has_const)
+                {
+                    out_.append(";C");
+                }
+                if (has_volatile)
+                {
+                    out_.append(";V");
+                }
+            }
+
+            std::string out_;
+        };
+
     } // namespace detail
+
+    /**
+     * @brief 函数型游标的参数类型骨架串（按序，专供签名身份哈希）。
+     *
+     * 按规范类型结构递归编码并剥除形参最外层的 const 与 volatile，使同一声明
+     * 在 C 与 C++ 翻译单元、不同命名空间别名或类型别名写法下产出一致的签名
+     * 哈希；非函数游标与无参函数返回空向量。
+     */
+    [[nodiscard]]
+    auto arg_type_skeletons(const CXCursor& c) -> std::vector<std::string>
+    {
+        const CXType             t = detail::api().clang_getCursorType(c);
+        const int                n = detail::api().clang_getNumArgTypes(t);
+        std::vector<std::string> out;
+        if (n > 0)
+        {
+            out.reserve(static_cast<std::size_t>(n));
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            detail::SkeletonEncoder encoder;
+            encoder.encode(
+                detail::api().clang_getArgType(t, static_cast<unsigned>(i)),
+                0,
+                true);
+            out.push_back(std::move(encoder).take());
+        }
+        return out;
+    }
 
     /**
      * @brief 表达式静态类型的 canonical 拼写（不剥层）。

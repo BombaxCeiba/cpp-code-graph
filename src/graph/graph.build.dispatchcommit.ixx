@@ -16,6 +16,7 @@ import cg.db;
 import cg.analysis;
 import cg.graph.incrcapture;
 import cg.graph.build.model;
+import cg.graph.build.files;
 import cg.graph.build.digest;
 import cg.graph.build.keepalive;
 import cg.graph.build.indirect;
@@ -235,6 +236,9 @@ export namespace cg::graph
          *           specializes 边集摘要与上次提交比对——变了则家族结
          *           构变化，dispatch 全站点升级。dispatch_prev_slots
          *           行是槽的稳定编号（两个十进制数，见 parse_slot_id_line）。
+         *           延迟批落盘的 dispatch_stale_files 按只读路径表映为文
+         *           件编号并入 dirty_fids（已抹除的文件路径查不到即跳过，
+         *           绝不新建文件行）。
          */
         [[nodiscard]]
         inline auto load_dispatch_inputs(
@@ -247,6 +251,35 @@ export namespace cg::graph
                 in.dirty_fids.insert(
                     ctx.dirty_files->begin(),
                     ctx.dirty_files->end());
+            }
+            const std::vector<std::string> stale_paths =
+                read_meta_lines(store, "dispatch_stale_files");
+            if (!stale_paths.empty())
+            {
+                if (ctx.row_by_path != nullptr && ctx.fold_row != nullptr)
+                {
+                    const PathLookup lookup{
+                        .exact = ctx.row_by_path,
+                        .folded = ctx.fold_row};
+                    for (const std::string& path : stale_paths)
+                    {
+                        if (const cg::db::FileId fid = lookup(path); fid != 0)
+                        {
+                            in.dirty_fids.insert(fid);
+                        }
+                    }
+                }
+                else if (ctx.converge_file_ids != nullptr)
+                {
+                    for (const std::string& path : stale_paths)
+                    {
+                        if (const auto it = ctx.converge_file_ids->find(path);
+                            it != ctx.converge_file_ids->end())
+                        {
+                            in.dirty_fids.insert(it->second);
+                        }
+                    }
+                }
             }
             if (ctx.prev_slots != nullptr)
             {

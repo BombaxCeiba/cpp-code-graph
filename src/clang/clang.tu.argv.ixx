@@ -19,31 +19,107 @@ import cg.clang.tu.lex;
 export namespace cg::clang
 {
 
+    /**
+     * @brief 按编译命令判断翻译单元是 C++（true）还是 C（false）。
+     *
+     * 判定优先级：命令行显式语言开关（按出现顺序后者覆盖前者）大于标准版本
+     * 开关，再大于源文件扩展名；除 C 源文件扩展名外默认按 C++ 处理。
+     *
+     * @internal 不使用引擎的游标语言接口：实测引擎对 C++ 翻译单元里的普通
+     *           函数与外链接函数仍常报告 C 语言，无法区分混合头文件里的真实
+     *           观察者语言。
+     */
+    [[nodiscard]]
+    auto is_cxx_command(
+        std::string_view             file,
+        std::span<const std::string> argv) -> bool
+    {
+        std::optional<bool> explicit_lang;
+        std::optional<bool> std_lang;
+        for (std::size_t i = 0; i < argv.size(); ++i)
+        {
+            const std::string&              a = argv[i];
+            std::optional<std::string_view> lang;
+            if (a == "-x" && i + 1 < argv.size())
+            {
+                lang = argv[++i];
+            }
+            else if (a.starts_with("-x") && a.size() > 2)
+            {
+                lang = std::string_view{a}.substr(2);
+            }
+            if (lang.has_value())
+            {
+                if (*lang == "c" || *lang == "c-header"
+                    || *lang == "cpp-output")
+                {
+                    explicit_lang = false;
+                }
+                else if (
+                    *lang == "c++" || *lang == "c++-header"
+                    || *lang == "c++-cpp-output")
+                {
+                    explicit_lang = true;
+                }
+                continue;
+            }
+            if (a == "/TC" || a == "-TC" || a.starts_with("/Tc")
+                || a.starts_with("-Tc"))
+            {
+                explicit_lang = false;
+                continue;
+            }
+            if (a == "/TP" || a == "-TP" || a.starts_with("/Tp")
+                || a.starts_with("-Tp"))
+            {
+                explicit_lang = true;
+                continue;
+            }
+            // 仅在命中 -std= / /std: / -std: 前缀时再做小写折叠，
+            // 避免为其它长参数（包含目录、宏定义等）分配临时字符串。
+            if (a.size() >= 6)
+            {
+                const std::string_view prefix{a.data(), 5};
+                const bool             is_gnu_std =
+                    cg::util::ascii_iequals(prefix, "-std=");
+                const bool is_msvc_std =
+                    cg::util::ascii_iequals(prefix, "/std:")
+                    || cg::util::ascii_iequals(prefix, "-std:");
+                if (is_gnu_std || is_msvc_std)
+                {
+                    const std::string val =
+                        cg::util::ascii_lower(std::string_view{a}.substr(5));
+                    if (val.starts_with("c++")
+                        || (is_gnu_std && val.starts_with("gnu++")))
+                    {
+                        std_lang = true;
+                    }
+                    else if (
+                        val.starts_with("c")
+                        || (is_gnu_std
+                            && (val.starts_with("gnu")
+                                || val.starts_with("iso"))))
+                    {
+                        std_lang = false;
+                    }
+                }
+            }
+        }
+        if (explicit_lang.has_value())
+        {
+            return *explicit_lang;
+        }
+        if (std_lang.has_value())
+        {
+            return *std_lang;
+        }
+        const std::string ext = cg::util::ascii_lower(
+            std::filesystem::path{file}.extension().string());
+        return !(ext == ".c" || ext == ".i");
+    }
+
     namespace detail
     {
-
-        [[nodiscard]]
-        auto is_cxx_tu(std::string_view file, std::span<const std::string> argv)
-            -> bool
-        {
-            for (const std::string& a : argv)
-            {
-                if (a.starts_with("-std=c++") || a.starts_with("-std=gnu++"))
-                {
-                    return true;
-                }
-            }
-            constexpr std::string_view cxx_ext[] =
-                {".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".ipp"};
-            for (const std::string_view ext : cxx_ext)
-            {
-                if (file.ends_with(ext))
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
 
         /**
          * @brief 某个 -I/-isystem/-iquote/-idirafter 条目（分写或连写 -I 形式）
@@ -156,7 +232,7 @@ export namespace cg::clang
                     : cg::util::norm_path(
                           (std::filesystem::path{info.resource_dir} / "include")
                               .generic_string());
-            const bool cxx_tu = detail::is_cxx_tu(file, argv);
+            const bool                      cxx_tu = is_cxx_command(file, argv);
             const std::vector<std::string>& reported =
                 cxx_tu ? info.cxx_include_dirs : info.c_include_dirs;
             const bool rewired_stdlib =

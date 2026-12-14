@@ -804,24 +804,14 @@ export namespace cg::graph
         {
             file_of_map.emplace(fr.path, fr.id);
         }
-        // 增量：脏文件集来自延迟批落盘的 dispatch_stale_files（编辑批
-        // 已抹除的文件行不再存在——查不到即跳过，其行已随 FK 级联消失）。
-        std::unordered_set<cg::db::FileId> dirty_fids;
-        for (const std::string& line :
-             detail::read_meta_lines(store, "dispatch_stale_files"))
-        {
-            if (const auto it = file_of_map.find(line); it != file_of_map.end())
-            {
-                dirty_fids.insert(it->second);
-            }
-        }
+        // 增量：延迟批落盘的 dispatch_stale_files 由 load_dispatch_inputs 按
+        // converge_file_ids 只读映为脏文件集（已抹除的文件行查不到即跳过）。
         const detail::DispatchCommitOut commit_out = detail::dispatch_commit(
             {.store = &store,
              .roots = &opt.roots,
              .sum = &sum,
              .db_path = opt.db_path,
-             .converge_file_ids = &file_of_map,
-             .dirty_files = &dirty_fids});
+             .converge_file_ids = &file_of_map});
         tx.commit();
         // 收敛批不解析任何 TU、不发射任何边：悬解丢弃计数归零，防止编辑批
         // 落下的旧值在收敛后冒充当前态（跨运行对比时此键只描述最后一次

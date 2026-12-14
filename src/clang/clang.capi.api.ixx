@@ -130,9 +130,19 @@ export namespace cg::clang
                 clang_Type_getNumTemplateArguments;
             decltype(&::clang_Type_getTemplateArgumentAsType)
                 clang_Type_getTemplateArgumentAsType;
-            decltype(&::clang_Type_getClassType)   clang_Type_getClassType;
-            decltype(&::clang_getResultType)       clang_getResultType;
-            decltype(&::clang_getClangVersion)     clang_getClangVersion;
+            decltype(&::clang_Type_getClassType)    clang_Type_getClassType;
+            decltype(&::clang_getResultType)        clang_getResultType;
+            decltype(&::clang_isConstQualifiedType) clang_isConstQualifiedType;
+            decltype(&::clang_isVolatileQualifiedType)
+                clang_isVolatileQualifiedType;
+            decltype(&::clang_isRestrictQualifiedType)
+                                            clang_isRestrictQualifiedType;
+            decltype(&::clang_getArraySize) clang_getArraySize;
+            decltype(&::clang_isFunctionTypeVariadic)
+                clang_isFunctionTypeVariadic;
+            decltype(&::clang_Type_getCXXRefQualifier)
+                                               clang_Type_getCXXRefQualifier;
+            decltype(&::clang_getClangVersion) clang_getClangVersion;
             decltype(&::clang_toggleCrashRecovery) clang_toggleCrashRecovery;
         };
         // NOLINTEND(readability-identifier-naming)
@@ -476,6 +486,29 @@ export namespace cg::clang
             a.clang_getResultType = symbol_as<decltype(a.clang_getResultType)>(
                 library,
                 "clang_getResultType");
+            a.clang_isConstQualifiedType =
+                symbol_as<decltype(a.clang_isConstQualifiedType)>(
+                    library,
+                    "clang_isConstQualifiedType");
+            a.clang_isVolatileQualifiedType =
+                symbol_as<decltype(a.clang_isVolatileQualifiedType)>(
+                    library,
+                    "clang_isVolatileQualifiedType");
+            a.clang_isRestrictQualifiedType =
+                symbol_as<decltype(a.clang_isRestrictQualifiedType)>(
+                    library,
+                    "clang_isRestrictQualifiedType");
+            a.clang_getArraySize = symbol_as<decltype(a.clang_getArraySize)>(
+                library,
+                "clang_getArraySize");
+            a.clang_isFunctionTypeVariadic =
+                symbol_as<decltype(a.clang_isFunctionTypeVariadic)>(
+                    library,
+                    "clang_isFunctionTypeVariadic");
+            a.clang_Type_getCXXRefQualifier =
+                symbol_as<decltype(a.clang_Type_getCXXRefQualifier)>(
+                    library,
+                    "clang_Type_getCXXRefQualifier");
             a.clang_getClangVersion =
                 symbol_as<decltype(a.clang_getClangVersion)>(
                     library,

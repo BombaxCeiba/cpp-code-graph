@@ -398,7 +398,7 @@ export namespace cg::analysis
                 m.name = cg::clang::spelling(fn);
                 m.ns = ns_path_of(fn);
                 m.parent = parent_record_name(fn);
-                m.sig_hash = sig_hash_of(cg::clang::arg_type_spellings(fn));
+                m.sig_hash = sig_hash_of(cg::clang::arg_type_skeletons(fn));
                 m.const_method = cg::clang::is_const_method(fn);
                 return m;
             }

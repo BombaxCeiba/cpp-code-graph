@@ -81,6 +81,9 @@ export namespace cg::extract
         // 记录声明带 C++ final（与 cg::db::sym_flags 同值；证据 = 记录直接子
         // 游标里的 CXXFinalAttr，libclang 探针实证 final 记录暴露该子游标）。
         inline constexpr std::uint32_t is_final = 0x400;
+        /** @brief 库中该符号行的显示拼写来自 C++ 翻译单元（与 cg::db::sym_flags
+         * 同值）。 */
+        inline constexpr std::uint32_t from_cxx = 0x800;
     } // namespace sym_flags
 
     /** @brief 边属性位，与 cg::db::edge_attrs 同值。 */
@@ -140,7 +143,8 @@ export namespace cg::extract
         int         line = 0; // 1 起
         int         col = 0;
         std::uint32_t            flags = 0;
-        std::vector<std::string> param_types;     // 仅函数形类
+        std::int64_t             sig_hash = 0;    // 函数类符号的骨架签名哈希
+        std::vector<std::string> param_types;     // 仅函数形类（显示用）
         std::vector<std::string> template_params; // 仅模板
         bool                     const_method = false;
         std::string              unique_key; // 由 make_unique_key 填充
@@ -357,7 +361,7 @@ export namespace cg::extract
                                    s.scope,
                                    s.name,
                                    s.file,
-                                   sig_hash_of(s.param_types),
+                                   s.sig_hash,
                                    s.const_method ? "|c" : "")
                              : std::format(
                                    "{}|{}|{}|{}",

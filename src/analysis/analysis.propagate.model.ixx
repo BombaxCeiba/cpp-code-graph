@@ -286,8 +286,10 @@ export namespace cg::analysis
      *           键）换成字符串表编号，类型集从"本轮字典序名次编号"换成
      *           字符串表里的稳定编号——旧库槽终态的编号含义不同，必须整
      *           体重算。
+     *           ver=10：函数签名哈希改按类型骨架写法计算，槽属主键里的
+     *           签名哈希后缀随之改变，旧库槽终态必须整体重算。
      */
-    inline constexpr int analysis_slots_ver = 9;
+    inline constexpr int analysis_slots_ver = 10;
 
     /**
      * @brief 增量计划：调用方装配的脏集与旧边见证 + 运行后的判定。

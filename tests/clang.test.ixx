@@ -6095,12 +6095,26 @@ namespace
         }
         const auto& cl = cc::driver_include_dirs(true, true);
         const auto& gnu = cc::driver_include_dirs(true, false);
-        if (cl.empty())
+        // 驱动器始终会把内置资源头目录放进搜索列表，在缺少微软标准库环境
+        // 时列表仍非空但找不到标准库头；核对是否确有标准库目录再继续。
+        bool has_cl_stdlib = false;
+        for (const std::string& d : cl)
+        {
+            std::error_code ec_probe;
+            if (!d.empty()
+                && fs::is_regular_file(fs::path{d} / "type_traits", ec_probe))
+            {
+                has_cl_stdlib = true;
+                break;
+            }
+        }
+        if (!has_cl_stdlib)
         {
             cg::test::check(
                 r,
                 true,
-                "cl system dirs skipped: empty cl-mode search list");
+                "cl system dirs skipped: cl-mode search list has no C++ "
+                "standard library");
             return;
         }
         // 链隔离断言的判别前提是工具链口味：gnu 方言解析到 libc++（如
@@ -8467,6 +8481,431 @@ namespace
     const cg::test::Registrar reg_kind_predicates{
         "clang.cursor_kind_predicates",
         &cursor_kind_predicates};
+
+    /** @brief 补齐驱动系统头参数并解析单个文件。 */
+    [[nodiscard]]
+    auto parse_with_supplement(
+        const cc::Index&                index,
+        const std::string&              file,
+        const std::vector<std::string>& base_argv) -> cc::ParsedTu
+    {
+        std::vector<std::string>       argv = base_argv;
+        const std::vector<std::string> sup = cc::driver_supplement(file, argv);
+        argv.insert(argv.end(), sup.begin(), sup.end());
+        return cc::parse(index, file, argv);
+    }
+
+    /** @brief 从已收集的游标列表里按名字提取目标函数或函数模板的骨架列表。 */
+    [[nodiscard]]
+    auto skeletons_of(
+        const std::vector<CXCursor>& cursors,
+        std::string_view             fn_name,
+        bool is_template = false) -> std::optional<std::vector<std::string>>
+    {
+        const CXCursorKind want_kind =
+            is_template ? CXCursor_FunctionTemplate : CXCursor_FunctionDecl;
+        const CXCursor* hit = by_kind_spelling(want_kind, fn_name, cursors);
+        if (hit == nullptr)
+        {
+            return std::nullopt;
+        }
+        return cc::arg_type_skeletons(*hit);
+    }
+
+    /**
+     * @brief 类型骨架编码单元测试：C 与 C++ 混合头、wchar_t 与无原型函数指针、
+     *        顶层限定词剥离、模板依赖类型、定长数组重载、可变参函数指针、
+     *        成员函数指针、依赖成员指针不崩，以及 decltype 空白差异。
+     */
+    void arg_type_skeletons_cases(R& r)
+    {
+        const TempProj  proj{"ccg-skel-"};
+        const cc::Index index;
+
+        // 1. C 与 C++ 混合头文件：bool 同骨架，wchar_t 与无原型函数指针异骨架。
+        proj.put(
+            proj.base / "mix.h",
+            "#ifndef __cplusplus\n"
+            "#include <stdbool.h>\n"
+            "#endif\n"
+            "#include <stddef.h>\n"
+            "static inline int mix_bool(bool flag) { return flag ? 1 : 0; }\n"
+            "static inline int mix_wchar(wchar_t ch) { return (int)ch; }\n"
+            "static inline void mix_noproto(void (*cb)()) { (void)cb; }\n");
+        proj.put(proj.base / "a.c", "#include \"mix.h\"\n");
+        proj.put(proj.base / "b.cpp", "#include \"mix.h\"\n");
+
+        const std::vector<std::string> c_argv{"-I", proj.root, "-std=c11"};
+        const std::vector<std::string> cpp_argv{"-I", proj.root, "-std=c++20"};
+
+        const cc::ParsedTu mix_c_tu =
+            parse_with_supplement(index, proj.root + "/a.c", c_argv);
+        const cc::ParsedTu mix_cpp_tu =
+            parse_with_supplement(index, proj.root + "/b.cpp", cpp_argv);
+        cg::test::check(
+            r,
+            mix_c_tu.tu.valid() && mix_cpp_tu.tu.valid(),
+            "mixed header TUs parse cleanly");
+        if (mix_c_tu.tu.valid() && mix_cpp_tu.tu.valid())
+        {
+            const auto c_all = collect(
+                mix_c_tu.tu,
+                [](const CXCursor&) { return true; },
+                false);
+            const auto cpp_all = collect(
+                mix_cpp_tu.tu,
+                [](const CXCursor&) { return true; },
+                false);
+            const auto bool_c = skeletons_of(c_all, "mix_bool");
+            const auto bool_cpp = skeletons_of(cpp_all, "mix_bool");
+            cg::test::check(
+                r,
+                bool_c.has_value() && bool_cpp.has_value()
+                    && *bool_c == *bool_cpp,
+                "mixed header: _Bool (C) and bool (C++) share the same "
+                "skeleton");
+
+            const auto wchar_c = skeletons_of(c_all, "mix_wchar");
+            const auto wchar_cpp = skeletons_of(cpp_all, "mix_wchar");
+            cg::test::check(
+                r,
+                wchar_c.has_value() && wchar_cpp.has_value()
+                    && *wchar_c != *wchar_cpp,
+                "mixed header: wchar_t stays distinct between C and C++");
+
+            const auto noproto_c = skeletons_of(c_all, "mix_noproto");
+            const auto noproto_cpp = skeletons_of(cpp_all, "mix_noproto");
+            cg::test::check(
+                r,
+                noproto_c.has_value() && noproto_cpp.has_value()
+                    && *noproto_c != *noproto_cpp,
+                "mixed header: unprototyped function pointer differs in C vs "
+                "C++");
+        }
+
+        // 2. 顶层限定词剥离、内层限定保留、模板依赖类型、定长数组、可变参、
+        //    成员函数指针与依赖成员指针（整份夹具只解析一次）。
+        proj.put(
+            proj.base / "shapes.cpp",
+            "struct Foo {};\n"
+            "using FooAlias = Foo;\n"
+            "typedef const int CInt;\n"
+            "template <typename T> struct Box { T v; };\n"
+            "void top_plain(int x) { (void)x; }\n"
+            "void top_const(const int x) { (void)x; }\n"
+            "void top_vol(volatile int x) { (void)x; }\n"
+            "void top_typedef(CInt x) { (void)x; }\n"
+            "void top_ptr_plain(int* p) { (void)p; }\n"
+            "void top_ptr_const(int* const p) { (void)p; }\n"
+            "void inner_ptr_const(const int* p) { (void)p; }\n"
+            "void inner_ref_plain(int& x) { (void)x; }\n"
+            "void inner_ref_const(const int& x) { (void)x; }\n"
+            "void rec_real(Foo x) { (void)x; }\n"
+            "void rec_alias(const FooAlias x) { (void)x; }\n"
+            "void arr10(int (&a)[10]) { (void)a; }\n"
+            "void arr20(int (&a)[20]) { (void)a; }\n"
+            "void fn_fixed(void (*p)(int)) { (void)p; }\n"
+            "void fn_variadic(void (*p)(int, ...)) { (void)p; }\n"
+            "void mp_plain(void (Foo::*p)(int)) { (void)p; }\n"
+            "void mp_const(void (Foo::*p)(int) const) { (void)p; }\n"
+            "void mp_vol(void (Foo::*p)(int) volatile) { (void)p; }\n"
+            "void mp_lref(void (Foo::*p)(int) const &) { (void)p; }\n"
+            "void mp_rref(void (Foo::*p)(int) const &&) { (void)p; }\n"
+            "template <typename T> void tpl_val(T x) { (void)x; }\n"
+            "template <typename T> void tpl_cval(const T x) { (void)x; }\n"
+            "template <typename T> void tpl_ref(T& x) { (void)x; }\n"
+            "template <typename T> void tpl_cref(const T& x) { (void)x; }\n"
+            "template <typename T> void tpl_box(Box<T> x) { (void)x; }\n"
+            "template <typename T> void tpl_cbox(const Box<T> x) { (void)x; }\n"
+            "template <typename U> void dep_mp(void (U::*p)(int)) { (void)p; "
+            "}\n");
+        const cc::ParsedTu shapes_tu =
+            parse_with_supplement(index, proj.root + "/shapes.cpp", cpp_argv);
+        cg::test::check(r, shapes_tu.tu.valid(), "shapes fixture parses");
+        if (shapes_tu.tu.valid())
+        {
+            const auto all = collect(
+                shapes_tu.tu,
+                [](const CXCursor&) { return true; },
+                true);
+
+            const auto top_plain = skeletons_of(all, "top_plain");
+            const auto top_const = skeletons_of(all, "top_const");
+            const auto top_vol = skeletons_of(all, "top_vol");
+            const auto top_typedef = skeletons_of(all, "top_typedef");
+            cg::test::check(
+                r,
+                top_plain && top_const && top_vol && top_typedef
+                    && *top_plain == *top_const && *top_plain == *top_vol
+                    && *top_plain == *top_typedef,
+                "top-level const, volatile, and typedef cv are stripped");
+
+            const auto top_ptr_plain = skeletons_of(all, "top_ptr_plain");
+            const auto top_ptr_const = skeletons_of(all, "top_ptr_const");
+            const auto inner_ptr_const = skeletons_of(all, "inner_ptr_const");
+            cg::test::check(
+                r,
+                top_ptr_plain && top_ptr_const && inner_ptr_const
+                    && *top_ptr_plain == *top_ptr_const
+                    && *top_ptr_plain != *inner_ptr_const,
+                "top-level pointer const is stripped while pointee const "
+                "stays");
+
+            const auto inner_ref_plain = skeletons_of(all, "inner_ref_plain");
+            const auto inner_ref_const = skeletons_of(all, "inner_ref_const");
+            cg::test::check(
+                r,
+                inner_ref_plain && inner_ref_const
+                    && *inner_ref_plain != *inner_ref_const,
+                "const qualifier inside reference parameter is preserved");
+
+            const auto rec_real = skeletons_of(all, "rec_real");
+            const auto rec_alias = skeletons_of(all, "rec_alias");
+            cg::test::check(
+                r,
+                rec_real && rec_alias && *rec_real == *rec_alias,
+                "record alias and top-level const share the canonical "
+                "skeleton");
+
+            const auto arr10 = skeletons_of(all, "arr10");
+            const auto arr20 = skeletons_of(all, "arr20");
+            cg::test::check(
+                r,
+                arr10 && arr20 && *arr10 != *arr20,
+                "constant-size array references distinguish array extents");
+
+            const auto fn_fixed = skeletons_of(all, "fn_fixed");
+            const auto fn_variadic = skeletons_of(all, "fn_variadic");
+            cg::test::check(
+                r,
+                fn_fixed && fn_variadic && *fn_fixed != *fn_variadic,
+                "variadic function pointer differs from fixed-arg pointer");
+
+            const auto mp_plain = skeletons_of(all, "mp_plain");
+            const auto mp_const = skeletons_of(all, "mp_const");
+            const auto mp_vol = skeletons_of(all, "mp_vol");
+            const auto mp_lref = skeletons_of(all, "mp_lref");
+            const auto mp_rref = skeletons_of(all, "mp_rref");
+            cg::test::check(
+                r,
+                mp_plain && mp_const && mp_vol && mp_lref && mp_rref
+                    && *mp_plain != *mp_const && *mp_plain != *mp_vol
+                    && *mp_const != *mp_vol && *mp_const != *mp_lref
+                    && *mp_lref != *mp_rref,
+                "member function pointer cv and ref qualifiers stay distinct");
+
+            const auto tpl_val = skeletons_of(all, "tpl_val", true);
+            const auto tpl_cval = skeletons_of(all, "tpl_cval", true);
+            const auto tpl_ref = skeletons_of(all, "tpl_ref", true);
+            const auto tpl_cref = skeletons_of(all, "tpl_cref", true);
+            const auto tpl_box = skeletons_of(all, "tpl_box", true);
+            const auto tpl_cbox = skeletons_of(all, "tpl_cbox", true);
+            cg::test::check(
+                r,
+                tpl_val && tpl_cval && *tpl_val == *tpl_cval && tpl_ref
+                    && tpl_cref && *tpl_ref != *tpl_cref && tpl_box && tpl_cbox
+                    && *tpl_box == *tpl_cbox,
+                "dependent parameter types strip top cv and keep inner ref cv");
+
+            const auto dep_mp = skeletons_of(all, "dep_mp", true);
+            cg::test::check(
+                r,
+                dep_mp.has_value() && dep_mp->size() == 1
+                    && !(*dep_mp)[0].empty(),
+                "dependent member pointer encodes safely without crashing");
+        }
+
+        // 3. decltype 空白差异：有无全局重载 operator& 产出相同骨架。
+        proj.put(
+            proj.base / "decl_hdr.hpp",
+            "template <typename C>\n"
+            "void set_infer(decltype(&C::Infer) fn) { (void)fn; }\n");
+        proj.put(proj.base / "decl_plain.cpp", "#include \"decl_hdr.hpp\"\n");
+        proj.put(
+            proj.base / "decl_overload.cpp",
+            "struct Tag {};\nint operator&(Tag);\n#include \"decl_hdr.hpp\"\n");
+        const cc::ParsedTu decl_plain_tu = parse_with_supplement(
+            index,
+            proj.root + "/decl_plain.cpp",
+            cpp_argv);
+        const cc::ParsedTu decl_overload_tu = parse_with_supplement(
+            index,
+            proj.root + "/decl_overload.cpp",
+            cpp_argv);
+        cg::test::check(
+            r,
+            decl_plain_tu.tu.valid() && decl_overload_tu.tu.valid(),
+            "decltype TUs parse cleanly");
+        if (decl_plain_tu.tu.valid() && decl_overload_tu.tu.valid())
+        {
+            const auto plain_all = collect(
+                decl_plain_tu.tu,
+                [](const CXCursor&) { return true; },
+                false);
+            const auto overload_all = collect(
+                decl_overload_tu.tu,
+                [](const CXCursor&) { return true; },
+                false);
+            const auto decl_plain = skeletons_of(plain_all, "set_infer", true);
+            const auto decl_overload =
+                skeletons_of(overload_all, "set_infer", true);
+            cg::test::check(
+                r,
+                decl_plain.has_value() && decl_overload.has_value()
+                    && *decl_plain == *decl_overload,
+                "decltype(&C::Infer) yields identical skeleton with or without "
+                "global operator&");
+        }
+    }
+
+    /**
+     * @brief 依赖长度数组形参骨架：跨翻译单元前置模板的非类型形参换名后
+     *        仍产同一骨架，元素限定词保留，声明与定义形参名不同仍同骨架。
+     */
+    void dependent_sized_array_skeletons(R& r)
+    {
+        const TempProj  proj{"ccg-skel-dep-arr-"};
+        const cc::Index index;
+        proj.put(
+            proj.base / "arr.hpp",
+            "#pragma once\n"
+            "template<typename T, size_t N> void f(const T (&)[N]);\n"
+            "template<typename T, size_t N> void f_plain(T (&)[N]);\n"
+            "template<typename T, size_t N> void f_decl(const T (&)[N]);\n");
+        proj.put(
+            proj.base / "a.cpp",
+            "using size_t = __SIZE_TYPE__;\n"
+            "template<class _Tp, size_t _Np> struct Prior "
+            "{ _Tp (&a)[_Np]; };\n"
+            "#include \"arr.hpp\"\n"
+            "template<typename T, size_t M> void f_decl(const T (&)[M]) {}\n");
+        proj.put(
+            proj.base / "b.cpp",
+            "using size_t = __SIZE_TYPE__;\n"
+            "template<class _Tp, size_t _SizeOfArray> struct Prior "
+            "{ _Tp (&a)[_SizeOfArray]; };\n"
+            "#include \"arr.hpp\"\n"
+            "template<typename T, size_t M> void f_decl(const T (&)[M]) {}\n");
+        const std::vector<std::string> cpp_argv{"-I", proj.root, "-std=c++20"};
+        const cc::ParsedTu             a_tu =
+            parse_with_supplement(index, proj.root + "/a.cpp", cpp_argv);
+        const cc::ParsedTu b_tu =
+            parse_with_supplement(index, proj.root + "/b.cpp", cpp_argv);
+        cg::test::check(
+            r,
+            a_tu.tu.valid() && b_tu.tu.valid(),
+            "dependent-sized array TUs parse cleanly");
+        if (!a_tu.tu.valid() || !b_tu.tu.valid())
+        {
+            return;
+        }
+        const auto a_all =
+            collect(a_tu.tu, [](const CXCursor&) { return true; }, false);
+        const auto b_all =
+            collect(b_tu.tu, [](const CXCursor&) { return true; }, false);
+        const auto a_main =
+            collect(a_tu.tu, [](const CXCursor&) { return true; }, true);
+        const auto b_main =
+            collect(b_tu.tu, [](const CXCursor&) { return true; }, true);
+        const auto f_a = skeletons_of(a_all, "f", true);
+        const auto f_b = skeletons_of(b_all, "f", true);
+        const auto p_a = skeletons_of(a_all, "f_plain", true);
+        const auto p_b = skeletons_of(b_all, "f_plain", true);
+        const auto decl_a = skeletons_of(a_all, "f_decl", true);
+        const auto def_a = skeletons_of(a_main, "f_decl", true);
+        const auto decl_b = skeletons_of(b_all, "f_decl", true);
+        const auto def_b = skeletons_of(b_main, "f_decl", true);
+        cg::test::check(
+            r,
+            f_a && f_b && p_a && p_b && decl_a && def_a && decl_b && def_b,
+            "all dependent-sized array skeletons are produced");
+        if (!f_a || !f_b || !p_a || !p_b || !decl_a || !def_a || !decl_b
+            || !def_b)
+        {
+            return;
+        }
+        cg::test::check(
+            r,
+            *f_a == *f_b && *p_a == *p_b,
+            "prior template NTTP renaming yields identical cross-TU skeletons");
+        cg::test::check(
+            r,
+            *f_a != *p_a && *f_b != *p_b,
+            "const T (&)[N] and T (&)[N] keep distinct element qualifiers");
+        cg::test::check(
+            r,
+            *decl_a == *def_a && *decl_b == *def_b,
+            "declaration N and definition M share the same skeleton");
+    }
+
+    /**
+     * @brief is_cxx_command 优先级单元测试：显式语言开关 > 标准版本 > 扩展名。
+     */
+    void is_cxx_command_cases(R& r)
+    {
+        cg::test::check(
+            r,
+            !cc::is_cxx_command("foo.c", std::vector<std::string>{}),
+            ".c defaults to C");
+        cg::test::check(
+            r,
+            cc::is_cxx_command("foo.cpp", std::vector<std::string>{}),
+            ".cpp defaults to C++");
+        cg::test::check(
+            r,
+            cc::is_cxx_command("foo.c", std::vector<std::string>{"-x", "c++"}),
+            "-x c++ overrides .c extension");
+        cg::test::check(
+            r,
+            !cc::is_cxx_command("foo.cpp", std::vector<std::string>{"-x", "c"}),
+            "-x c overrides .cpp extension");
+        cg::test::check(
+            r,
+            !cc::is_cxx_command(
+                "foo.cpp",
+                std::vector<std::string>{"-x", "c++", "-x", "c"}),
+            "later explicit language flag wins");
+        cg::test::check(
+            r,
+            !cc::is_cxx_command(
+                "foo.cpp",
+                std::vector<std::string>{"/Tc", "foo.cpp"}),
+            "MSVC force-C switch overrides .cpp extension");
+        cg::test::check(
+            r,
+            cc::is_cxx_command(
+                "foo.c",
+                std::vector<std::string>{"/Tp", "foo.c"}),
+            "MSVC force-C++ switch overrides .c extension");
+        cg::test::check(
+            r,
+            cc::is_cxx_command("foo.c", std::vector<std::string>{"-std=c++20"}),
+            "C++ standard switch marks .c as C++");
+        cg::test::check(
+            r,
+            cc::is_cxx_command("foo.c", std::vector<std::string>{"/std:c++20"}),
+            "MSVC C++ standard switch marks .c as C++");
+        cg::test::check(
+            r,
+            !cc::is_cxx_command("foo.h", std::vector<std::string>{"-std=c11"}),
+            "C standard switch marks header as C");
+        cg::test::check(
+            r,
+            !cc::is_cxx_command(
+                "foo.c",
+                std::vector<std::string>{"-std=c++20", "-x", "c"}),
+            "explicit language flag takes precedence over standard switch");
+    }
+
+    const cg::test::Registrar reg_arg_type_skeletons{
+        "clang.arg_type_skeletons",
+        &arg_type_skeletons_cases};
+    const cg::test::Registrar reg_dep_sized_array_skel{
+        "clang.dependent_sized_array_skeletons",
+        &dependent_sized_array_skeletons};
+    const cg::test::Registrar reg_is_cxx_command{
+        "clang.is_cxx_command",
+        &is_cxx_command_cases};
 
 } // namespace
 

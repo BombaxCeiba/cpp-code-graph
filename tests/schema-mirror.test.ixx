@@ -375,6 +375,7 @@ namespace
             {"is_constexpr", d::is_constexpr, e::is_constexpr},
             {"is_const", d::is_const, e::is_const},
             {"is_final", d::is_final, e::is_final},
+            {"from_cxx", d::from_cxx, e::from_cxx},
         };
         for (const Pair& p : pairs)
         {
@@ -439,14 +440,22 @@ namespace
         fn.scope = "shape";
         fn.file = "e:/src/a.cpp";
         fn.param_types = {"int", "char const*"};
-        fn.const_method = false;
         const std::int64_t sig = cg::util::sig_hash_of(fn.param_types);
-        const std::string  want =
+        fn.sig_hash = sig;
+        fn.const_method = false;
+        const std::string want =
             std::format("function|shape|area|e:/src/a.cpp|p{}", sig);
         cg::test::check(
             r,
             cg::extract::make_unique_key(fn) == want,
             "unique_key formula: function shape without const");
+
+        fn.param_types = {"_Bool", "const char *"};
+        cg::test::check(
+            r,
+            cg::extract::make_unique_key(fn) == want,
+            "unique_key formula: display param_types spelling does not alter "
+            "key");
 
         fn.const_method = true;
         cg::test::check(

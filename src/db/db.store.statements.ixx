@@ -57,14 +57,16 @@ namespace cg::db::store_detail
         FILE_BY_PATH,      // select file_id from files where path_id = ?
         FILE_HASH_BY_PATH, // select content_hash from files where path_id =
                            // ?
-        FILE_STATUS,    // update files set parse_status, ... where file_id = ?
-        FILE_HASH,      // update files set content_hash where file_id = ?
-        FILE_PATH,      // update files set path_id where file_id = ?
-        SYM_INSERT,     // insert symbols(...)，冲突 do nothing
-        SYM_BY_KEY,     // select sym_id from symbols where unique_key_id = ?
-        SYM_REFRESH,    // update symbols set ... where sym_id = ?
-        EDGE_INSERT,    // insert edges(...)，冲突 do nothing
-        EDGE_BY_KEY,    // select edge_id from edges where site key = ?
+        FILE_STATUS, // update files set parse_status, ... where file_id = ?
+        FILE_HASH,   // update files set content_hash where file_id = ?
+        FILE_PATH,   // update files set path_id where file_id = ?
+        SYM_INSERT,  // insert symbols(...)，冲突 do nothing
+        SYM_BY_KEY, // select sym_id, flags from symbols where unique_key_id = ?
+        SYM_REFRESH,             // update symbols set ... where sym_id = ?
+        SYM_REFRESH_KEEP_PARAMS, // update symbols set ...（保留
+                                 // param_types）where sym_id = ?
+        EDGE_INSERT,             // insert edges(...)，冲突 do nothing
+        EDGE_BY_KEY,             // select edge_id from edges where site key = ?
         EDGE_BUMP,      // update edges set occurrences = occurrences + ? where
                         // edge_id =
                         // ?
@@ -248,8 +250,9 @@ namespace cg::db::store_detail
                         s.templateParams = parameter(s.templateParams))
                     .on_conflict(s.uniqueKeyId)
                     .do_nothing()),
-            db.prepare(select(s.symId).from(s).where(
-                s.uniqueKeyId == parameter(s.uniqueKeyId))),
+            db.prepare(select(s.symId, s.flags)
+                           .from(s)
+                           .where(s.uniqueKeyId == parameter(s.uniqueKeyId))),
             db.prepare(update(s)
                            .set(
                                s.kindId = parameter(s.kindId),
@@ -262,6 +265,19 @@ namespace cg::db::store_detail
                                s.parentId = parameter(s.parentId),
                                s.flags = parameter(s.flags),
                                s.paramTypes = parameter(s.paramTypes),
+                               s.templateParams = parameter(s.templateParams))
+                           .where(s.symId == parameter(s.symId))),
+            db.prepare(update(s)
+                           .set(
+                               s.kindId = parameter(s.kindId),
+                               s.nameId = parameter(s.nameId),
+                               s.nsId = parameter(s.nsId),
+                               s.sigHash = parameter(s.sigHash),
+                               s.fileId = parameter(s.fileId),
+                               s.line = parameter(s.line),
+                               s.col = parameter(s.col),
+                               s.parentId = parameter(s.parentId),
+                               s.flags = parameter(s.flags),
                                s.templateParams = parameter(s.templateParams))
                            .where(s.symId == parameter(s.symId))),
             db.prepare(

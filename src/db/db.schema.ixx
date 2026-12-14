@@ -25,7 +25,7 @@ export namespace cg::db
      * 当前值不符的已存库在打开时直接拒绝，由 `ccg index --force` 重建
      * 文件；全新库由 ddl_statements 一步建成当前版本形态。
      */
-    inline constexpr int schema_version = 21;
+    inline constexpr int schema_version = 22;
 
     /** @brief 每次打开数据库时执行的 PRAGMA 清单。 */
     inline constexpr std::string_view open_pragmas[] = {
@@ -413,7 +413,7 @@ export namespace cg::db
      * @internal 与 schema_version 独立：只影响可丢弃再生的缓存行，不匹配
      * 时旧行整表清除，旧库无感升级。
      */
-    inline constexpr int head_cache_side_ver = 1;
+    inline constexpr int head_cache_side_ver = 2;
 
     /** @brief head_cache 载荷行（payload 为调用方编解码的不透明字节串，
      *        内含主文件锚的路径与哈希；ver = 侧版本#纪元的联合哈希，
@@ -816,6 +816,9 @@ export namespace cg::db
         // 最近覆盖唯一时的方法级 final 接力判定消费（类级证据与方法级
         // 证据的直连目标恒同，二者是封印证据的并集而非竞争）。
         inline constexpr std::uint32_t is_final = 0x400;
+        /** @brief 库中该符号行的显示拼写来自 C++ 翻译单元（增量仅 C
+         * 批时不覆写）。 */
+        inline constexpr std::uint32_t from_cxx = 0x800;
     } // namespace sym_flags
 
     /** @brief edges.attrs 位域字典。 */

@@ -41,14 +41,17 @@ export namespace cg::graph
             WaveFlush& operator=(WaveFlush&&) = delete;
 
             /**
-             * @brief 符号槽：首现建槽定序（SymId 分配序），末次载荷覆写
-             *        （与提交段 SymSlot 的首/末语义同构，载荷从解析产物搬移）。
+             * @brief 符号槽：首现建槽定序（SymId 分配序），载荷优先取 C++
+             *        翻译单元（已有 C++ 载荷时 C 翻译单元不覆写，同语言仍按
+             *        末次胜出；与提交段 SymSlot
+             * 语义同构，载荷从解析产物搬移）。
              */
             struct FlushSymSlot
             {
                 cg::extract::SymbolRec
-                            rec; // 末次出现载荷（搬移而来，槽序冻结后视图稳定）
-                std::string parent_key; // 末次载荷的父记录键（空 = 无父）
+                            rec; // 胜出载荷（搬移而来，槽序冻结后视图稳定）
+                std::string parent_key;       // 胜出载荷的父记录键（空 = 无父）
+                bool        from_cxx = false; // 槽内载荷是否来自 C++ 翻译单元
             };
 
             /** @brief 边槽的 TU 贡献（受限裸名按 TU 域分别解析的回放原料）。 */

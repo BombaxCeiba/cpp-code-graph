@@ -49,10 +49,10 @@ export namespace cg::analysis::snap
 {
 
     /** @brief 快照格式版本（头部 fmt_ver；布局或语义变更时递增，失配即弃）。 */
-    inline constexpr std::uint32_t format_version = 3;
+    inline constexpr std::uint32_t format_version = 4;
 
     /** @brief 头部的魔数。 */
-    inline constexpr std::string_view magic = "CCGSNAP3";
+    inline constexpr std::string_view magic = "CCGSNAP4";
 
     /** @brief 槽记录的定长字节数（文件内与内存里同构）。 */
     inline constexpr std::size_t slot_record_bytes = 144;
@@ -138,6 +138,7 @@ export namespace cg::analysis::snap
     };
     static_assert(sizeof(SlotRec) == slot_record_bytes);
     static_assert(std::is_trivially_copyable_v<SlotRec>);
+    static_assert(std::has_unique_object_representations_v<SlotRec>);
 
     /** @brief 行级别名边：槽下标与对方变量名的文本引用。 */
     struct RowAliasRec
@@ -147,18 +148,22 @@ export namespace cg::analysis::snap
         std::uint32_t rel_len = 0;
     };
     static_assert(sizeof(RowAliasRec) == 12);
+    static_assert(std::is_trivially_copyable_v<RowAliasRec>);
+    static_assert(std::has_unique_object_representations_v<RowAliasRec>);
 
-    /** @brief 指纹基线一条：命令摘要是文本引用（空摘要长度为零）。 */
+    /**
+     * @brief 指纹基线一条：文件编号加命令摘要文本引用（空摘要长度为零，无填
+     *        充字节）。
+     */
     struct FingerprintRec
     {
         std::int64_t  file_id = 0;
-        std::int64_t  mtime_ns = 0;
-        std::int64_t  size = 0;
         std::uint32_t digest_off = 0;
         std::uint32_t digest_len = 0;
-        std::uint32_t reserved = 0;
     };
-    static_assert(sizeof(FingerprintRec) == 40);
+    static_assert(sizeof(FingerprintRec) == 16);
+    static_assert(std::is_trivially_copyable_v<FingerprintRec>);
+    static_assert(std::has_unique_object_representations_v<FingerprintRec>);
 
     /**
      * @brief 一份快照的合成产物（写侧装配；读侧不物化成它）。
@@ -197,6 +202,8 @@ export namespace cg::analysis::snap
             std::uint64_t text_bytes;
         };
         static_assert(sizeof(HeaderPod) == 80);
+        static_assert(std::is_trivially_copyable_v<HeaderPod>);
+        static_assert(std::has_unique_object_representations_v<HeaderPod>);
 
         /** @brief 段目录条目（24 字节）。 */
         struct SegEntryPod
@@ -207,6 +214,8 @@ export namespace cg::analysis::snap
             std::uint64_t bytes;
         };
         static_assert(sizeof(SegEntryPod) == 24);
+        static_assert(std::is_trivially_copyable_v<SegEntryPod>);
+        static_assert(std::has_unique_object_representations_v<SegEntryPod>);
 
         /** @brief 段的个数（目录条数）：文本、槽记录、区段、静态类型、
          *        源文件、行级别名、指纹、保留。 */
@@ -219,7 +228,7 @@ export namespace cg::analysis::snap
         [[nodiscard]]
         inline auto layout_digest() -> std::uint64_t
         {
-            const std::array<std::uint64_t, 31> words{
+            const std::array<std::uint64_t, 33> words{
                 sizeof(SlotRec),
                 offsetof(SlotRec, owner_id),
                 offsetof(SlotRec, var_id),
@@ -250,6 +259,9 @@ export namespace cg::analysis::snap
                 offsetof(SlotRec, ret_var),
                 sizeof(HeaderPod),
                 sizeof(FingerprintRec),
+                offsetof(FingerprintRec, file_id),
+                offsetof(FingerprintRec, digest_off),
+                offsetof(FingerprintRec, digest_len),
             };
             return cg::util::xxhash::hash64(std::as_bytes(std::span{words}));
         }
@@ -448,11 +460,8 @@ export namespace cg::analysis::snap
             fps.push_back(
                 FingerprintRec{
                     .file_id = fp.file_id,
-                    .mtime_ns = fp.mtime_ns,
-                    .size = fp.size,
                     .digest_off = ref.first,
-                    .digest_len = ref.second,
-                    .reserved = 0});
+                    .digest_len = ref.second});
         }
         header.text_bytes = text.size();
 
@@ -529,7 +538,7 @@ export namespace cg::analysis::snap
         SnapshotImage() = default;
 
         /**
-         * @brief 建立映射并校验：浅查、整体哈希、指纹对称差。
+         * @brief 建立映射并校验：浅查、整体哈希、指纹键对称差。
          *
          * @internal 任何一步失败都返回空的可选对象并把原因写进 miss_reason
          *           （哈希通过之前不读任何一条记录）；返回的对象映射必然
@@ -592,7 +601,10 @@ export namespace cg::analysis::snap
             return text_;
         }
 
-        /** @brief 指纹对称差报出的脏文件（调用方的脏文件集之外的补充）。 */
+        /**
+         * @brief 指纹键对称差报出的脏文件（只比文件编号与命令摘要构成的键
+         *        是否在集合中，作为调用方脏文件集之外的补充）。
+         */
         [[nodiscard]]
         auto dirty_files() const noexcept
             -> const std::unordered_set<cg::db::FileId>&
@@ -661,7 +673,9 @@ export namespace cg::analysis::snap
         const auto* head = reinterpret_cast<const HeaderPod*>(bytes.data());
         if (std::memcmp(head->magic, magic.data(), magic.size()) != 0)
         {
-            if (std::memcmp(bytes.data(), "CCGSNAP1", 8) == 0)
+            const std::string_view got_magic{head->magic, magic.size()};
+            if (got_magic == "CCGSNAP1" || got_magic == "CCGSNAP2"
+                || got_magic == "CCGSNAP3")
             {
                 // 旧格式：魔数不同，按版本不符报。
                 return reject(miss_reason, "fmt-ver");
@@ -737,20 +751,19 @@ export namespace cg::analysis::snap
         {
             return reject(miss_reason, "counts");
         }
-        // 指纹对称差 → 补充脏文件集。
-        struct FpVal
-        {
-            std::int64_t mtime_ns;
-            std::int64_t size;
-        };
-        using FpKey = std::pair<cg::db::FileId, std::string>;
-        std::map<FpKey, FpVal> fp_now;
+        // 指纹键对称差（只比文件编号与命令摘要构成的键是否在集合中）→ 补充
+        // 脏文件集（有序连续数组归并，避免红黑树节点逐条堆分配）。
+        using FpKey = std::pair<cg::db::FileId, std::string_view>;
+        std::vector<FpKey> fp_now;
+        fp_now.reserve(fingerprints_now.size());
         for (const cg::db::FingerprintRow& fp : fingerprints_now)
         {
-            fp_now.emplace(
-                FpKey{fp.file_id, fp.cmd_digest},
-                FpVal{fp.mtime_ns, fp.size});
+            fp_now.emplace_back(fp.file_id, std::string_view{fp.cmd_digest});
         }
+        std::ranges::sort(fp_now);
+        const auto [now_dup_begin, now_dup_end] = std::ranges::unique(fp_now);
+        fp_now.erase(now_dup_begin, now_dup_end);
+
         const std::span<const std::byte> text_bytes = image.segment(0);
         const std::string_view           text{
             reinterpret_cast<const char*>(text_bytes.data()),
@@ -758,34 +771,45 @@ export namespace cg::analysis::snap
         image.text_ = text;
         const auto* fp_recs =
             reinterpret_cast<const FingerprintRec*>(image.segment(6).data());
-        std::map<FpKey, FpVal> fp_base;
+        std::vector<FpKey> fp_base;
+        fp_base.reserve(static_cast<std::size_t>(head->fp_count));
         for (std::size_t i = 0; i < head->fp_count; ++i)
         {
             const FingerprintRec& rec = fp_recs[i];
-            const FpKey           key{
+            fp_base.emplace_back(
                 rec.file_id,
-                std::string{text.substr(rec.digest_off, rec.digest_len)}};
-            if (!fp_base.emplace(key, FpVal{rec.mtime_ns, rec.size}).second)
+                text.substr(rec.digest_off, rec.digest_len));
+        }
+        std::ranges::sort(fp_base);
+        if (std::ranges::adjacent_find(fp_base) != fp_base.end())
+        {
+            return reject(miss_reason, "fp-dup");
+        }
+        std::size_t base_i = 0;
+        std::size_t now_i = 0;
+        while (base_i < fp_base.size() && now_i < fp_now.size())
+        {
+            if (fp_base[base_i] < fp_now[now_i])
             {
-                return reject(miss_reason, "fp-dup");
+                image.dirty_files_.insert(fp_base[base_i++].first);
+            }
+            else if (fp_now[now_i] < fp_base[base_i])
+            {
+                image.dirty_files_.insert(fp_now[now_i++].first);
+            }
+            else
+            {
+                ++base_i;
+                ++now_i;
             }
         }
-        for (const auto& [key, val] : fp_base)
+        while (base_i < fp_base.size())
         {
-            const auto it = fp_now.find(key);
-            if (it == fp_now.end() || it->second.mtime_ns != val.mtime_ns
-                || it->second.size != val.size)
-            {
-                image.dirty_files_.insert(key.first);
-            }
+            image.dirty_files_.insert(fp_base[base_i++].first);
         }
-        for (const auto& [key, val] : fp_now)
+        while (now_i < fp_now.size())
         {
-            (void)val;
-            if (!fp_base.contains(key))
-            {
-                image.dirty_files_.insert(key.first);
-            }
+            image.dirty_files_.insert(fp_now[now_i++].first);
         }
         image.slots_ = {
             reinterpret_cast<const SlotRec*>(image.segment(1).data()),

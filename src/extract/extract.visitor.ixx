@@ -377,6 +377,7 @@ export namespace cg::extract
             SymbolRec s = base_symbol(c, kind, loc, file);
             s.name = cg::clang::spelling(c);
             s.param_types = cg::clang::arg_type_spellings(c);
+            s.sig_hash = sig_hash_of(cg::clang::arg_type_skeletons(c));
             s.const_method = cg::clang::is_const_method(c);
             if (s.const_method)
             {

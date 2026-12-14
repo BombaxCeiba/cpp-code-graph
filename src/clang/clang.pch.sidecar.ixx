@@ -14,6 +14,7 @@ import cg.util.cstd;
 import cg.clang.capi;
 import cg.clang.driver;
 import cg.clang.compile_db;
+import cg.clang.tu.argv;
 import cg.clang.bmi;
 import cg.clang.pch.paths;
 
@@ -203,45 +204,17 @@ export namespace cg::clang
         }
 
         /**
-         * @brief producer TU 是否为 C++。
+         * @brief 预编译头生产者翻译单元是否为 C++。
          *
-         * @internal 优先级：显式 `-x`/`/Tc`/`/Tp` > 输入文件扩展名 > 默认 C++。
-         * 语言决定使用哪条驱动器搜索链（C++ vs C）以及哪个环境变量
-         * （CPLUS_INCLUDE_PATH vs C_INCLUDE_PATH）。
+         * @internal 复用 cg::clang::is_cxx_command，保持生产者与普通翻译单元
+         *           的语言判定口径完全一致。
          */
         [[nodiscard]]
         inline auto producer_is_cxx(
             const std::vector<std::string>& argv,
             const std::string&              input) -> bool
         {
-            for (std::size_t i = 0; i < argv.size(); ++i)
-            {
-                const std::string& a = argv[i];
-                if (a == "-x" && i + 1 < argv.size())
-                {
-                    const std::string& lang = argv[i + 1];
-                    if (lang == "c" || lang == "c-header"
-                        || lang == "cpp-output")
-                    {
-                        return false;
-                    }
-                    if (lang == "c++" || lang == "c++-header")
-                    {
-                        return true;
-                    }
-                }
-                if (a == "/Tc" || a.starts_with("/Tc"))
-                {
-                    return false;
-                }
-                if (a == "/Tp" || a.starts_with("/Tp"))
-                {
-                    return true;
-                }
-            }
-            const std::string ext = cg::util::ascii_lower(
-                std::filesystem::path{input}.extension().string());
-            return !(ext == ".c" || ext == ".i");
+            return is_cxx_command(input, argv);
         }
 
         /** @brief 从 argv 收集 include 搜索目录（已绝对化）。 */

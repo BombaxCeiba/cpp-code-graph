@@ -274,8 +274,7 @@ namespace
             cg::test::check(
                 r,
                 scale_i->unique_key != scale_d->unique_key
-                    && ex::sig_hash_of(scale_i->param_types)
-                           != ex::sig_hash_of(scale_d->param_types),
+                    && scale_i->sig_hash != scale_d->sig_hash,
                 "overload pair has distinct keys and sig hashes");
         }
 

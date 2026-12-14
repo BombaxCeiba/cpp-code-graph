@@ -138,6 +138,31 @@ namespace cg::db::store_detail
             -> std::vector<EdgeRow>;
     };
 
+    namespace
+    {
+        /**
+         * @brief 绑定符号插入与两条符号刷新语句共用的九个字段。
+         */
+        template <typename Stmt>
+        void bind_symbol_write_common(
+            Stmt&              st,
+            StrId              name_id,
+            StrId              ns_id,
+            const SymbolWrite& w)
+        {
+            st.parameters.kindId = to_id(w.kind);
+            st.parameters.nameId = name_id;
+            st.parameters.nsId = ns_id;
+            st.parameters.sigHash = w.sig_hash;
+            st.parameters.fileId = w.file_id;
+            st.parameters.line = w.line;
+            st.parameters.col = w.col;
+            st.parameters.parentId = w.parent_id;
+            st.parameters.templateParams =
+                to_opt_string_param(w.template_params);
+        }
+    } // namespace
+
     auto GraphStoreSymbols::upsert_symbol(const SymbolWrite& w) -> SymId
     {
         const StrId key_id = intern(w.unique_key);
@@ -146,17 +171,9 @@ namespace cg::db::store_detail
 
         auto& ins = std::get<SYM_INSERT>(*impl_->st_);
         ins.parameters.uniqueKeyId = key_id;
-        ins.parameters.kindId = to_id(w.kind);
-        ins.parameters.nameId = name_id;
-        ins.parameters.nsId = ns_id;
-        ins.parameters.sigHash = w.sig_hash;
-        ins.parameters.fileId = w.file_id;
-        ins.parameters.line = w.line;
-        ins.parameters.col = w.col;
-        ins.parameters.parentId = w.parent_id;
+        bind_symbol_write_common(ins, name_id, ns_id, w);
         ins.parameters.flags = static_cast<std::int64_t>(w.flags);
         ins.parameters.paramTypes = to_opt_string_param(w.param_types);
-        ins.parameters.templateParams = to_opt_string_param(w.template_params);
         const auto result = impl_->run(ins);
         if (result.affected_rows != 0)
         {
@@ -165,27 +182,36 @@ namespace cg::db::store_detail
 
         auto& sel = std::get<SYM_BY_KEY>(*impl_->st_);
         sel.parameters.uniqueKeyId = key_id;
-        SymId existing = 0;
+        SymId         existing = 0;
+        std::uint32_t existing_flags = 0;
         {
             auto rows = impl_->run(sel);
             for (const auto& row : rows)
             {
                 existing = static_cast<SymId>(row.symId);
+                existing_flags = static_cast<std::uint32_t>(
+                    static_cast<std::int64_t>(row.flags));
             }
+        }
+        // 本批只有 C 发射者而库中既有行来自 C++ 时，保留库里已有的 C++ 参数
+        // 显示拼写与 from_cxx 标志位，防止增量运行改写为 C 拼写。
+        const bool keep_cxx_params = (existing_flags & sym_flags::from_cxx) != 0
+                                     && (w.flags & sym_flags::from_cxx) == 0;
+        if (keep_cxx_params)
+        {
+            auto& upd = std::get<SYM_REFRESH_KEEP_PARAMS>(*impl_->st_);
+            upd.parameters.symId = existing;
+            bind_symbol_write_common(upd, name_id, ns_id, w);
+            upd.parameters.flags =
+                static_cast<std::int64_t>(w.flags | sym_flags::from_cxx);
+            impl_->run(upd);
+            return existing;
         }
         auto& upd = std::get<SYM_REFRESH>(*impl_->st_);
         upd.parameters.symId = existing;
-        upd.parameters.kindId = to_id(w.kind);
-        upd.parameters.nameId = name_id;
-        upd.parameters.nsId = ns_id;
-        upd.parameters.sigHash = w.sig_hash;
-        upd.parameters.fileId = w.file_id;
-        upd.parameters.line = w.line;
-        upd.parameters.col = w.col;
-        upd.parameters.parentId = w.parent_id;
+        bind_symbol_write_common(upd, name_id, ns_id, w);
         upd.parameters.flags = static_cast<std::int64_t>(w.flags);
         upd.parameters.paramTypes = to_opt_string_param(w.param_types);
-        upd.parameters.templateParams = to_opt_string_param(w.template_params);
         impl_->run(upd);
         return existing;
     }

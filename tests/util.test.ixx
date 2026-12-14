@@ -5,6 +5,7 @@ export module cg.test.util;
 
 import std;
 import cg.util;
+import cg.util.cpplex;
 import cg.util.cstd;
 import cg.test.harness;
 
@@ -2509,6 +2510,138 @@ namespace
     const cg::test::Registrar reg_ts_lifecycle{
         "util.treesit_lifecycle",
         &treesit_lifecycle_cases};
+
+    /**
+     * @brief 轻量级 C++ 词法切分器五条规则与边界回归测试。
+     */
+    void cpplex_tokenize_rules(R& r)
+    {
+        using cg::util::cpplex::join_tokens;
+        using cg::util::cpplex::normalize_tokens;
+        using cg::util::cpplex::tokenize;
+
+        // 规则 1：空白跳过，仅差空白的类型写法规范化后完全相同。
+        cg::test::check(
+            r,
+            join_tokens({}).empty(),
+            "join_tokens on an empty span returns an empty string");
+        {
+            const std::vector<std::string_view> toks =
+                tokenize("const type-parameter-0-0");
+            cg::test::check(
+                r,
+                join_tokens(std::span{toks}.subspan(1))
+                    == "type - parameter - 0 - 0",
+                "join_tokens concatenates a subspan with single spaces");
+        }
+        cg::test::check(
+            r,
+            normalize_tokens("decltype(&C::X)")
+                == normalize_tokens("decltype(& C::X)"),
+            "rule 1: whitespace around & collapses to identical tokens");
+        cg::test::check(
+            r,
+            normalize_tokens("decltype(\t & \n C :: X )")
+                == normalize_tokens("decltype(&C::X)"),
+            "rule 1: tabs and newlines are skipped");
+        cg::test::check(
+            r,
+            normalize_tokens("   \t\r\n  ").empty(),
+            "rule 1: whitespace-only input produces empty string");
+
+        // 规则 2：字符串与字符字面量原样保留，识别编码前缀、转义与原始字符串。
+        cg::test::check(
+            r,
+            normalize_tokens("decltype(f(\"a b\"))")
+                != normalize_tokens("decltype(f(\"ab\"))"),
+            "rule 2: whitespace inside string literal stays significant");
+        cg::test::check(
+            r,
+            normalize_tokens("decltype(f(\"a  b\"))")
+                != normalize_tokens("decltype(f(\"a b\"))"),
+            "rule 2: double space inside string literal is preserved");
+        const std::vector<std::string_view> escaped =
+            tokenize("f(\"a \\\" b\", '\\'')");
+        cg::test::check(
+            r,
+            escaped.size() == 6 && escaped[2] == "\"a \\\" b\""
+                && escaped[4] == "'\\''",
+            "rule 2: escaped quotes stay inside string and char literals");
+        cg::test::check(
+            r,
+            normalize_tokens("f(u8\"a b\", u\"c d\", U\"e f\", L\"g h\")")
+                == "f ( u8\"a b\" , u\"c d\" , U\"e f\" , L\"g h\" )",
+            "rule 2: encoding prefixes stay attached to string literals");
+        cg::test::check(
+            r,
+            normalize_tokens("f(L' ', u8'a', u'b', U'c')")
+                == "f ( L' ' , u8'a' , u'b' , U'c' )",
+            "rule 2: encoding prefixes stay attached to char literals");
+        cg::test::check(
+            r,
+            normalize_tokens("decltype(f(R\"delim(a  b)delim\"))")
+                != normalize_tokens("decltype(f(R\"delim(a b)delim\"))"),
+            "rule 2: raw string with custom delimiter preserves internal "
+            "spaces");
+        const std::vector<std::string_view> raw_u8 =
+            tokenize("u8R\"tag(x \" ) y)tag\"");
+        cg::test::check(
+            r,
+            raw_u8.size() == 1 && raw_u8[0] == "u8R\"tag(x \" ) y)tag\"",
+            "rule 2: u8R raw string ignores embedded quote and bare paren");
+        // 前缀后面不是引号时必须按普通标识符处理。
+        const std::vector<std::string_view> not_prefix =
+            tokenize("u8foo L_bar R(x) u8R_val");
+        cg::test::check(
+            r,
+            not_prefix.size() == 7 && not_prefix[0] == "u8foo"
+                && not_prefix[1] == "L_bar" && not_prefix[2] == "R"
+                && not_prefix[3] == "(" && not_prefix[6] == "u8R_val",
+            "rule 2: prefix letters without quote remain ordinary identifiers");
+
+        // 规则 3：预处理数字走到头（含指数正负号与数字分隔符）。
+        cg::test::check(
+            r,
+            normalize_tokens("1e+5") != normalize_tokens("1e + 5"),
+            "rule 3: 1e+5 stays one token, distinct from 1e + 5");
+        cg::test::check(
+            r,
+            normalize_tokens("0x1.fp-3") != normalize_tokens("0x1.fp - 3"),
+            "rule 3: hex float exponent sign stays in preprocessing number");
+        const std::vector<std::string_view> nums =
+            tokenize("1'000'000 .5f 1+2");
+        cg::test::check(
+            r,
+            nums.size() == 5 && nums[0] == "1'000'000" && nums[1] == ".5f"
+                && nums[2] == "1" && nums[3] == "+" && nums[4] == "2",
+            "rule 3: digit separator, leading dot float, and non-exponent +");
+
+        // 规则 4：标识符与关键字边界不粘连。
+        cg::test::check(
+            r,
+            normalize_tokens("unsigned int") != normalize_tokens("unsignedint"),
+            "rule 4: adjacent keywords stay separated from merged identifier");
+
+        // 规则 5：标点按 C++ 运算符表最长匹配切分。
+        cg::test::check(
+            r,
+            normalize_tokens("a::b") == normalize_tokens("a :: b"),
+            "rule 5: scope operator :: is one token");
+        cg::test::check(
+            r,
+            normalize_tokens("a->b") != normalize_tokens("a - > b"),
+            "rule 5: arrow operator -> differs from spaced - >");
+        const std::vector<std::string_view> ops = tokenize("a->*b<<=c<=>d...");
+        cg::test::check(
+            r,
+            ops.size() == 8 && ops[1] == "->*" && ops[3] == "<<="
+                && ops[5] == "<=>" && ops[7] == "...",
+            "rule 5: three-character operators match greedily");
+    }
+
+    const cg::test::Registrar reg_cpplex{
+        "util.cpplex_tokenize_rules",
+        &cpplex_tokenize_rules};
 
 } // namespace
 

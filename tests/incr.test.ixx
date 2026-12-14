@@ -163,6 +163,7 @@ namespace
         bool force = false;
         bool dry_run = false;
         bool paranoid = false;
+        bool defer_dispatch = false;
     };
 
     [[nodiscard]]
@@ -179,6 +180,7 @@ namespace
         opt.force = o.force;
         opt.dry_run = o.dry_run;
         opt.paranoid = o.paranoid;
+        opt.defer_dispatch = o.defer_dispatch;
         opt.progress = false;
         opt.compile_db_path = cdb;
         opt.db_path = db_file.string();
@@ -5020,13 +5022,22 @@ namespace
         cut_tail(snap_file, 8);
         expect_snapshot_run(r, tree, db_inc, "truncated", "miss:size", facts);
 
-        // 旧格式的文件（魔数 CCGSNAP1），字节数相同：按版本不符拒。
+        // 旧格式的文件（魔数 CCGSNAP1 与 CCGSNAP3），字节数相同：均按版本不
+        // 符拒。
         patch_bytes(snap_file, 0, "CCGSNAP1");
         expect_snapshot_run(
             r,
             tree,
             db_inc,
             "old format",
+            "miss:fmt-ver",
+            facts);
+        patch_bytes(snap_file, 0, "CCGSNAP3");
+        expect_snapshot_run(
+            r,
+            tree,
+            db_inc,
+            "old format v3",
             "miss:fmt-ver",
             facts);
 
@@ -5101,6 +5112,74 @@ namespace
     const cg::test::Registrar reg_snapshot_gate{
         "incr.snapshot.verdict_gate",
         &snapshot_verdict_gate};
+
+    /**
+     * @brief 触碰单个文件的修改时间（内容不变）再跑增量：快照命中、报的脏
+     *        文件为零、重建的槽为零、分析面不变。
+     */
+    void snapshot_touch_mtime_no_dirty(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "snapshot-touch"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        copy_tree(fs::path{std::string_view{fixture_dir}}, tree);
+        const fs::path    db_inc = base / "inc.db";
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "snapshot-touch baseline indexes full and clean");
+        const AnalysisFacts facts = analysis_facts(db_inc, strip);
+        cg::test::check(
+            r,
+            !facts.analysis.slots.empty(),
+            "snapshot-touch baseline produces analysis slots");
+
+        std::error_code ec;
+        const auto      later =
+            fs::file_time_type::clock::now() + std::chrono::hours{1};
+        fs::last_write_time(tree / "main.cpp", later, ec);
+        cg::test::check(r, !ec, "touched main.cpp modification time");
+
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 0 && second.fresh == 0,
+            std::format(
+                "mtime-only touch skips reparsing (mode {}, failed {}, stale "
+                "{}, fresh {})",
+                second.mode,
+                second.failed,
+                second.stale,
+                second.fresh));
+        const std::string snap_state =
+            meta_value(db_inc, "analysis_snap_state").value_or("?");
+        const std::string snap_dirty =
+            meta_value(db_inc, "analysis_snap_dirty_files").value_or("?");
+        const std::string snap_rebuilt =
+            meta_value(db_inc, "analysis_snap_rebuilt_slots").value_or("?");
+        cg::test::check(
+            r,
+            snap_state == "hit" && snap_dirty == "0" && snap_rebuilt == "0",
+            std::format(
+                "mtime-only touch keeps snapshot clean (state {}, dirty {}, "
+                "rebuilt {})",
+                snap_state,
+                snap_dirty,
+                snap_rebuilt));
+        cg::test::check(
+            r,
+            same_facts(analysis_facts(db_inc, strip), facts),
+            "mtime-only touch leaves the analysis result unchanged");
+    }
+
+    const cg::test::Registrar reg_snapshot_touch{
+        "incr.snapshot.touch_mtime_no_dirty",
+        &snapshot_touch_mtime_no_dirty};
 
     // ------------------------------------------------ 扇入延迟/收敛
     // ------------ 扇入等价回归（修复的固化）：生成共享头扇入语料
@@ -5343,6 +5422,187 @@ namespace
     const cg::test::Registrar reg_fanin{
         "incr.equiv.fanin_defer_converge",
         &equiv_fanin_defer_converge};
+
+    /**
+     * @brief 判断归一化边集中是否存在目标键含 dst_substr 的虚派发边。
+     */
+    [[nodiscard]]
+    auto has_vd_edge_to(const Normalized& norm, std::string_view dst_substr)
+        -> bool
+    {
+        const std::string kind = std::format(
+            " | {} | ",
+            static_cast<int>(db::EdgeType::VirtualDispatch));
+        for (const std::string& e : norm.edges)
+        {
+            const std::size_t arrow = e.find(" -> ");
+            const std::size_t sep = e.find(kind);
+            if (arrow != std::string::npos && sep != std::string::npos
+                && sep >= arrow + 4)
+            {
+                const std::string_view dst{
+                    e.data() + arrow + 4,
+                    sep - (arrow + 4)};
+                if (dst.find(dst_substr) != std::string_view::npos)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 延迟批改过文件并删掉一个文件后，不跑收敛批、直接跑一个普通的
+     *        非延迟批：快照命中且把滞后名单里的存活文件并入脏文件集重建槽
+     *        与派发边、跳过已抹除路径不重建文件行，结果与全量参照逐行相同。
+     */
+    void equiv_defer_then_plain_batch(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "defer-then-plain"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        std::error_code ec;
+        fs::create_directories(tree, ec);
+        write_file(
+            tree / "iface.h",
+            "#pragma once\nnamespace dtp {\nstruct Base {\n"
+            "    virtual int run() = 0;\n"
+            "    virtual ~Base() = default;\n};\n"
+            "struct ImplA : Base {\n"
+            "    int run() override { return 1; }\n};\n"
+            "struct ImplB : Base {\n"
+            "    int run() override { return 2; }\n};\n"
+            "} // namespace dtp\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"iface.h\"\nnamespace dtp {\n"
+            "int invoke(Base* p) { return p->run(); }\n"
+            "int drive() { ImplA a; return invoke(&a); }\n"
+            "} // namespace dtp\n");
+        write_file(tree / "b.cpp", "int helper() { return 10; }\n");
+        write_file(tree / "c.cpp", "int doomed_helper() { return 99; }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp", "c.cpp"});
+
+        const fs::path    db_inc = base / "inc.db";
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0
+                && first.dispatch_edges > 0,
+            "defer-then-plain baseline indexes full with dispatch edges");
+        {
+            const Normalized base_norm = normalize(db_inc, strip);
+            cg::test::check(
+                r,
+                has_vd_edge_to(base_norm, "dtp::ImplA|run")
+                    && !has_vd_edge_to(base_norm, "dtp::ImplB|run"),
+                "baseline dispatches to ImplA::run only");
+        }
+
+        // 延迟批：改 a.cpp 的动态类型源为 ImplB（继承关系不变；额外带一行
+        // 注释改变文件长度，避免与首轮落在同一文件系统时间刻度时被 stat 快
+        // 路径跳过），并移除 c.cpp。
+        write_file(
+            tree / "a.cpp",
+            "#include \"iface.h\"\n// deferred batch switches target to ImplB\n"
+            "namespace dtp {\n"
+            "int invoke(Base* p) { return p->run(); }\n"
+            "int drive() { ImplB b; return invoke(&b); }\n"
+            "} // namespace dtp\n");
+        (void)fs::remove(tree / "c.cpp", ec);
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const cg::graph::IndexSummary deferred =
+            index_tree(tree, db_inc, {.defer_dispatch = true});
+        cg::test::check(
+            r,
+            deferred.mode == "incremental" && deferred.failed == 0
+                && deferred.stale == 1 && deferred.purged_files == 1,
+            std::format(
+                "deferred batch reparses a.cpp and purges c.cpp (mode {}, "
+                "failed {}, stale {}, purged {})",
+                deferred.mode,
+                deferred.failed,
+                deferred.stale,
+                deferred.purged_files));
+        cg::test::check(
+            r,
+            meta_value(db_inc, "dispatch_stale").has_value()
+                && meta_value(db_inc, "dispatch_stale_files").has_value(),
+            "deferred batch marks dispatch_stale and dispatch_stale_files");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                virtual_dispatch_count(store) == 0,
+                "deferred batch erases dirty vd edges");
+        }
+
+        // 不跑收敛批，只改无关的 b.cpp 后直接跑一个普通的非延迟批。
+        append_file(tree / "b.cpp", "\n// plain batch edit\n");
+        const cg::graph::IndexSummary plain = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            plain.mode == "incremental" && plain.failed == 0 && plain.stale == 1
+                && plain.dispatch_edges > 0,
+            std::format(
+                "plain batch after deferred batch converges (mode {}, failed "
+                "{}, stale {}, vd {})",
+                plain.mode,
+                plain.failed,
+                plain.stale,
+                plain.dispatch_edges));
+        cg::test::check(
+            r,
+            !meta_value(db_inc, "dispatch_stale").has_value()
+                && !meta_value(db_inc, "dispatch_stale_files").has_value(),
+            "plain batch clears dispatch_stale and dispatch_stale_files");
+        cg::test::check(
+            r,
+            meta_value(db_inc, "analysis_snap_state").value_or("?") == "hit",
+            std::format(
+                "plain batch restores via snapshot hit (got {})",
+                meta_value(db_inc, "analysis_snap_state").value_or("?")));
+        cg::test::check(
+            r,
+            !db_has_file_suffix(db_inc, "c.cpp"),
+            "plain batch does not resurrect erased c.cpp from "
+            "dispatch_stale_files");
+        {
+            const Normalized after_norm = normalize(db_inc, strip);
+            cg::test::check(
+                r,
+                !has_vd_edge_to(after_norm, "dtp::ImplA|run")
+                    && has_vd_edge_to(after_norm, "dtp::ImplB|run"),
+                "plain batch rebuilds a.cpp slots and dispatches to "
+                "ImplB::run");
+        }
+        compare_full_reference_with(
+            r,
+            base,
+            tree,
+            db_inc,
+            "defer-then-plain",
+            "full",
+            [&](const FullReference& ref)
+            {
+                const std::string strip_ref =
+                    cg::util::norm_path(ref.tree.generic_string());
+                cg::test::check(
+                    r,
+                    same_facts(
+                        analysis_facts(db_inc, strip),
+                        analysis_facts(ref.db, strip_ref)),
+                    "defer-then-plain analysis slots and sites match full "
+                    "reference");
+            });
+    }
+
+    const cg::test::Registrar reg_defer_then_plain{
+        "incr.equiv.defer_then_plain_batch",
+        &equiv_defer_then_plain_batch};
 
     // -------------------------------------------- 特化净增批升级等价
     // ----------
@@ -6417,6 +6677,195 @@ namespace
     const cg::test::Registrar reg_declared_pch_commit{
         "incr.declared_pch.cmake_corpus_commit_survives_reachability_sweep",
         &declared_pch_cmake_corpus_commit};
+
+    /**
+     * @brief 写入混合头文件语料（mix.h + a.c + b.cpp），按顺序生成编译数据库。
+     *
+     * @param tree      语料根目录。
+     * @param cpp_first 为真时 compile_commands.json 把 b.cpp 排在 a.c 之前。
+     */
+    void write_mixed_c_cxx_corpus(const fs::path& tree, bool cpp_first)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "mix.h",
+            "#ifndef __cplusplus\n"
+            "#include <stdbool.h>\n"
+            "#endif\n"
+            "#include <stddef.h>\n"
+            "static inline int mix_bool(bool flag) { return flag ? 1 : 0; }\n"
+            "static inline int mix_wchar(wchar_t ch) { return (int)ch; }\n"
+            "static inline void mix_noproto(void (*cb)()) { (void)cb; }\n");
+        write_file(
+            tree / "a.c",
+            "#include \"mix.h\"\n"
+            "int use_c(void) { return mix_bool(true); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"mix.h\"\n"
+            "int use_cpp() { return mix_bool(true); }\n");
+        constexpr std::string_view c_entry =
+            "  {\"directory\": \".\", \"file\": \"a.c\", \"command\": "
+            "\"cc -I . -std=c11 -c a.c -o a.o\"}";
+        constexpr std::string_view cpp_entry =
+            "  {\"directory\": \".\", \"file\": \"b.cpp\", \"command\": "
+            "\"c++ -std=c++23 -I . -c b.cpp -o b.o\"}";
+        write_file(
+            tree / "compile_commands.json",
+            cpp_first ? std::format("[\n{},\n{}\n]\n", cpp_entry, c_entry)
+                      : std::format("[\n{},\n{}\n]\n", c_entry, cpp_entry));
+    }
+
+    /**
+     * @brief 校验库内混合头文件关键符号形态：mix_bool 占唯一一行且显示拼写
+     *        固定为 C++ 的 ["bool"]；mix_wchar 与 mix_noproto 仍各占两行。
+     */
+    void check_mixed_header_symbols(
+        R&               r,
+        const fs::path&  db_file,
+        std::string_view label)
+    {
+        db::GraphStore                 store{db_file.string()};
+        std::vector<db::FullSymbolRow> bool_rows;
+        std::size_t                    wchar_count = 0;
+        std::size_t                    noproto_count = 0;
+        for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+        {
+            if (s.name == "mix_bool")
+            {
+                bool_rows.push_back(s);
+            }
+            else if (s.name == "mix_wchar")
+            {
+                ++wchar_count;
+            }
+            else if (s.name == "mix_noproto")
+            {
+                ++noproto_count;
+            }
+        }
+        cg::test::check(
+            r,
+            bool_rows.size() == 1,
+            std::format("[{}] mix_bool merges into a single row", label));
+        if (bool_rows.size() == 1)
+        {
+            cg::test::check(
+                r,
+                bool_rows[0].param_types == "[\"bool\"]",
+                std::format(
+                    "[{}] mix_bool keeps C++ spelling [\"bool\"]",
+                    label));
+        }
+        cg::test::check(
+            r,
+            wchar_count == 2,
+            std::format("[{}] mix_wchar stays split across C and C++", label));
+        cg::test::check(
+            r,
+            noproto_count == 2,
+            std::format(
+                "[{}] mix_noproto stays split across C and C++",
+                label));
+    }
+
+    /**
+     * @brief 混合头文件五表顺序无关等价：C 在前与 C++ 在前两种编译数据库顺序
+     *        （分别覆盖关波与开波）产出的 symbols/edges/includes/imports/files
+     *        五张表逐行完全相同。
+     */
+    void equiv_mixed_c_cxx_header_order(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "mixed-c-cxx-order"};
+        const fs::path& base = scratch.base;
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            wave_env.set(wave ? "1" : "0");
+            const std::string tag = wave ? "mixed-order-wave" : "mixed-order";
+            const fs::path    tree_c = base / (tag + "-c-first");
+            const fs::path    tree_cpp = base / (tag + "-cpp-first");
+            const fs::path    db_c = base / (tag + "-c-first.db");
+            const fs::path    db_cpp = base / (tag + "-cpp-first.db");
+            write_mixed_c_cxx_corpus(tree_c, /*cpp_first=*/false);
+            write_mixed_c_cxx_corpus(tree_cpp, /*cpp_first=*/true);
+
+            const cg::graph::IndexSummary sum_c =
+                index_tree(tree_c, db_c, {.force = true});
+            const cg::graph::IndexSummary sum_cpp =
+                index_tree(tree_cpp, db_cpp, {.force = true});
+            cg::test::check(
+                r,
+                sum_c.failed == 0 && sum_cpp.failed == 0,
+                std::format("[{}] both compile database orders succeed", tag));
+            check_mixed_header_symbols(r, db_c, tag + "/c-first");
+            check_mixed_header_symbols(r, db_cpp, tag + "/cpp-first");
+            check_no_zero_vote_rows(r, db_c);
+            check_no_zero_vote_rows(r, db_cpp);
+            expect_equal(
+                r,
+                db_c,
+                db_cpp,
+                tag,
+                cg::util::norm_path(tree_c.generic_string()),
+                cg::util::norm_path(tree_cpp.generic_string()));
+        }
+    }
+
+    /**
+     * @brief 混合头文件仅改 C 文件增量等价：全量建库后只编辑 a.c 并跑增量，
+     *        mix_bool 保持唯一一行且保留 C++ 显示拼写 ["bool"]，五张表与干净
+     *        全量参照库逐行完全等价。
+     */
+    void equiv_mixed_c_cxx_incremental_c_only_edit(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "mixed-c-cxx-incr"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        write_mixed_c_cxx_corpus(tree, /*cpp_first=*/false);
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "mixed-c-cxx-incr baseline indexes full and clean");
+        check_mixed_header_symbols(r, db_inc, "mixed-c-cxx-incr/baseline");
+
+        write_file(
+            tree / "a.c",
+            "#include \"mix.h\"\n"
+            "int use_c(void) { return mix_bool(true); }\n"
+            "int use_c_extra(void) { return mix_bool(false); }\n");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.failed == 0 && second.mode == "incremental"
+                && second.stale == 1 && second.fresh == 0
+                && second.skipped == 1,
+            std::format(
+                "mixed-c-cxx-incr C-only edit reparses only the C TU "
+                "incrementally (mode {}, failed {}, stale {}, fresh {}, "
+                "skipped {})",
+                second.mode,
+                second.failed,
+                second.stale,
+                second.fresh,
+                second.skipped));
+        check_mixed_header_symbols(r, db_inc, "mixed-c-cxx-incr/after-c-edit");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference(r, base, tree, db_inc, "mixed-c-cxx-incr");
+    }
+
+    const cg::test::Registrar reg_mixed_c_cxx_header_order{
+        "incr.equiv.mixed_c_cxx_header_order",
+        &equiv_mixed_c_cxx_header_order};
+    const cg::test::Registrar reg_mixed_c_cxx_incremental_c_only_edit{
+        "incr.equiv.mixed_c_cxx_incremental_c_only_edit",
+        &equiv_mixed_c_cxx_incremental_c_only_edit};
 
 } // namespace
 

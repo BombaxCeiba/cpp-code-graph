@@ -12,6 +12,8 @@ export module cg.graph.build.commitsymbols;
 import std;
 import cg.util;
 import cg.db;
+import cg.clang.compile_db;
+import cg.clang.tu.argv;
 import cg.extract;
 import cg.graph.waveflush;
 import cg.graph.symledger;
@@ -60,17 +62,20 @@ export namespace cg::graph
                 // scope 串父。
                 struct SymSlot
                 {
-                    std::size_t      first_tu = 0;
-                    std::size_t      first_sym = 0;
                     std::size_t      last_tu = 0;
                     std::size_t      last_sym = 0;
-                    std::string_view parent_key; // 末次载荷的父记录键
+                    std::string_view parent_key; // 胜出载荷的父记录键
+                    bool             from_cxx = false;
                 };
                 std::vector<SymSlot>                 slots;
                 cg::util::StringViewMap<std::size_t> slot_of;
                 for (std::size_t t = 0; t < batch.size(); ++t)
                 {
                     lease_beat_(beat);
+                    const bool tu_is_cxx = batch[t].cmd != nullptr
+                                           && cg::clang::is_cxx_command(
+                                               batch[t].cmd->file,
+                                               batch[t].cmd->argv);
                     cg::util::StringMap<std::string_view>      record_key;
                     const std::vector<cg::extract::SymbolRec>& symbols =
                         batch[t].ex.symbols;
@@ -96,18 +101,23 @@ export namespace cg::graph
                         {
                             slots.push_back(
                                 SymSlot{
-                                    .first_tu = t,
-                                    .first_sym = i,
                                     .last_tu = t,
                                     .last_sym = i,
-                                    .parent_key = parent_key});
+                                    .parent_key = parent_key,
+                                    .from_cxx = tu_is_cxx});
                         }
                         else
                         {
                             SymSlot& slot = slots[it->second];
-                            slot.last_tu = t;
-                            slot.last_sym = i;
-                            slot.parent_key = parent_key;
+                            // 已有来自 C++ 翻译单元的载荷时，C 翻译单元不覆写，
+                            // 使显示拼写与编译数据库条目顺序无关。
+                            if (tu_is_cxx || !slot.from_cxx)
+                            {
+                                slot.last_tu = t;
+                                slot.last_sym = i;
+                                slot.parent_key = parent_key;
+                                slot.from_cxx = tu_is_cxx;
+                            }
                         }
                         if (s.kind == cg::extract::SymKind::Record
                             || s.kind == cg::extract::SymKind::Enumeration)
@@ -121,68 +131,13 @@ export namespace cg::graph
                 for (const SymSlot& slot : slots)
                 {
                     lease_beat_(beat);
-                    const cg::extract::SymbolRec& s =
-                        batch[slot.last_tu].ex.symbols[slot.last_sym];
-                    const cg::db::FileId sfile = file_id_of_(reg, st, s.file);
-                    out.symbol_sink_files.insert(sfile);
-                    const bool fn_like = function_like(s.kind);
-                    // 同一符号的签名哈希在 upsert 与索引条目两处使用，只算
-                    // 一次（util 单点实现，逐位不变）。
-                    const std::optional<std::int64_t> sig =
-                        fn_like
-                            ? std::optional<std::int64_t>{cg::util::sig_hash_of(
-                                  s.param_types)}
-                            : std::nullopt;
-                    const std::string param_json =
-                        cg::extract::json_string_array(s.param_types);
-                    std::optional<cg::db::SymId> parent_id;
-                    if (!slot.parent_key.empty())
-                    {
-                        if (const auto it = out.key_id.find(slot.parent_key);
-                            it != out.key_id.end())
-                        {
-                            parent_id = it->second;
-                        }
-                    }
-                    const cg::db::SymId id = store_.upsert_symbol(
-                        {.unique_key = s.unique_key,
-                         .kind = detail::to_db_kind(s.kind),
-                         .name = s.name,
-                         .ns = s.ns,
-                         .sig_hash = sig,
-                         .file_id = sfile,
-                         .line = s.line,
-                         .col = s.col,
-                         .parent_id = parent_id,
-                         .flags = s.flags,
-                         .param_types =
-                             fn_like
-                                 ? std::optional<std::string_view>{param_json}
-                                 : std::nullopt,
-                         .template_params =
-                             s.template_params.empty()
-                                 ? std::nullopt
-                                 : std::optional<std::string_view>{
-                                       cg::extract::json_string_array(
-                                           s.template_params)}});
-                    out.key_id.emplace(s.unique_key, id);
-                    out.fresh_keys[sfile].push_back(
-                        store_.intern(s.unique_key));
-
-                    detail::SymbolIndex::Entry entry;
-                    entry.id = id;
-                    entry.kind = detail::to_db_kind(s.kind);
-                    entry.name = s.name;
-                    entry.ns = s.ns;
-                    entry.parent = s.parent;
-                    entry.sig_hash = sig;
-                    entry.const_method =
-                        (s.flags & cg::extract::sym_flags::is_const) != 0;
-                    entry.flags = s.flags;
-                    entry.file_id = sfile;
-                    syms_.sym_index_.upsert_entry(
-                        s.unique_key,
-                        std::move(entry));
+                    commit_symbol_slot_(
+                        batch[slot.last_tu].ex.symbols[slot.last_sym],
+                        slot.parent_key,
+                        slot.from_cxx,
+                        st,
+                        reg,
+                        out);
                 }
             }
             else
@@ -190,69 +145,95 @@ export namespace cg::graph
                 for (detail::WaveFlush::FlushSymSlot& slot : fb_.fb_syms_)
                 {
                     lease_beat_(beat);
-                    const cg::extract::SymbolRec& s = slot.rec;
-                    const cg::db::FileId sfile = file_id_of_(reg, st, s.file);
-                    out.symbol_sink_files.insert(sfile);
-                    const bool fn_like = function_like(s.kind);
-                    const std::optional<std::int64_t> sig =
-                        fn_like
-                            ? std::optional<std::int64_t>{cg::util::sig_hash_of(
-                                  s.param_types)}
-                            : std::nullopt;
-                    const std::string param_json =
-                        cg::extract::json_string_array(s.param_types);
-                    std::optional<cg::db::SymId> parent_id;
-                    if (!slot.parent_key.empty())
-                    {
-                        if (const auto it = out.key_id.find(
-                                std::string_view{slot.parent_key});
-                            it != out.key_id.end())
-                        {
-                            parent_id = it->second;
-                        }
-                    }
-                    const cg::db::SymId id = store_.upsert_symbol(
-                        {.unique_key = s.unique_key,
-                         .kind = detail::to_db_kind(s.kind),
-                         .name = s.name,
-                         .ns = s.ns,
-                         .sig_hash = sig,
-                         .file_id = sfile,
-                         .line = s.line,
-                         .col = s.col,
-                         .parent_id = parent_id,
-                         .flags = s.flags,
-                         .param_types =
-                             fn_like
-                                 ? std::optional<std::string_view>{param_json}
-                                 : std::nullopt,
-                         .template_params =
-                             s.template_params.empty()
-                                 ? std::nullopt
-                                 : std::optional<std::string_view>{
-                                       cg::extract::json_string_array(
-                                           s.template_params)}});
-                    out.key_id.emplace(std::string_view{s.unique_key}, id);
-                    out.fresh_keys[sfile].push_back(
-                        store_.intern(s.unique_key));
-
-                    detail::SymbolIndex::Entry entry;
-                    entry.id = id;
-                    entry.kind = detail::to_db_kind(s.kind);
-                    entry.name = s.name;
-                    entry.ns = s.ns;
-                    entry.parent = s.parent;
-                    entry.sig_hash = sig;
-                    entry.const_method =
-                        (s.flags & cg::extract::sym_flags::is_const) != 0;
-                    entry.flags = s.flags;
-                    entry.file_id = sfile;
-                    syms_.sym_index_.upsert_entry(
-                        s.unique_key,
-                        std::move(entry));
+                    commit_symbol_slot_(
+                        slot.rec,
+                        std::string_view{slot.parent_key},
+                        slot.from_cxx,
+                        st,
+                        reg,
+                        out);
                 }
             }
             return out;
+        }
+
+        /**
+         * @brief 把单个已收敛符号槽写入库与内存符号索引（关波与开波共用）。
+         *
+         * @internal 签名哈希直接取抽取侧按骨架算好的 s.sig_hash；from_cxx
+         *           编入 flags 后透传给存储层，增量仅 C 批由存储层保护库里
+         *           已有的 C++ 参数拼写。
+         */
+        void commit_symbol_slot_(
+            const cg::extract::SymbolRec& s,
+            std::string_view              parent_key,
+            bool                          from_cxx,
+            CommitState&                  st,
+            FileIdCtx&                    reg,
+            PhaseAOut&                    out)
+        {
+            const cg::db::FileId sfile = file_id_of_(reg, st, s.file);
+            out.symbol_sink_files.insert(sfile);
+            const cg::db::SymbolKind db_kind = detail::to_db_kind(s.kind);
+            const bool               fn_like = function_like(s.kind);
+            const std::optional<std::int64_t> sig =
+                fn_like ? std::optional<std::int64_t>{s.sig_hash}
+                        : std::nullopt;
+            const std::optional<std::string> param_json =
+                fn_like
+                    ? std::optional<std::string>{cg::extract::json_string_array(
+                          s.param_types)}
+                    : std::nullopt;
+            const std::optional<std::string> tpl_json =
+                s.template_params.empty()
+                    ? std::nullopt
+                    : std::optional<std::string>{
+                          cg::extract::json_string_array(s.template_params)};
+            std::optional<cg::db::SymId> parent_id;
+            if (!parent_key.empty())
+            {
+                if (const auto it = out.key_id.find(parent_key);
+                    it != out.key_id.end())
+                {
+                    parent_id = it->second;
+                }
+            }
+            const std::uint32_t flags =
+                s.flags | (from_cxx ? cg::extract::sym_flags::from_cxx : 0u);
+            const cg::db::SymId id = store_.upsert_symbol(
+                {.unique_key = s.unique_key,
+                 .kind = db_kind,
+                 .name = s.name,
+                 .ns = s.ns,
+                 .sig_hash = sig,
+                 .file_id = sfile,
+                 .line = s.line,
+                 .col = s.col,
+                 .parent_id = parent_id,
+                 .flags = flags,
+                 .param_types =
+                     param_json.has_value()
+                         ? std::optional<std::string_view>{*param_json}
+                         : std::nullopt,
+                 .template_params =
+                     tpl_json.has_value()
+                         ? std::optional<std::string_view>{*tpl_json}
+                         : std::nullopt});
+            out.key_id.emplace(std::string_view{s.unique_key}, id);
+            out.fresh_keys[sfile].push_back(store_.intern(s.unique_key));
+
+            detail::SymbolIndex::Entry entry;
+            entry.id = id;
+            entry.kind = db_kind;
+            entry.name = s.name;
+            entry.ns = s.ns;
+            entry.parent = s.parent;
+            entry.sig_hash = sig;
+            entry.const_method =
+                (flags & cg::extract::sym_flags::is_const) != 0;
+            entry.flags = flags;
+            entry.file_id = sfile;
+            syms_.sym_index_.upsert_entry(s.unique_key, std::move(entry));
         }
 
         /**

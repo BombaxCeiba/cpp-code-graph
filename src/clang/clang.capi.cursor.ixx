@@ -190,10 +190,11 @@ export namespace cg::clang
     }
 
     /**
-     * @brief 函数型游标的参数类型拼写（按序）。
+     * @brief 函数型游标的参数类型显示拼写（按序）。
      *
-     * 非函数游标与无参函数都返回空；调用方无法仅凭返回值区分这两种
-     * 情形（用游标 kind 判断）。
+     * 仅用于界面与输出展示，不参与签名身份哈希（签名身份用
+     * cg::clang::arg_type_skeletons）。非函数游标与无参函数都返回空；
+     * 调用方无法仅凭返回值区分这两种情形（用游标 kind 判断）。
      *
      * @internal clang_getNumArgTypes 对一切非函数类型（记录、依赖/未解析
      * 类型、null 类型）回答 -1，而把 size_t 重解释的 -1 拿去 reserve 会
