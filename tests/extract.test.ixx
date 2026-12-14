@@ -33,11 +33,13 @@ namespace
     // 夹具的全部 TU 已解析并提取，记录已拼接。
     struct Merged
     {
-        std::vector<ex::SymbolRec>  symbols;
-        std::vector<ex::EdgeRec>    edges;
-        std::vector<ex::IncludeRec> includes;
-        std::int64_t                external_dropped = 0;
-        std::int64_t                operator_dropped = 0;
+        std::vector<ex::SymbolRec>         symbols;
+        std::vector<ex::EdgeRec>           edges;
+        std::vector<ex::UnresolvedCallRec> unresolved_calls;
+        std::vector<ex::InstCallEvidence>  inst_evidence;
+        std::vector<ex::IncludeRec>        includes;
+        std::int64_t                       external_dropped = 0;
+        std::int64_t                       operator_dropped = 0;
     };
 
     // 解析 `dir` 夹具的 compile_commands.json 并逐 TU 提取拼接。
@@ -69,6 +71,14 @@ namespace
             for (auto& e : one.edges)
             {
                 out.edges.push_back(std::move(e));
+            }
+            for (auto& u : one.unresolved_calls)
+            {
+                out.unresolved_calls.push_back(std::move(u));
+            }
+            for (auto& ev : one.inst_evidence)
+            {
+                out.inst_evidence.push_back(std::move(ev));
             }
             for (auto& i : one.includes)
             {
@@ -503,8 +513,32 @@ namespace
             "main calls Box::get (instantiated -> primary)");
         cg::test::check(
             r,
-            call_edge(m, "get", "unwrap") != nullptr,
-            "Box::get calls unwrap inside the template body");
+            call_edge(m, "get", "unwrap") == nullptr,
+            "dependent Box::get -> unwrap no longer emits a guessed EdgeRec");
+        bool has_unres_unwrap = false;
+        for (const ex::UnresolvedCallRec& u : m.unresolved_calls)
+        {
+            if (u.src_key.find("|get|") != std::string::npos
+                && u.callee_text == "unwrap"
+                && u.reason
+                       == ex::UnresolvedCallReason::DependentUninstantiated)
+            {
+                has_unres_unwrap = true;
+            }
+        }
+        bool has_inst_unwrap = false;
+        for (const ex::InstCallEvidence& ev : m.inst_evidence)
+        {
+            if (ev.src_key.find("|get|") != std::string::npos
+                && ev.dst_meta.name == "unwrap" && ev.callee_text == "unwrap")
+            {
+                has_inst_unwrap = true;
+            }
+        }
+        cg::test::check(
+            r,
+            has_unres_unwrap && has_inst_unwrap,
+            "Box::get -> unwrap captured in unresolved_calls and inst_evidence");
 
         // 卫生检查：无外部符号、无运算符、无标准库方法。
         for (const ex::EdgeRec& e : m.edges)
@@ -1154,6 +1188,454 @@ namespace
     const cg::test::Registrar reg_spelling_fold{
         "extract.anchored_spelling_fold",
         &anchored_spelling_fold};
+
+    [[nodiscard]]
+    auto count_inst_evidence(
+        const std::vector<ex::InstCallEvidence>& evs,
+        std::string_view                         src_substr,
+        std::string_view                         callee,
+        bool                                     want_virt) -> std::size_t
+    {
+        std::size_t n = 0;
+        for (const ex::InstCallEvidence& ev : evs)
+        {
+            if (ev.src_key.find(src_substr) != std::string::npos
+                && ev.dst_meta.name == callee && ev.is_virtual == want_virt
+                && ev.site_col > 0)
+            {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    /** @brief 主模板键含指定片段的全部实例写法（排序去重）。 */
+    [[nodiscard]]
+    auto displays_of(
+        const std::vector<ex::InstSeenRec>& seen,
+        std::string_view primary_substr) -> std::vector<std::string>
+    {
+        std::vector<std::string> out;
+        for (const ex::InstSeenRec& s : seen)
+        {
+            if (s.primary_key.find(primary_substr) != std::string::npos)
+            {
+                out.push_back(s.inst_display);
+            }
+        }
+        std::ranges::sort(out);
+        return out;
+    }
+
+    /**
+     * @brief 模板实例取证形态：普通类成员函数模板、类模板成员函数模板、
+     *        类模板普通成员函数、递归两层函数模板、虚方法调用以及项目根外
+     *        模板不进入；三种成员形态的实例写法各带自己的模板实参，一个实例
+     *        一个样子。
+     */
+    void template_inst_evidence_forms(R& r)
+    {
+        namespace cc = cg::clang;
+        const cg::test::ScratchDir scratch{"ccg-extract-tpl-forms"};
+        const auto                 proj = scratch.base / "proj";
+        const auto                 ext = scratch.base / "ext";
+        scratch.put(
+            ext / "ext_tmpl.hpp",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int ext_only(T v) { return static_cast<int>(v); }\n");
+        scratch.put(
+            proj / "main.cpp",
+            "#include \"ext_tmpl.hpp\"\n"
+            "inline int pick(int x) { return x + 1; }\n"
+            "inline double pick(double x) { return x + 0.5; }\n"
+            "struct Shape { virtual int area() const { return 0; } };\n"
+            "struct Circle : Shape { int area() const override { return 3; } "
+            "};\n"
+            "template <class T>\n"
+            "int leaf_call(T v) { return pick(v); }\n"
+            "template <class T>\n"
+            "int outer_call(T v) { return leaf_call(v); }\n"
+            "struct Plain {\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n"
+            "template <class U>\n"
+            "struct Box {\n"
+            "    int plain_member(U v) { return pick(v); }\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n"
+            "template <class T>\n"
+            "int virt_call(const T& s) { return s.area(); }\n"
+            "int driver() {\n"
+            "    Plain p; Box<int> bi; Box<double> bd; Circle c;\n"
+            "    return ext_only(1) + outer_call(1) + outer_call(2.5)\n"
+            "        + p.tmpl_member(1) + p.tmpl_member(2.5)\n"
+            "        + bi.plain_member(1) + bd.plain_member(2.5)\n"
+            "        + bi.tmpl_member(1) + bd.tmpl_member(2.5)\n"
+            "        + virt_call(c);\n"
+            "}\n");
+        const std::string proj_root =
+            cg::util::norm_path(proj.generic_string());
+        const std::string main_path =
+            cg::util::norm_path((proj / "main.cpp").generic_string());
+        const std::string  ext_inc = cg::util::norm_path(ext.generic_string());
+        const cc::Index    index;
+        const cc::ParsedTu parsed =
+            cc::parse(index, main_path, {"-std=c++23", "-I" + ext_inc});
+        cg::test::check(
+            r,
+            parsed.errors.empty(),
+            "template forms fixture parses cleanly");
+        cg::util::PathCaseCache  cases;
+        const ex::ExtractOptions opts{.roots = {proj_root}, .spellings = {}};
+        const ex::TuExtract      got = ex::extract(parsed, opts, cases);
+
+        cg::test::check(
+            r,
+            got.inst_bodies_seen == 11 && got.inst_bodies_truncated == 0,
+            std::format(
+                "all 11 project template instances walked, external ignored "
+                "(seen={}, trunc={})",
+                got.inst_bodies_seen,
+                got.inst_bodies_truncated));
+        bool any_ext = false;
+        for (const ex::InstSeenRec& seen : got.inst_seen)
+        {
+            if (seen.primary_key.find("ext_only") != std::string::npos)
+            {
+                any_ext = true;
+            }
+        }
+        cg::test::check(
+            r,
+            !any_ext,
+            "template defined outside project roots is never enqueued");
+
+        cg::test::check(
+            r,
+            count_inst_evidence(
+                got.inst_evidence,
+                "|Plain|tmpl_member|",
+                "pick",
+                false)
+                == 2,
+            "plain class member function template emits two pick evidences");
+        cg::test::check(
+            r,
+            count_inst_evidence(
+                got.inst_evidence,
+                "|Box|plain_member|",
+                "pick",
+                false)
+                == 2,
+            "class template plain member emits two pick evidences");
+        cg::test::check(
+            r,
+            count_inst_evidence(
+                got.inst_evidence,
+                "|Box|tmpl_member|",
+                "pick",
+                false)
+                == 2,
+            "class template member function template folds to primary Box");
+        cg::test::check(
+            r,
+            count_inst_evidence(got.inst_evidence, "|leaf_call|", "pick", false)
+                == 2,
+            "recursive level-1 template instance emits two pick evidences");
+        cg::test::check(
+            r,
+            count_inst_evidence(got.inst_evidence, "|virt_call|", "area", true)
+                == 1,
+            "virtual call inside template instance is marked virtual");
+
+        const std::vector<std::string> plain_member_displays =
+            displays_of(got.inst_seen, "|Plain|tmpl_member|");
+        const std::vector<std::string> box_member_displays =
+            displays_of(got.inst_seen, "|Box|tmpl_member|");
+        const std::vector<std::string> box_plain_displays =
+            displays_of(got.inst_seen, "|Box|plain_member|");
+        cg::test::check(
+            r,
+            plain_member_displays
+                == std::vector<
+                    std::
+                        string>{"Plain::tmpl_member<double>", "Plain::tmpl_member<int>"},
+            "plain class member function template displays carry own args: "
+                + cg::util::join(plain_member_displays, ", "));
+        cg::test::check(
+            r,
+            box_member_displays
+                == std::vector<
+                    std::
+                        string>{"Box<double>::tmpl_member<double>", "Box<int>::tmpl_member<int>"},
+            "class template member function template displays carry class "
+            "and own args: "
+                + cg::util::join(box_member_displays, ", "));
+        cg::test::check(
+            r,
+            box_plain_displays
+                == std::vector<
+                    std::
+                        string>{"Box<double>::plain_member", "Box<int>::plain_member"},
+            "class template plain member displays carry class args: "
+                + cg::util::join(box_plain_displays, ", "));
+        std::set<std::string> unique_displays;
+        for (const ex::InstSeenRec& s : got.inst_seen)
+        {
+            unique_displays.insert(s.inst_display);
+        }
+        cg::test::check(
+            r,
+            unique_displays.size() == got.inst_seen.size(),
+            "every walked instance has a display of its own");
+    }
+
+    /**
+     * @brief 单翻译单元走查预算用尽：主走查结束后严格按广度优先排空队列，
+     *        先走完第 0 层预算内的实例，超出预算的第 0 层余项与第 1 层实例计入
+     *        截断计数并标记 truncated，不再产出调用证据。
+     */
+    void template_inst_budget_truncation(R& r)
+    {
+        namespace cc = cg::clang;
+        const cg::test::ScratchDir scratch{"ccg-extract-tpl-budget"};
+        scratch.put(
+            scratch.base / "main.cpp",
+            "inline int sink(int x) { return x; }\n"
+            "template <int N>\n"
+            "int leaf(int x) { return sink(x + N); }\n"
+            "template <int N>\n"
+            "int top(int x) { return leaf<N>(x); }\n"
+            "int run() { return top<1>(1) + top<2>(2) + top<3>(3); }\n");
+        const std::string root =
+            cg::util::norm_path(scratch.base.generic_string());
+        const std::string main_path =
+            cg::util::norm_path((scratch.base / "main.cpp").generic_string());
+        const cc::Index    index;
+        const cc::ParsedTu parsed = cc::parse(index, main_path, {"-std=c++23"});
+        cg::test::check(
+            r,
+            parsed.errors.empty(),
+            "template budget fixture parses cleanly");
+
+        const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+        budget_env.set("2");
+        cg::util::PathCaseCache  cases;
+        const ex::ExtractOptions opts{.roots = {root}, .spellings = {}};
+        const ex::TuExtract      got = ex::extract(parsed, opts, cases);
+        budget_env.restore();
+
+        // 严格广度优先：第 0 层种子 top<1>、top<2>、top<3> 全部先入队；预算 2
+        // 优先走完 top<1>、top<2> 并把 leaf<1>、leaf<2> 排入队尾；随后的 top<3>
+        // 与第 1 层 leaf<1>、leaf<2> 均被截断（leaf<3> 不会被发现）：共见 5 个
+        // 实例、走过 2 个、截断 3 个。
+        cg::test::check(
+            r,
+            got.inst_bodies_seen == 5 && got.inst_bodies_truncated == 3,
+            std::format(
+                "strict BFS budget=2 walks 2 and truncates 3 (seen={}, "
+                "trunc={})",
+                got.inst_bodies_seen,
+                got.inst_bodies_truncated));
+        std::vector<std::string> walked_displays;
+        std::vector<std::string> trunc_displays;
+        for (const ex::InstSeenRec& s : got.inst_seen)
+        {
+            if (s.truncated)
+            {
+                trunc_displays.push_back(s.inst_display);
+            }
+            else
+            {
+                walked_displays.push_back(s.inst_display);
+            }
+        }
+        cg::test::check(
+            r,
+            walked_displays == std::vector<std::string>{"top<1>", "top<2>"},
+            "strict BFS walks depth-0 top<1> and top<2> first: "
+                + cg::util::join(walked_displays, ", "));
+        cg::test::check(
+            r,
+            trunc_displays
+                == std::vector<std::string>{"top<3>", "leaf<1>", "leaf<2>"},
+            "strict BFS truncates remaining depth-0 top<3> and depth-1 "
+            "leaf<1>/leaf<2>: "
+                + cg::util::join(trunc_displays, ", "));
+    }
+
+    /** @brief 检查未解析调用列表中是否存在指定源、文字与原因的记录。 */
+    [[nodiscard]]
+    auto has_unresolved_call(
+        const std::vector<ex::UnresolvedCallRec>& list,
+        std::string_view                          src_sub,
+        std::string_view                          text,
+        ex::UnresolvedCallReason                  reason) -> bool
+    {
+        for (const ex::UnresolvedCallRec& u : list)
+        {
+            if (u.src_key.find(src_sub) != std::string::npos
+                && u.callee_text == text && u.reason == reason)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 未解析调用点的源码文字直读、四类原因归类与非调用语法过滤。
+     */
+    void unresolved_call_source_text_and_filters(R& r)
+    {
+        namespace cc = cg::clang;
+        const cg::test::ScratchDir scratch{"ccg-extract-unres-text"};
+        scratch.put(
+            scratch.base / "main.cpp",
+            "namespace ext { struct Str { Str(int); }; void bar(int); void bar(double); }\n"
+            "void my_helper(int); void my_helper(double);\n"
+            "int get_val(int); double get_val(double);\n"
+            "void helper_a(int); void helper_a(double);\n"
+            "void helper_b(int); void helper_b(double);\n"
+            "void operator_run(int); void operator_run(double);\n"
+            "#define CALL_M(x) ext::bar(x)\n"
+            "#define PASS_AND_CALL(fn, arg) fn(arg)\n"
+            "#define CALL_TWO(x) helper_a(x); helper_b(x)\n"
+            "template <class T>\n"
+            "void tmpl_fn(T& self, T k, int* out) {\n"
+            "    auto a = ext::Str(k);\n"
+            "    self.decay();\n"
+            "    self.template get<void>(k);\n"
+            "    operator_run(k);\n"
+            "    CALL_M(k);\n"
+            "    PASS_AND_CALL(my_helper, get_val(k));\n"
+            "    CALL_TWO(k);\n"
+            "    auto b = static_cast<int>(k);\n"
+            "    auto c = int(k);\n"
+            "    auto d = self + k;\n"
+            "    *out = self.error_code;\n"
+            "    (void)a; (void)b; (void)c; (void)d;\n"
+            "}\n"
+            "void lambda_host() {\n"
+            "    auto fn = [](const auto& payload) { payload.run(); };\n"
+            "    (void)fn;\n"
+            "}\n");
+        const std::string root =
+            cg::util::norm_path(scratch.base.generic_string());
+        const std::string main_path =
+            cg::util::norm_path((scratch.base / "main.cpp").generic_string());
+        const cc::Index    index;
+        const cc::ParsedTu parsed = cc::parse(index, main_path, {"-std=c++23"});
+        cg::test::check(
+            r,
+            parsed.errors.empty(),
+            "unresolved text fixture parses cleanly");
+        cg::util::PathCaseCache  cases;
+        const ex::ExtractOptions opts{.roots = {root}, .spellings = {}};
+        const ex::TuExtract      got = ex::extract(parsed, opts, cases);
+
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "ext::Str",
+                ex::UnresolvedCallReason::DependentUninstantiated),
+            "functional construct ext::Str(k) keeps full qualified text");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "self.decay",
+                ex::UnresolvedCallReason::DependentUninstantiated),
+            "dependent member call self.decay() keeps receiver and member");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "self.template get<void>",
+                ex::UnresolvedCallReason::DependentUninstantiated),
+            "dependent template member call keeps template argument text");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "operator_run",
+                ex::UnresolvedCallReason::DependentUninstantiated),
+            "normal identifier prefixed with operator is not filtered as operator");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "bar",
+                ex::UnresolvedCallReason::MacroOrUnrecognized),
+            "macro-expanded dependent call falls back to callee spelling bar");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "my_helper",
+                ex::UnresolvedCallReason::MacroOrUnrecognized),
+            "macro passing callee and call arg falls back to my_helper");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|tmpl_fn|",
+                "helper_a",
+                ex::UnresolvedCallReason::MacroOrUnrecognized)
+                && has_unresolved_call(
+                    got.unresolved_calls,
+                    "|tmpl_fn|",
+                    "helper_b",
+                    ex::UnresolvedCallReason::MacroOrUnrecognized),
+            "multi-call macro records both helper_a and helper_b without collision");
+        bool no_macro_comma_splice = true;
+        for (const ex::UnresolvedCallRec& u : got.unresolved_calls)
+        {
+            if (u.callee_text.find(',') != std::string::npos)
+            {
+                no_macro_comma_splice = false;
+            }
+        }
+        cg::test::check(
+            r,
+            no_macro_comma_splice,
+            "macro-expanded calls never slice comma-joined argument text");
+        cg::test::check(
+            r,
+            has_unresolved_call(
+                got.unresolved_calls,
+                "|lambda_host|",
+                "payload.run",
+                ex::UnresolvedCallReason::GenericLambda),
+            "generic lambda dependent call classified as generic_lambda");
+        cg::test::check(
+            r,
+            got.unresolved_calls.size() == 10,
+            std::format(
+                "non-calls (field access, operator, casts) are filtered out "
+                "(got {})",
+                got.unresolved_calls.size()));
+    }
+
+    const cg::test::Registrar reg_tpl_forms{
+        "extract.template_inst_evidence_forms",
+        &template_inst_evidence_forms};
+    const cg::test::Registrar reg_tpl_budget{
+        "extract.template_inst_budget_truncation",
+        &template_inst_budget_truncation};
+    const cg::test::Registrar reg_unres_text{
+        "extract.unresolved_call_source_text_and_filters",
+        &unresolved_call_source_text_and_filters};
 
     // 环境变量门控的原始转储（调试辅助：CCG_DUMP=1 打印合并
     // 提取产出的每条记录，而非跑用例）。

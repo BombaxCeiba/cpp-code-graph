@@ -8897,6 +8897,87 @@ namespace
             "explicit language flag takes precedence over standard switch");
     }
 
+    /**
+     * @brief 字符非类型模板实参（'<' 与 '>'）、括号比较式实参与嵌套模板实参的
+     *        实例写法：词法切分避免字面量尖括号误配，不同实例绝不退化成重名。
+     */
+    void template_instance_spelling_char_angle_and_paren(R& r)
+    {
+        const cg::test::ScratchDir  scratch{"ccg-clang-inst-spelling-char"};
+        const std::filesystem::path src = scratch.base / "edge.cpp";
+        scratch.put(
+            src,
+            "template <class T> struct Wrap { T v; };\n"
+            "template <char C> int ch_nttp(int v) { return v + C; }\n"
+            "template <bool B> int cmp_nttp(int v) { return B ? v : -v; }\n"
+            "template <class T> int nest_t(T v) { return v.v; }\n"
+            "struct Holder {\n"
+            "    template <char C> int m_ch(int v) { return v + C; }\n"
+            "};\n"
+            "int driver() {\n"
+            "    Holder h;\n"
+            "    return ch_nttp<'<'>(1) + ch_nttp<'>'>(2)\n"
+            "        + cmp_nttp<(1 < 2)>(3) + cmp_nttp<(2 < 1)>(4)\n"
+            "        + h.m_ch<'<'>(5) + h.m_ch<'>'>(6)\n"
+            "        + nest_t(Wrap<int>{7});\n"
+            "}\n");
+        const cc::Index    index;
+        const cc::ParsedTu parsed = cc::parse(
+            index,
+            cg::util::norm_path(src.generic_string()),
+            {"-std=c++23"});
+        cg::test::check(
+            r,
+            parsed.errors.empty(),
+            "char angle instance spelling fixture parses cleanly");
+
+        std::map<std::string, std::string> spelling_by_usr;
+        std::set<std::string>              spellings;
+        cc::children(
+            parsed.tu.cursor(),
+            [&](const CXCursor& c) -> bool
+            {
+                if (cc::kind(c) == CXCursor_CallExpr)
+                {
+                    if (const auto inst = cc::template_instance_of(c))
+                    {
+                        const std::string sp =
+                            cc::instance_spelling(inst->decl);
+                        spelling_by_usr[inst->inst_usr] = sp;
+                        spellings.insert(sp);
+                    }
+                }
+                return true;
+            });
+        cg::test::check(
+            r,
+            spelling_by_usr.size() == 7
+                && spellings.size() == spelling_by_usr.size(),
+            std::format(
+                "all 7 instances have distinct non-colliding spellings "
+                "(usrs={}, unique_spellings={})",
+                spelling_by_usr.size(),
+                spellings.size()));
+        cg::test::check(
+            r,
+            spellings.contains("ch_nttp<'<'>")
+                && spellings.contains("ch_nttp<'>'>"),
+            "free function template keeps '<' and '>' char literal args");
+        cg::test::check(
+            r,
+            spellings.contains("m_ch<'<'>") && spellings.contains("m_ch<'>'>"),
+            "member function template keeps '<' and '>' char literal args");
+        cg::test::check(
+            r,
+            spellings.contains("cmp_nttp<true>")
+                && spellings.contains("cmp_nttp<false>"),
+            "parenthesized comparison NTTP args keep <true>/<false>");
+        cg::test::check(
+            r,
+            spellings.contains("nest_t<Wrap<int>>"),
+            "nested template argument closing >> is sliced intact");
+    }
+
     const cg::test::Registrar reg_arg_type_skeletons{
         "clang.arg_type_skeletons",
         &arg_type_skeletons_cases};
@@ -8906,6 +8987,9 @@ namespace
     const cg::test::Registrar reg_is_cxx_command{
         "clang.is_cxx_command",
         &is_cxx_command_cases};
+    const cg::test::Registrar reg_inst_spelling_char{
+        "clang.template_instance_spelling_char_angle_and_paren",
+        &template_instance_spelling_char_angle_and_paren};
 
 } // namespace
 

@@ -199,6 +199,158 @@ export namespace cg::graph
             return 3;
         }
 
+        /**
+         * @brief 指定单个模板实例查询时的首跳边过滤器。
+         *
+         * @internal callees 方向按证据表过滤被调依赖边与虚派发边（保留全部非
+         *           依赖调用边）；callers 方向按调用点实例表只保留命中该实例的
+         *           入边站点，静态 calls 边与虚派发入边共用同一站点判定。
+         */
+        struct TemplateInstFilter
+        {
+            std::set<std::tuple<cg::db::FileId, int, cg::db::SymId>>
+                all_ev_edges;
+            std::set<std::tuple<cg::db::FileId, int, cg::db::SymId>>
+                                                     sel_ev_edges;
+            std::set<std::pair<cg::db::FileId, int>> all_virt_sites;
+            std::map<std::pair<cg::db::FileId, int>, std::set<cg::db::SymId>>
+                sel_virt_targets;
+            std::set<std::tuple<cg::db::SymId, cg::db::FileId, int>>
+                sel_caller_sites;
+
+            /** @brief 判断一条离开主模板的静态 calls 边是否属于选定实例。 */
+            [[nodiscard]]
+            auto allows_call(const cg::db::EdgeRow& e) const -> bool
+            {
+                if ((e.attrs & cg::db::edge_attrs::call_source_direct) != 0)
+                {
+                    return true;
+                }
+                const std::tuple<cg::db::FileId, int, cg::db::SymId> k{
+                    e.site_file,
+                    e.site_line,
+                    e.dst};
+                return !all_ev_edges.contains(k) || sel_ev_edges.contains(k);
+            }
+
+            /** @brief 判断一条离开主模板的派发边是否属于选定实例。 */
+            [[nodiscard]]
+            auto allows_dispatch_site(
+                cg::db::FileId site_file,
+                int            site_line,
+                cg::db::SymId  dst) const -> bool
+            {
+                const std::pair<cg::db::FileId, int> site{site_file, site_line};
+                if (!all_virt_sites.contains(site))
+                {
+                    return true;
+                }
+                const auto it = sel_virt_targets.find(site);
+                return it != sel_virt_targets.end() && it->second.contains(dst);
+            }
+
+            /** @brief 判断一条进入主模板的边是否来自选定实例的调用站点。 */
+            [[nodiscard]]
+            auto allows_caller_site(
+                cg::db::SymId  src,
+                cg::db::FileId site_file,
+                int            site_line) const -> bool
+            {
+                return sel_caller_sites.contains(
+                    std::tuple{src, site_file, site_line});
+            }
+
+            /** @brief 判断一条进入主模板的静态 calls 边是否调用了选定实例。 */
+            [[nodiscard]]
+            auto allows_caller_edge(const cg::db::EdgeRow& e) const -> bool
+            {
+                return allows_caller_site(e.src, e.site_file, e.site_line);
+            }
+
+            /**
+             * @brief 判断一条虚派发边是否属于选定实例。
+             *
+             * @internal 离开主模板的出边按站点允许目标集合判定；进入主模板的
+             *           入边按上游调用站点是否属于选定实例判定，与静态 calls
+             *           入边共用同一站点谓词。
+             */
+            [[nodiscard]]
+            auto allows_dispatch(
+                bool           outgoing,
+                cg::db::SymId  src,
+                cg::db::SymId  dst,
+                cg::db::FileId site_file,
+                int            site_line) const -> bool
+            {
+                if (outgoing)
+                {
+                    return allows_dispatch_site(site_file, site_line, dst);
+                }
+                return allows_caller_site(src, site_file, site_line);
+            }
+        };
+
+        /**
+         * @brief 按起点缓存模板依赖虚调用站点，供精确模式识别多实例合并导致的
+         *        低置信推断派发边。
+         */
+        struct TemplateVirtSiteCache
+        {
+            std::unordered_map<
+                cg::db::SymId,
+                std::set<std::pair<cg::db::FileId, int>>>
+                sites_by_src;
+
+            /** @brief 判断 (src, site_file, site_line) 是否存在模板虚调用证据。
+             */
+            [[nodiscard]]
+            auto contains(
+                cg::db::GraphStore& store,
+                cg::db::SymId       src,
+                cg::db::FileId      site_file,
+                int                 site_line) -> bool
+            {
+                auto [it, fresh] = sites_by_src.try_emplace(src);
+                if (fresh)
+                {
+                    for (const cg::db::TemplateCallEvidenceRow& ev :
+                         store.template_evidence_of_src(src))
+                    {
+                        if (ev.is_virtual)
+                        {
+                            it->second.emplace(ev.site_file_id, ev.site_line);
+                        }
+                    }
+                }
+                return it->second.contains({site_file, site_line});
+            }
+        };
+
+        /**
+         * @brief 判断一条虚派发边在精确模式下是否作为有效推断边接受。
+         *
+         * @internal 常规调用点维持 kDispatchConfidenceFloor 门槛；模板依赖
+         *           虚调用点不发静态调用边，多实例形参流合流后置信度必然落到
+         *           低档推断（大于 0），此处按证据表虚调用站点放行，0.0 家族
+         *           标记边仍拒绝。
+         */
+        [[nodiscard]]
+        inline auto dispatch_edge_accepted(
+            cg::db::GraphStore&    store,
+            TemplateVirtSiteCache& cache,
+            cg::db::SymId          src,
+            cg::db::FileId         site_file,
+            int                    site_line,
+            double                 confidence) -> bool
+        {
+            if (confidence >= kDispatchConfidenceFloor)
+            {
+                return true;
+            }
+            return confidence > 0.0
+                   && cache.contains(store, src, site_file, site_line);
+        }
+
         /** @internal 同深度内对同一对端的一条候选关系。 */
         struct WalkContribution
         {
@@ -212,6 +364,8 @@ export namespace cg::graph
             double           dispatch_confidence = 0.0;
             std::uint32_t    attrs = 0;
             bool             has_dispatch = false;
+            std::optional<cg::db::FileId> inst_site_file;
+            int                           inst_site_line = 0;
         };
 
         /** @internal 同状态候选的显式决胜：置信度、展开来源、边型。 */
@@ -229,6 +383,29 @@ export namespace cg::graph
                 return a.via_id < b.via_id;
             }
             return static_cast<int>(a.via) < static_cast<int>(b.via);
+        }
+
+        /** @internal 保留同对端更早出现的精确实例站点坐标。 */
+        [[nodiscard]]
+        inline auto earlier_inst_site(
+            std::optional<cg::db::FileId> af,
+            int                           al,
+            std::optional<cg::db::FileId> bf,
+            int bl) -> std::pair<std::optional<cg::db::FileId>, int>
+        {
+            if (!af.has_value())
+            {
+                return {bf, bl};
+            }
+            if (!bf.has_value())
+            {
+                return {af, al};
+            }
+            if (std::pair{*bf, bl} < std::pair{*af, al})
+            {
+                return {bf, bl};
+            }
+            return {af, al};
         }
 
         /** @internal 把候选并入当前深度的最佳关系表。 */
@@ -251,11 +428,18 @@ export namespace cg::graph
             if (status_rank(c.status) == status_rank(cur.status))
             {
                 const std::int64_t total = cur.occurrences + c.occurrences;
+                const auto [sf, sl] = earlier_inst_site(
+                    cur.inst_site_file,
+                    cur.inst_site_line,
+                    c.inst_site_file,
+                    c.inst_site_line);
                 if (contribution_preferred(c, cur))
                 {
                     cur = c;
                 }
                 cur.occurrences = total;
+                cur.inst_site_file = sf;
+                cur.inst_site_line = sl;
             }
         }
 
@@ -303,7 +487,8 @@ export namespace cg::graph
             bool                              impact_mode,
             int                               max_depth,
             DispatchMode                      mode,
-            const DispatchIndex&              dispatch) -> NeighborsResult
+            const DispatchIndex&              dispatch,
+            const TemplateInstFilter* inst_filter = nullptr) -> NeighborsResult
         {
             NeighborsResult out;
             out.family = seeds;
@@ -312,6 +497,7 @@ export namespace cg::graph
             std::unordered_map<cg::db::SymId, cg::db::SymId> origin;
             std::vector<cg::db::SymId>                       frontier;
             std::unordered_set<cg::db::SymId>                visited;
+            TemplateVirtSiteCache                            tpl_virt_sites;
             frontier.reserve(seeds.size());
             for (const cg::db::SymId s : seeds)
             {
@@ -344,6 +530,8 @@ export namespace cg::graph
                     const DispatchStatus family_status =
                         cur_origin == anchor ? DispatchStatus::None
                                              : DispatchStatus::FamilyEstimate;
+                    const bool filter_here =
+                        depth == 1 && cur == anchor && inst_filter != nullptr;
                     for (std::size_t ti = 0; ti < types.size(); ++ti)
                     {
                         const cg::db::EdgeType type = types[ti];
@@ -359,6 +547,17 @@ export namespace cg::graph
                             {
                                 continue;
                             }
+                            if (filter_here && type == cg::db::EdgeType::Calls)
+                            {
+                                const bool keep =
+                                    outgoing
+                                        ? inst_filter->allows_call(e)
+                                        : inst_filter->allows_caller_edge(e);
+                                if (!keep)
+                                {
+                                    continue;
+                                }
+                            }
                             consider_contribution(
                                 best,
                                 {.other = outgoing ? e.dst : e.src,
@@ -368,7 +567,14 @@ export namespace cg::graph
                                  .occurrences = e.occurrences,
                                  .status = family_status,
                                  .confidence = e.confidence,
-                                 .attrs = e.attrs});
+                                 .attrs = e.attrs,
+                                 .inst_site_file =
+                                     filter_here
+                                         ? std::optional<
+                                               cg::db::FileId>{e.site_file}
+                                         : std::nullopt,
+                                 .inst_site_line =
+                                     filter_here ? e.site_line : 0});
                         }
                     }
                     if (const auto fields_it = pre.fields.find(cur);
@@ -407,11 +613,27 @@ export namespace cg::graph
                     for (const std::size_t idx : dispatch_list)
                     {
                         const DispatchEdgeRow& d = dispatch.edge(idx);
-                        if (d.confidence < kDispatchConfidenceFloor)
+                        if (!dispatch_edge_accepted(
+                                store,
+                                tpl_virt_sites,
+                                d.src,
+                                d.site_file,
+                                d.site_line,
+                                d.confidence))
                         {
                             continue;
                         }
                         if (!include_dispatch_here)
+                        {
+                            continue;
+                        }
+                        if (filter_here
+                            && !inst_filter->allows_dispatch(
+                                outgoing,
+                                d.src,
+                                d.dst,
+                                d.site_file,
+                                d.site_line))
                         {
                             continue;
                         }
@@ -426,7 +648,12 @@ export namespace cg::graph
                              .confidence = d.confidence,
                              .dispatch_confidence = d.confidence,
                              .attrs = d.attrs,
-                             .has_dispatch = true});
+                             .has_dispatch = true,
+                             .inst_site_file =
+                                 filter_here ? std::optional<
+                                                   cg::db::FileId>{d.site_file}
+                                             : std::nullopt,
+                             .inst_site_line = filter_here ? d.site_line : 0});
                     }
                     // Fallback 只给“已经由静态关系到达”的条目加家族估算标注
                     // （0.4 弱推断与 0.0 标记），绝不把它们当成新的调用关系。
@@ -437,6 +664,16 @@ export namespace cg::graph
                             const DispatchEdgeRow& d = dispatch.edge(idx);
                             if (d.confidence >= kDispatchConfidenceFloor
                                 || !include_dispatch_here)
+                            {
+                                continue;
+                            }
+                            if (filter_here
+                                && !inst_filter->allows_dispatch(
+                                    outgoing,
+                                    d.src,
+                                    d.dst,
+                                    d.site_file,
+                                    d.site_line))
                             {
                                 continue;
                             }
@@ -472,7 +709,9 @@ export namespace cg::graph
                         .has_dispatch = c.has_dispatch,
                         .dispatch_confidence = c.dispatch_confidence,
                         .dispatch_attrs = c.attrs,
-                        .dispatch_status = c.status};
+                        .dispatch_status = c.status,
+                        .inst_site_file = c.inst_site_file,
+                        .inst_site_line = c.inst_site_line};
                     reached.emplace(other, entry);
                     origin.emplace(other, c.origin);
                     next.push_back(other);
@@ -504,6 +743,117 @@ export namespace cg::graph
          * 种子绝不作为条目出现（家族成员是查询的一个侧面而非结果）；每个条目
          * 携带其链途经的种子（family_origin，锚点本身置零）。
          */
+        /**
+         * @brief 非精确模式下按模板实例过滤锚点首跳边并聚合为步进条目。
+         *
+         * @internal 返回聚合行及每个对端符号对应的最早精确站点坐标，供 Off 与
+         *           Additive 模式复用。
+         */
+        struct FilteredStepAgg
+        {
+            struct AggKey
+            {
+                cg::db::SymId    other = 0;
+                cg::db::EdgeType type = cg::db::EdgeType::Calls;
+                auto             operator<=>(const AggKey&) const = default;
+            };
+
+            std::vector<cg::db::EdgeAggRow> rows;
+            std::unordered_map<cg::db::SymId, std::pair<cg::db::FileId, int>>
+                first_site;
+
+            /** @brief 把一条通过实例过滤的原始边并入聚合表与最早站点表。 */
+            void ingest(const cg::db::EdgeRow& e, bool outgoing)
+            {
+                const cg::db::SymId other = outgoing ? e.dst : e.src;
+                auto [it, fresh] = acc_.try_emplace(
+                    AggKey{.other = other, .type = e.type},
+                    cg::db::EdgeAggRow{
+                        .other = other,
+                        .type = e.type,
+                        .occurrences_sum = e.occurrences,
+                        .min_site_line = e.site_line,
+                        .confidence = e.confidence,
+                        .attrs = e.attrs});
+                if (!fresh)
+                {
+                    it->second.occurrences_sum += e.occurrences;
+                    it->second.min_site_line = std::min(
+                        it->second.min_site_line,
+                        static_cast<std::int64_t>(e.site_line));
+                    it->second.confidence =
+                        std::max(it->second.confidence, e.confidence);
+                    it->second.attrs |= e.attrs;
+                }
+                auto [sit, sfresh] =
+                    first_site.try_emplace(other, e.site_file, e.site_line);
+                if (!sfresh
+                    && std::pair{e.site_file, e.site_line} < sit->second)
+                {
+                    sit->second = {e.site_file, e.site_line};
+                }
+            }
+
+            /** @brief 把聚合映射物化为有序行列表。 */
+            void finish()
+            {
+                rows.reserve(acc_.size());
+                for (auto& [_, row] : acc_)
+                {
+                    rows.push_back(row);
+                }
+            }
+
+        private:
+            std::map<AggKey, cg::db::EdgeAggRow> acc_;
+        };
+
+        [[nodiscard]]
+        inline auto filtered_anchor_step(
+            cg::db::GraphStore&       store,
+            cg::db::SymId             anchor,
+            Direction                 dir,
+            bool                      include_dispatch,
+            const TemplateInstFilter& filter) -> FilteredStepAgg
+        {
+            FilteredStepAgg out;
+            const bool      outgoing = dir == Direction::Down;
+            for (const cg::db::EdgeRow& e : cg::db::edges_of(
+                     store,
+                     anchor,
+                     outgoing,
+                     cg::db::EdgeType::Calls))
+            {
+                const bool keep = outgoing ? filter.allows_call(e)
+                                           : filter.allows_caller_edge(e);
+                if (keep)
+                {
+                    out.ingest(e, outgoing);
+                }
+            }
+            if (include_dispatch)
+            {
+                for (const cg::db::EdgeRow& e : cg::db::edges_of(
+                         store,
+                         anchor,
+                         outgoing,
+                         cg::db::EdgeType::VirtualDispatch))
+                {
+                    if (filter.allows_dispatch(
+                            outgoing,
+                            e.src,
+                            e.dst,
+                            e.site_file,
+                            e.site_line))
+                    {
+                        out.ingest(e, outgoing);
+                    }
+                }
+            }
+            out.finish();
+            return out;
+        }
+
         [[nodiscard]]
         inline auto bfs(
             cg::db::GraphStore&               store,
@@ -513,7 +863,8 @@ export namespace cg::graph
             bool                              impact_mode,
             int                               max_depth,
             DispatchMode                      mode = DispatchMode::Precise,
-            const DispatchIndex* dispatch_index = nullptr) -> NeighborsResult
+            const DispatchIndex*              dispatch_index = nullptr,
+            const TemplateInstFilter* inst_filter = nullptr) -> NeighborsResult
         {
             if (mode == DispatchMode::Precise || mode == DispatchMode::Fallback)
             {
@@ -531,7 +882,8 @@ export namespace cg::graph
                     impact_mode,
                     max_depth,
                     mode,
-                    *dispatch_index);
+                    *dispatch_index,
+                    inst_filter);
                 out.dispatch_stale_files = dispatch_index->stale_files();
                 return out;
             }
@@ -569,7 +921,24 @@ export namespace cg::graph
                     // 单步邻接的行集重组：基础段（预取分段）+ 记录字段
                     // USES 追加 + 同一稳定排序，段序与逐节点版逐字一致。
                     std::vector<cg::db::EdgeAggRow> step;
-                    if (const auto it = pre.steps.find(cur);
+                    std::unordered_map<
+                        cg::db::SymId,
+                        std::pair<cg::db::FileId, int>>
+                        filtered_sites;
+                    if (depth == 1 && cur == anchor && !impact_mode
+                        && inst_filter != nullptr)
+                    {
+                        FilteredStepAgg agg = filtered_anchor_step(
+                            store,
+                            anchor,
+                            dir,
+                            include_dispatch,
+                            *inst_filter);
+                        step = std::move(agg.rows);
+                        filtered_sites = std::move(agg.first_site);
+                    }
+                    else if (
+                        const auto it = pre.steps.find(cur);
                         it != pre.steps.end())
                     {
                         step = it->second;
@@ -621,6 +990,12 @@ export namespace cg::graph
                                 .family_origin = o == anchor ? 0 : o,
                                 .confidence = e.confidence,
                                 .attrs = e.attrs};
+                            if (const auto sit = filtered_sites.find(e.other);
+                                sit != filtered_sites.end())
+                            {
+                                entry.inst_site_file = sit->second.first;
+                                entry.inst_site_line = sit->second.second;
+                            }
                             if (is_dispatch)
                             {
                                 entry.has_dispatch = true;

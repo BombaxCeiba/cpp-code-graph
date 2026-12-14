@@ -678,4 +678,247 @@ export namespace cg::cli::render
             root.set("dispatchStaleFiles", stale_files);
         }
     }
+
+    /**
+     * @brief 索引摘要里两个旁路计数的文本行：记进未解析调用表的调用点数恒
+     *        输出；本轮没有见到任何模板实例时不输出实例走查那一行。
+     *
+     * @internal 两个数都不混进“未解析边被丢弃”的计数：后者数的是因为缺源
+     *           文件或缺目标而丢掉的边。
+     */
+    [[nodiscard]]
+    auto index_side_counts_text(const cg::graph::IndexSummary& sum)
+        -> std::string
+    {
+        std::string out = std::format(
+            "  unresolved calls recorded: {}\n",
+            sum.unresolved_calls);
+        if (sum.inst_bodies_seen != 0 || sum.inst_bodies_truncated != 0)
+        {
+            out += std::format(
+                "  template instantiations: {} seen, {} truncated (walk "
+                "budget)\n",
+                sum.inst_bodies_seen,
+                sum.inst_bodies_truncated);
+        }
+        return out;
+    }
+
+    /** @brief 同一组计数在索引摘要 JSON 里的两个成员（实例走查为零时缺席）。 */
+    inline void index_side_counts_json(
+        json::Object&                  root,
+        const cg::graph::IndexSummary& sum)
+    {
+        root.set("unresolvedCalls", sum.unresolved_calls);
+        if (sum.inst_bodies_seen != 0 || sum.inst_bodies_truncated != 0)
+        {
+            json::Object tpl;
+            tpl.set("seen", sum.inst_bodies_seen);
+            tpl.set("truncated", sum.inst_bodies_truncated);
+            root.set("templateInstantiations", std::move(tpl));
+        }
+    }
+
+    /**
+     * @brief 模板查询首行提示文本（callees/callers/context 共用）。
+     *
+     * @internal 非模板符号返回空串；全项目无实例、存在预算截断、常规并集、
+     *           指定单实例四种形态各输出一行自解释提示，位于全部输出的第一
+     *           行。提示里给的查询写法取已知实例里排最前的那个的真实写法：
+     *           实例写法每个实例一个样子，照着它查一定对得上。
+     */
+    [[nodiscard]]
+    auto template_note_text(
+        const cg::graph::TemplateQueryInfo& info,
+        std::string_view                    cmd_name) -> std::string
+    {
+        if (!info.is_template)
+        {
+            return {};
+        }
+        if (!info.selected_inst_display.empty())
+        {
+            if (info.selected_truncated)
+            {
+                return std::format(
+                    "note: template instantiation — {} (skipped due to walk "
+                    "budget; dependent calls in its body were not walked)\n",
+                    info.selected_inst_display);
+            }
+            return std::format(
+                "note: template instantiation — {} (1 of {} instantiation{} "
+                "in this index)\n",
+                info.selected_inst_display,
+                info.instances.size(),
+                info.instances.size() == 1 ? "" : "s");
+        }
+        if (info.instances.empty())
+        {
+            return "note: template — no instantiations found in this index; "
+                   "dependent calls cannot be resolved to symbols\n";
+        }
+        constexpr std::size_t max_listed = 8;
+        const std::size_t show = std::min(info.instances.size(), max_listed);
+        std::string       listed = cg::util::join(
+            std::span{info.instances}.first(show)
+                | std::views::transform(
+                    &cg::db::TemplateSeenInstRow::inst_display),
+            ", ");
+        if (info.instances.size() > show)
+        {
+            listed +=
+                std::format(", ... (+{} more)", info.instances.size() - show);
+        }
+        // 示例优先取走过函数体的实例：查它才看得到调用关系。
+        const auto walked = std::ranges::find_if(
+            info.instances,
+            [](const cg::db::TemplateSeenInstRow& inst)
+            { return !inst.truncated; });
+        const std::string example =
+            (walked != info.instances.end() ? walked : info.instances.begin())
+                ->inst_display;
+        if (info.truncated_instances > 0)
+        {
+            return std::format(
+                "note: template — {} instantiation{} ({} skipped due to walk "
+                "budget): {}; union of walked instantiations shown, query a "
+                "specific one as {}({})\n",
+                info.instances.size(),
+                info.instances.size() == 1 ? "" : "s",
+                info.truncated_instances,
+                listed,
+                cmd_name,
+                example);
+        }
+        return std::format(
+            "note: template — {} instantiation{}: {}; union shown, query a "
+            "specific one as {}({})\n",
+            info.instances.size(),
+            info.instances.size() == 1 ? "" : "s",
+            listed,
+            cmd_name,
+            example);
+    }
+
+    /** @brief 模板查询上下文的 JSON 对象（callees/callers/context 共用）。 */
+    [[nodiscard]]
+    auto template_info_json(const cg::graph::TemplateQueryInfo& info)
+        -> json::Object
+    {
+        json::Object o;
+        json::Array  insts;
+        for (const cg::db::TemplateSeenInstRow& row : info.instances)
+        {
+            insts.add(row.inst_display);
+        }
+        o.set("instantiations", std::move(insts));
+        o.set(
+            "instantiationCount",
+            static_cast<std::int64_t>(info.instances.size()));
+        o.set(
+            "truncatedCount",
+            static_cast<std::int64_t>(info.truncated_instances));
+        o.set("union", info.selected_inst_usr.empty());
+        if (!info.selected_inst_display.empty())
+        {
+            o.set("selectedInstantiation", info.selected_inst_display);
+            o.set("selectedTruncated", info.selected_truncated);
+        }
+        return o;
+    }
+
+    /** @brief 调用点上命中的模板实例列表的文本附注（callers/context 共用）。 */
+    [[nodiscard]]
+    auto template_instances_note(std::span<const std::string> insts)
+        -> std::string
+    {
+        if (insts.empty())
+        {
+            return {};
+        }
+        return std::format("  [inst: {}]", cg::util::join(insts, ", "));
+    }
+
+    /** @brief 调用点上命中的模板实例列表的 JSON 数组（callers/context 共用）。
+     */
+    [[nodiscard]]
+    auto template_instances_json(std::span<const std::string> insts)
+        -> json::Array
+    {
+        json::Array arr;
+        for (const std::string& s : insts)
+        {
+            arr.add(s);
+        }
+        return arr;
+    }
+
+    /** @brief 未解析调用原因码的人类可读标签。 */
+    [[nodiscard]]
+    auto unresolved_reason_label(std::string_view reason) -> std::string_view
+    {
+        if (reason == "dependent_uninstantiated")
+        {
+            return "dependent, uninstantiated";
+        }
+        if (reason == "generic_lambda")
+        {
+            return "generic lambda";
+        }
+        if (reason == "target_not_indexed")
+        {
+            return "target not indexed";
+        }
+        if (reason == "macro_or_unrecognized")
+        {
+            return "macro or unrecognized";
+        }
+        return reason;
+    }
+
+    /** @brief 未解析调用段的文本渲染（callees 与 context 共用）。 */
+    [[nodiscard]]
+    auto unresolved_calls_text(
+        GraphStore&                                store,
+        std::span<const cg::db::UnresolvedCallRow> rows) -> std::string
+    {
+        if (rows.empty())
+        {
+            return {};
+        }
+        std::string out = "\nunresolved calls (not linked to any symbol):\n";
+        for (const cg::db::UnresolvedCallRow& row : rows)
+        {
+            const std::string where = std::format(
+                "{}:{}",
+                detail::cycle_file_path(store, row.site_file_id),
+                row.site_line);
+            out += std::format(
+                "  {:<32} {}  [{}]\n",
+                row.callee_text,
+                where,
+                unresolved_reason_label(row.reason));
+        }
+        return out;
+    }
+
+    /** @brief 未解析调用段的 JSON 数组渲染（callees 与 context 共用）。 */
+    [[nodiscard]]
+    auto unresolved_calls_json(
+        GraphStore&                                store,
+        std::span<const cg::db::UnresolvedCallRow> rows) -> json::Array
+    {
+        json::Array arr;
+        for (const cg::db::UnresolvedCallRow& row : rows)
+        {
+            json::Object o;
+            o.set("calleeText", row.callee_text);
+            o.set("file", detail::cycle_file_path(store, row.site_file_id));
+            o.set("line", static_cast<std::int64_t>(row.site_line));
+            o.set("col", static_cast<std::int64_t>(row.site_col));
+            o.set("reason", row.reason);
+            arr.add(std::move(o));
+        }
+        return arr;
+    }
 } // namespace cg::cli::render

@@ -29,6 +29,24 @@ export namespace cg::extract
             TuExtract                out;
             cg::util::StringSet      keys_seen;
             cg::util::StringSet      dependent_sites_seen;
+            /** @brief
+             * 主模板依赖调用站点的源文字与未解析原因（供实例证据携带）。 */
+            struct DependentSiteMeta
+            {
+                std::string          callee_text;
+                UnresolvedCallReason reason =
+                    UnresolvedCallReason::DependentUninstantiated;
+            };
+            /** @brief 主模板体中发射出的依赖调用站点表（src|file|line|col ->
+             * 元信息）。 */
+            cg::util::StringMap<DependentSiteMeta> dependent_call_sites_;
+
+            /** @brief
+             * 头缓存分区回放已登记的实例唯一编号（共享走查器跳过且不占预算）。
+             */
+            cg::util::StringSet replayed_inst_usrs_;
+            /** @brief 实例唯一编号到可读写法的缓存（每个实例只构造一次）。 */
+            cg::util::StringMap<std::string> inst_display_of_;
 
             /**
              * @brief 头缓存查询桥（nullptr = 缓存关闭，逐字节走旧路径）。
@@ -71,12 +89,103 @@ export namespace cg::extract
 
             cg::util::StringMap<std::string> path_cache_;
 
-            explicit WalkerBase(
-                const ExtractOptions&    o,
-                cg::util::PathCaseCache& cases)
+            WalkerBase(const ExtractOptions& o, cg::util::PathCaseCache& cases)
                 : opt(o), case_cache(cases)
             {
             }
+
+            /** @brief 依赖调用站点的统一对位键（src_key|file|line|col）。 */
+            [[nodiscard]]
+            static auto dependent_site_id(
+                std::string_view src_key,
+                std::string_view file,
+                int              line,
+                int              col) -> std::string
+            {
+                return std::format("{}|{}|{}|{}", src_key, file, line, col);
+            }
+
+            /**
+             * @brief 登记依赖调用站点及其回退元信息，并返回是否为首次目击。
+             *
+             * @param src_key     主模板函数唯一键。
+             * @param callee_name 依赖调用目标源文字。
+             * @param file        调用站点规范化路径。
+             * @param line        调用站点行号。
+             * @param col         调用站点列号。
+             * @param reason      未解析原因分类。
+             * @return 首次目击该 (src, name, file, line, col) 时返回 true。
+             *
+             * @internal 同时维护主走查去重集与实例证据对位元信息表，供主走查与
+             *           头缓存分区回放共用，消除重复拼键与双表维护。
+             */
+            auto register_dependent_site(
+                std::string_view     src_key,
+                std::string_view     callee_name,
+                std::string_view     file,
+                int                  line,
+                int                  col,
+                UnresolvedCallReason reason) -> bool
+            {
+                const bool fresh = dependent_sites_seen
+                                       .insert(
+                                           std::format(
+                                               "{}|{}|{}|{}|{}",
+                                               src_key,
+                                               callee_name,
+                                               file,
+                                               line,
+                                               col))
+                                       .second;
+                dependent_call_sites_.try_emplace(
+                    dependent_site_id(src_key, file, line, col),
+                    DependentSiteMeta{
+                        .callee_text = std::string{callee_name},
+                        .reason = reason});
+                return fresh;
+            }
+
+            /**
+             * @brief 构造可调用游标的基础符号骨架（种类、名称、骨架签名哈希与
+             *        const 成员属性），供主函数符号发射与唯一键纯计算共用。
+             *
+             * @param fn   函数、成员函数、构造/析构或函数模板游标。
+             * @param loc  游标源位置。
+             * @param file 该游标所在文件的规范化路径。
+             */
+            [[nodiscard]]
+            auto base_function_symbol(
+                const CXCursor&                  fn,
+                const cg::clang::SourceLocation& loc,
+                const std::string&               file) -> SymbolRec;
+
+            /**
+             * @brief 计算函数类游标的 unique_key（与 Walker::function_of
+             * 同口径）。
+             *
+             * @param fn   函数、成员函数或函数模板定义游标。
+             * @param file 该游标所在文件的规范化路径。
+             */
+            [[nodiscard]]
+            auto function_unique_key(
+                const CXCursor&    fn,
+                const std::string& file) -> std::string;
+
+            /**
+             * @brief 构造模板实例的可读写法（带类模板与函数模板实参）。
+             *
+             * @internal 同一实例在一个翻译单元内只构造一次，之后按唯一编号
+             *           取用。
+             *
+             * @param inst     模板实例游标。
+             * @param inst_usr 实例唯一编号。
+             * @return 如 "blend<int>"、"Box<int>::plain_member"、
+             *         "ns::Box<int>::tmpl_member<double>"。
+             */
+            [[nodiscard]]
+            auto instance_display_of(
+                const CXCursor&  inst,
+                std::string_view inst_usr) -> std::string;
 
             /**
              * @internal 卫生计数器的头缓存按文件拆账（缓存关闭时只走聚合
@@ -85,6 +194,13 @@ export namespace cg::extract
             void note_drop(const cg::clang::SourceLocation& loc, bool oper);
 
             void note_drop(const std::string& file, bool oper);
+
+            /**
+             * @brief
+             * 原始路径拼写的磁盘规范化、数据库拼写锚定身份（按原始拼写缓存）。
+             */
+            [[nodiscard]]
+            std::string norm_raw(std::string_view raw);
 
             /**
              * @brief 游标位置的磁盘规范化、数据库拼写锚定身份（走查的唯一
@@ -116,6 +232,13 @@ export namespace cg::extract
                 SymKind                          kind,
                 const cg::clang::SourceLocation& loc,
                 const std::string&               file) -> SymbolRec;
+
+            /**
+             * @brief 把项目内记录声明游标规范为与分析层同源的记录唯一键
+             *        （类模板特化折回项目内主模板定义；普通类优先取定义位置）。
+             */
+            [[nodiscard]]
+            auto record_key_of_decl(const CXCursor& decl) -> std::string;
 
             /**
              * @brief 在项目允许清单与主模板折叠策略下，把一个记录声明游标
@@ -200,18 +323,25 @@ export namespace cg::extract
             }
         }
 
-        inline std::string WalkerBase::norm(
-            const cg::clang::SourceLocation& loc)
+        inline std::string WalkerBase::norm_raw(std::string_view raw)
         {
-            const std::string raw{loc.file};
             if (const auto hit = path_cache_.find(raw);
                 hit != path_cache_.end())
             {
                 return hit->second;
             }
-            std::string normed = normalized(loc, opt, case_cache);
-            path_cache_.emplace(raw, normed);
+            std::string normed = normalized(
+                cg::clang::SourceLocation{.file = std::string{raw}},
+                opt,
+                case_cache);
+            path_cache_.emplace(std::string{raw}, normed);
             return normed;
+        }
+
+        inline std::string WalkerBase::norm(
+            const cg::clang::SourceLocation& loc)
+        {
+            return norm_raw(loc.file);
         }
 
         inline std::string WalkerBase::push_symbol(SymbolRec s)
@@ -246,6 +376,31 @@ export namespace cg::extract
             return s;
         }
 
+        inline auto WalkerBase::record_key_of_decl(const CXCursor& decl)
+            -> std::string
+        {
+            const auto rec = cg::clang::canonical_project_record_decl(
+                decl,
+                [this](const cg::clang::SourceLocation& loc)
+                    -> std::optional<std::string>
+                {
+                    std::string file = norm(loc);
+                    if (!under_roots(file, opt))
+                    {
+                        return std::nullopt;
+                    }
+                    return file;
+                });
+            if (!rec.has_value())
+            {
+                return {};
+            }
+            return make_record_key(
+                scope_of(rec->cursor),
+                cg::clang::spelling(rec->cursor),
+                rec->file);
+        }
+
         inline bool WalkerBase::uses_dst_of(const CXCursor& decl, EdgeDst& dst)
         {
             const CXCursor prim = cg::clang::specialized_template(decl);
@@ -270,9 +425,15 @@ export namespace cg::extract
                 && cg::clang::is_record_kind(cg::clang::kind(def))
                 && under_roots(norm(cg::clang::location(def)), opt))
             {
+                const std::string name = display_name_of(def);
+                if (name.starts_with("(lambda at "))
+                {
+                    return false; // 匿名函数闭包类不发射记录符号，不产悬空 uses
+                                  // 边
+                }
                 dst.key = make_record_key(
                     scope_of(def),
-                    display_name_of(def),
+                    name,
                     norm(cg::clang::location(def)));
                 dst.is_key = true;
                 return true;
@@ -336,6 +497,83 @@ export namespace cg::extract
                 e.attrs = site_bits;
                 out.edges.push_back(std::move(e));
             }
+        }
+
+        inline auto WalkerBase::base_function_symbol(
+            const CXCursor&                  fn,
+            const cg::clang::SourceLocation& loc,
+            const std::string&               file) -> SymbolRec
+        {
+            const CXCursorKind k = cg::clang::kind(fn);
+            SymKind            kind = SymKind::Function;
+            switch (k)
+            {
+            case CXCursor_Constructor:
+                kind = SymKind::Constructor;
+                break;
+            case CXCursor_Destructor:
+                kind = SymKind::Destructor;
+                break;
+            case CXCursor_CXXMethod:
+                kind = SymKind::Method;
+                break;
+            default:
+                kind = parent_record_name(fn).empty() ? SymKind::Function
+                                                      : SymKind::Method;
+                break;
+            }
+            SymbolRec s = base_symbol(fn, kind, loc, file);
+            s.name = cg::clang::spelling(fn);
+            s.sig_hash = sig_hash_of(cg::clang::arg_type_skeletons(fn));
+            s.const_method = cg::clang::is_const_method(fn);
+            return s;
+        }
+
+        inline auto WalkerBase::function_unique_key(
+            const CXCursor&    fn,
+            const std::string& file) -> std::string
+        {
+            return make_unique_key(
+                base_function_symbol(fn, cg::clang::location(fn), file));
+        }
+
+        inline auto WalkerBase::instance_display_of(
+            const CXCursor&  inst,
+            std::string_view inst_usr) -> std::string
+        {
+            if (const auto hit = inst_display_of_.find(inst_usr);
+                hit != inst_display_of_.end())
+            {
+                return hit->second;
+            }
+            std::vector<std::string> parts;
+            CXCursor                 p = cg::clang::semantic_parent(inst);
+            while (!cg::clang::is_null(p))
+            {
+                const CXCursorKind pk = cg::clang::kind(p);
+                if (pk == CXCursor_Namespace)
+                {
+                    const std::string ns = cg::clang::spelling(p);
+                    if (!ns.empty())
+                    {
+                        parts.push_back(ns);
+                    }
+                }
+                else if (cg::clang::is_scope_kind(pk))
+                {
+                    parts.push_back(cg::clang::instance_spelling(p));
+                }
+                else
+                {
+                    break;
+                }
+                p = cg::clang::semantic_parent(p);
+            }
+            std::ranges::reverse(parts);
+            parts.push_back(cg::clang::instance_spelling(inst));
+            std::string display = cg::util::join(parts, "::");
+            inst_display_of_.emplace(inst_usr, display);
+            return display;
         }
 
     } // namespace detail

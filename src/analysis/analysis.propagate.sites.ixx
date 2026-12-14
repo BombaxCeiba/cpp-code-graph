@@ -124,13 +124,24 @@ export namespace cg::analysis
                     site.callee.sig_hash = row.callee_sig;
                     site.callee.const_method = row.callee_const;
                     site.callee_key = row.callee_key;
+                    site.from_template_instance = !row.callee_key.empty();
                     Confidence res = Confidence::Fallback;
+                    if (!row.callee_key.empty())
+                    {
+                        if (const auto exact = lookup.by_key(row.callee_key);
+                            exact.has_value())
+                        {
+                            site.callee_id = exact;
+                            site.callee_key = row.callee_key;
+                            res = Confidence::High;
+                        }
+                    }
                     // 加载系 API 名单命中（collect 侧界外放行的 Win32/POSIX
                     // 加载器 站点，或 TU
                     // 内前置声明的同形态）：按名解析一律短路——界外 callee
                     // 本无库内符号，短路防 API 名撞库内同名定义产生假 calls
                     // 边（宁漏勿猜）；站点证据价值在 external 配对，不在边。
-                    if (!site.callee.name.empty()
+                    if (!site.callee_id.has_value() && !site.callee.name.empty()
                         && !is_dlopen_api(site.callee.name)
                         && callback_param_slot(site.callee.name) == 0)
                     {

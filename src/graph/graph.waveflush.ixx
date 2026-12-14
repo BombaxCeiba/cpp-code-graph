@@ -81,6 +81,7 @@ export namespace cg::graph
                 cg::extract::EdgeKind   kind = cg::extract::EdgeKind::Calls;
                 std::string             site_file;
                 int                     site_line = 0;
+                int                     site_col = 0;
                 std::uint32_t attrs = 0;       // 首写胜出（与 EdgeSlot 同构）
                 std::int64_t  occurrences = 0; // 出现折叠总数
                 std::int64_t  emissions =
@@ -103,7 +104,11 @@ export namespace cg::graph
                     analysis; // 整体搬移（lambda/站点/线索/桥）
                 std::vector<cg::extract::IncludeRec>
                     includes; // 包含差与回写原料
-                std::vector<cg::extract::ImportRec> imports;
+                std::vector<cg::extract::ImportRec>         imports;
+                std::vector<cg::extract::UnresolvedCallRec> unresolved_calls;
+                std::vector<cg::extract::InstCallEvidence>  inst_evidence;
+                std::vector<cg::extract::InstSeenRec>       inst_seen;
+                std::vector<cg::extract::InstCallSiteRec>   inst_call_sites;
                 std::vector<std::uint32_t>
                     keep_keys; // 本 TU 发射的唯一键 intern 号（升序）
                 std::vector<std::uint32_t>
@@ -238,14 +243,16 @@ export namespace cg::graph
                 h = cg::util::mix_hash(
                     h,
                     static_cast<std::size_t>(e.dst.meta.kind));
-                h = cg::util::mix_hash(h, e.dst.meta.arg_dep ? 1 : 0);
                 h = cg::util::mix_hash(h, static_cast<std::size_t>(e.kind));
                 h = cg::util::mix_hash(
                     h,
                     cg::util::xxhash::hash64(e.site_file));
-                return cg::util::mix_hash(
+                h = cg::util::mix_hash(
                     h,
                     static_cast<std::size_t>(e.site_line));
+                return cg::util::mix_hash(
+                    h,
+                    static_cast<std::size_t>(e.site_col));
             }
 
             /**
@@ -259,7 +266,7 @@ export namespace cg::graph
             {
                 if (s.src_key != e.src_key || s.dst_is_key != e.dst.is_key
                     || s.kind != e.kind || s.site_file != e.site_file
-                    || s.site_line != e.site_line)
+                    || s.site_line != e.site_line || s.site_col != e.site_col)
                 {
                     return false;
                 }
@@ -272,8 +279,7 @@ export namespace cg::graph
                        && s.dst_meta.parent == e.dst.meta.parent
                        && s.dst_meta.sig_hash == e.dst.meta.sig_hash
                        && s.dst_meta.const_method == e.dst.meta.const_method
-                       && s.dst_meta.kind == e.dst.meta.kind
-                       && s.dst_meta.arg_dep == e.dst.meta.arg_dep;
+                       && s.dst_meta.kind == e.dst.meta.kind;
             }
 
             /**
@@ -321,6 +327,7 @@ export namespace cg::graph
                         slot.kind = e.kind;
                         slot.site_file = e.site_file;
                         slot.site_line = e.site_line;
+                        slot.site_col = e.site_col;
                         slot.attrs = e.attrs; // 首写胜出
                         slot.occurrences = e.occurrences;
                         slot.emissions = 1;
@@ -394,6 +401,9 @@ export namespace cg::graph
                     cg::util::mix_hash(seed, static_cast<std::size_t>(c.line));
                 seed =
                     cg::util::mix_hash(seed, static_cast<std::size_t>(c.col));
+                seed = cg::util::mix_hash(
+                    seed,
+                    cg::util::xxhash::hash64(c.callee_key));
                 seed = cg::util::mix_hash(seed, c.is_virtual ? 1 : 0);
                 return cg::util::mix_hash(seed, c.indirect ? 1 : 0);
             }
@@ -438,12 +448,23 @@ export namespace cg::graph
                     bool dup = false;
                     for (const std::uint32_t ci : chain)
                     {
-                        const cg::analysis::CallSiteRec& e = fb_sites_[ci];
+                        cg::analysis::CallSiteRec& e = fb_sites_[ci];
                         if (e.caller_key == c.caller_key && e.file == c.file
                             && e.line == c.line && e.col == c.col
+                            && e.callee_key == c.callee_key
                             && e.is_virtual == c.is_virtual
                             && e.indirect == c.indirect)
                         {
+                            if (c.is_virtual)
+                            {
+                                for (const std::string& st :
+                                     c.static_receiver_types)
+                                {
+                                    cg::util::push_unique(
+                                        e.static_receiver_types,
+                                        st);
+                                }
+                            }
                             dup = true;
                             break;
                         }

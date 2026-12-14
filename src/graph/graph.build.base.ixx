@@ -456,12 +456,13 @@ export namespace cg::graph
          *        统一落库。
          *
          * @internal 同一 (src,dst,type,site_file,line) 站点被多个 TU
-         *           重复观察时只写一行——occurrences 求和，attrs/
-         *           confidence 首写胜出（与 upsert_edge 的"首插带列、
-         *           冲突只 bump"逐行等价）。解析仍逐发射执行，
-         *           sum.unresolved / syms_.unknown_names_ 的计数语义不变。
-         *           参考语料实测 1,869,137 次边发射收敛为 260,734 个
-         *           唯一站点。
+         *           重复观察时只写一行——occurrences 求和，confidence
+         *           首写胜出，attrs 按 cg::db::merge_edge_attrs 合并（调用边
+         *           只并入两个来源位，其余位首写胜出；与 upsert_edge 的
+         *           "首插带列、冲突累加并同样合并属性位"逐行等价）。解析
+         *           仍逐发射执行，sum.unresolved / syms_.unknown_names_
+         *           的计数语义不变。参考语料实测 1,869,137 次边发射收敛为
+         *           260,734 个唯一站点。
          */
         struct EdgeFeed
         {
@@ -520,9 +521,10 @@ export namespace cg::graph
 
             /**
              * @brief 解析后站点键的喂入器（emit_edge_observation_ 的
-             *        可写侧收尾，两分支共用）：首喂建槽（attrs/conf
-             *        首写胜出），后续只累 occurrences——与 Row 语义逐
-             *        字段同构。
+             *        可写侧收尾，两分支共用）：首喂建槽（confidence
+             *        首写胜出），后续按 cg::db::merge_edge_attrs 合并 attrs
+             *        并按 accumulate 决定是否累加 occurrences——与 Row
+             *        语义逐字段同构。
              */
             void feed(
                 cg::db::SymId    s,
@@ -532,7 +534,8 @@ export namespace cg::graph
                 int              ln,
                 std::uint32_t    attrs,
                 double           conf,
-                std::int64_t     occ)
+                std::int64_t     occ,
+                bool             accumulate = true)
             {
                 const Key slot_key{
                     .src = s,
@@ -556,8 +559,30 @@ export namespace cg::graph
                 }
                 else
                 {
-                    slots[it->second].occurrences += occ;
+                    Row& row = slots[it->second];
+                    row.attrs = cg::db::merge_edge_attrs(ty, row.attrs, attrs);
+                    if (accumulate)
+                    {
+                        row.occurrences += occ;
+                    }
                 }
+            }
+
+            /**
+             * @brief 幂等单次喂入：仅在站点槽尚不存在时建槽（occurrences 固定
+             *        为 1），已存在时不累加，使模板依赖调用边在全量与增量定点
+             *        同步下的 occurrences 保持逐行等价。
+             */
+            void feed_once(
+                cg::db::SymId    s,
+                cg::db::SymId    d,
+                cg::db::EdgeType ty,
+                cg::db::FileId   sf,
+                int              ln,
+                std::uint32_t    attrs,
+                double           conf)
+            {
+                feed(s, d, ty, sf, ln, attrs, conf, 1, false);
             }
         };
 
@@ -580,10 +605,14 @@ export namespace cg::graph
             const cg::extract::CalleeMeta* dst_meta = nullptr; // 延迟形态
             cg::extract::EdgeKind          kind = cg::extract::EdgeKind::Calls;
             int                            site_line = 0;
+            int                            site_col = 0;
             std::uint32_t                  attrs = 0;
             std::int64_t                   emissions = 1; // 解析失败的计数口径
             std::int64_t                   occurrences = 1; // 站点行的计数口径
         };
+
+        /** @brief 阶段 B 模板实例证据刷新与增量定点同步的共享视图。 */
+        using TemplateEvidenceSync = detail::TemplateEvidenceSync;
 
         /**
          * @brief 把一个待解析条目装载进解析批次（jobs 与 results 同步
@@ -714,6 +743,576 @@ export namespace cg::graph
             candidates.insert(affected.begin(), affected.end());
         }
 
+        /**
+         * @brief 观察者增量合并的站点放行判定：重写集/新文件之外，计数
+         *        增量合并选中的目标文件也放行。
+         */
+        [[nodiscard]]
+        bool site_writable_(
+            const BatchViews& views,
+            const FileIdCtx&  reg,
+            cg::db::FileId    f) const
+        {
+            return views.rewrite.contains(f) || reg.new_files.contains(f)
+                   || hc_.bump_feed_.contains(f);
+        }
+
+        /**
+         * @brief 判断文件是否在本批经历整文件清除重写或首次新建（排除仅做计数
+         *        合并的头文件），用于模板依赖调用的重写与定点同步分界。
+         */
+        [[nodiscard]]
+        bool site_rebuilt_(
+            const BatchViews& views,
+            const FileIdCtx&  reg,
+            cg::db::FileId    f) const
+        {
+            return views.rewrite.contains(f) || reg.new_files.contains(f);
+        }
+
+        /**
+         * @brief 符号编号当下是否存活（本批发射白名单与库内主键点查之并）。
+         */
+        [[nodiscard]]
+        bool symbol_alive_(
+            const std::unordered_set<cg::db::SymId>& known,
+            cg::db::SymId                            id) const
+        {
+            return known.contains(id) || store_.symbol_exists(id);
+        }
+
+        /**
+         * @brief 清理模板依赖调用站点上失去全部条目支撑的旧调用边（仅当同行
+         *        其他列也无支撑时才调用删边；若同行存在普通非依赖调用来源位，
+         *        底层只清模板证据位而不删除整行）。
+         */
+        void prune_stale_template_edges_(
+            const cg::db::TemplateCallSite& site,
+            std::span<const cg::db::SymId>  before,
+            std::span<const cg::db::SymId>  after)
+        {
+            for (const cg::db::SymId old_dst : before)
+            {
+                if (!std::ranges::binary_search(after, old_dst)
+                    && !store_.template_evidence_line_has_target(
+                        site.src_id,
+                        site.site_file_id,
+                        site.site_line,
+                        old_dst))
+                {
+                    store_.erase_exact_call_edge(
+                        site.src_id,
+                        old_dst,
+                        site.site_file_id,
+                        site.site_line);
+                }
+            }
+        }
+
+        /**
+         * @brief 按唯一键解析当前存活的符号编号（先查批内键表，再查符号账本并
+         *        确认行仍存活）。
+         */
+        [[nodiscard]]
+        auto resolve_alive_sym_id_(
+            std::string_view                              key,
+            const cg::util::StringViewMap<cg::db::SymId>& key_id) const
+            -> std::optional<cg::db::SymId>
+        {
+            std::optional<cg::db::SymId> id;
+            if (const auto it = key_id.find(key); it != key_id.end())
+            {
+                id = it->second;
+            }
+            else
+            {
+                id = syms_.sym_index_.by_key(std::string{key});
+            }
+            if (id.has_value() && store_.symbol_exists(*id))
+            {
+                return id;
+            }
+            return std::nullopt;
+        }
+
+        /**
+         * @brief 构建单个成功条目的定义文件域集合（供孪生过滤使用）。
+         */
+        [[nodiscard]]
+        auto build_tu_def_scope_(
+            std::size_t       t,
+            const BatchViews& views,
+            FileIdCtx&        reg,
+            CommitState&      st) -> std::unordered_set<cg::db::FileId>
+        {
+            std::unordered_set<cg::db::FileId> out;
+            if (fb_.fb_active_)
+            {
+                for (const std::uint32_t pid : fb_.fb_ledger_[t].def_paths)
+                {
+                    out.insert(file_id_of_(reg, st, *fb_.fb_path_list_[pid]));
+                }
+            }
+            else
+            {
+                for (const cg::extract::SymbolRec& s :
+                     views.batch[t].ex.symbols)
+                {
+                    out.insert(file_id_of_(reg, st, s.file));
+                }
+            }
+            return out;
+        }
+
+        /** @brief 对有序值向量原地排序并去重。 */
+        static void sort_unique_(auto& vec)
+        {
+            std::ranges::sort(vec);
+            vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+        }
+
+        /** @brief 单批模板实例证据刷库的内存装配结果。 */
+        struct TemplateEvidenceBatch
+        {
+            struct EntryWrites
+            {
+                cg::db::FileId                                 fid = 0;
+                std::string_view                               digest;
+                std::vector<cg::db::TemplateCallEvidenceWrite> evs;
+                std::vector<cg::db::TemplateSeenInstWrite>     seens;
+                std::vector<cg::db::TemplateInstCallWrite>     inst_calls;
+            };
+
+            std::vector<EntryWrites>          entries;
+            TemplateEvidenceSync::SiteSet     affected_set;
+            std::unordered_set<cg::db::SymId> seen_srcs;
+            TemplateEvidenceSync::FallbackMap cascaded_fallbacks;
+            TemplateEvidenceSync::VirtMap     cascaded_virt_receivers;
+
+            /** @brief 批量并入某条目或某文件的旧证据站点与已见主模板编号。 */
+            void absorb_old(
+                const std::vector<cg::db::TemplateCallSite>& sites,
+                const std::vector<cg::db::SymId>&            srcs)
+            {
+                affected_set.insert(sites.begin(), sites.end());
+                seen_srcs.insert(srcs.begin(), srcs.end());
+            }
+        };
+
+        /**
+         * @brief 装配本批模板实例证据写入载荷，并收集受影响站点与已见主模板。
+         */
+        [[nodiscard]]
+        auto prepare_template_evidence_(
+            CommitState& st,
+            BatchViews&  views,
+            PhaseAOut&   phase_a,
+            FileIdCtx&   reg,
+            LeaseBeat&   beat) -> TemplateEvidenceBatch
+        {
+            auto&                 sync = tpl_ev_sync_;
+            TemplateEvidenceBatch out;
+            out.cascaded_fallbacks = std::move(sync.pre_cascade_fallbacks);
+            out.cascaded_virt_receivers =
+                std::move(sync.pre_cascade_virt_receivers);
+            sync.clear();
+            sync.dirty_dispatch_files.clear();
+            const bool        fb = fb_.fb_active_;
+            const std::size_t tu_count =
+                fb ? fb_.fb_ledger_.size() : views.batch.size();
+            sync.entry_targets.resize(tu_count);
+            out.entries.resize(tu_count);
+
+            std::unordered_set<cg::db::FileId> emitted_fids;
+            for (const auto& [file, keys] : phase_a.fresh_keys)
+            {
+                if (!keys.empty())
+                {
+                    emitted_fids.insert(file);
+                }
+            }
+
+            for (std::size_t t = 0; t < tu_count; ++t)
+            {
+                lease_beat_(beat);
+                auto&                            ew = out.entries[t];
+                const cg::clang::CompileCommand* cmd =
+                    fb ? fb_.fb_ledger_[t].cmd : views.batch[t].cmd;
+                ew.fid = file_id_of_(reg, st, cmd->file);
+                ew.digest = fb ? std::string_view{fb_.fb_ledger_[t].digest}
+                               : std::string_view{views.batch[t].digest};
+                emitted_fids.insert(ew.fid);
+
+                const auto& evs = fb ? fb_.fb_ledger_[t].inst_evidence
+                                     : views.batch[t].ex.inst_evidence;
+                const auto& seens = fb ? fb_.fb_ledger_[t].inst_seen
+                                       : views.batch[t].ex.inst_seen;
+                const auto& call_sites = fb ? fb_.fb_ledger_[t].inst_call_sites
+                                            : views.batch[t].ex.inst_call_sites;
+
+                std::optional<std::unordered_set<cg::db::FileId>> tu_scope;
+                for (const cg::extract::InstCallEvidence& ev : evs)
+                {
+                    const auto src_id =
+                        resolve_alive_sym_id_(ev.src_key, phase_a.key_id);
+                    if (!src_id.has_value())
+                    {
+                        continue;
+                    }
+                    const cg::db::TemplateCallSite site{
+                        .src_id = *src_id,
+                        .site_file_id = file_id_of_(reg, st, ev.site_file),
+                        .site_line = ev.site_line,
+                        .site_col = ev.site_col};
+                    const std::unordered_set<cg::db::FileId>* scope_ptr =
+                        nullptr;
+                    if (syms_.sym_index_.name_spans_files(ev.dst_meta.name))
+                    {
+                        if (!tu_scope.has_value())
+                        {
+                            tu_scope = build_tu_def_scope_(t, views, reg, st);
+                        }
+                        scope_ptr = &*tu_scope;
+                    }
+                    const auto hit = syms_.sym_index_.resolve(
+                        ev.dst_meta,
+                        cg::extract::EdgeKind::Calls,
+                        scope_ptr);
+                    if (!hit.id.has_value() || hit.confidence < 1.0
+                        || !store_.symbol_exists(*hit.id))
+                    {
+                        continue;
+                    }
+                    ew.evs.push_back(
+                        {.src_id = *src_id,
+                         .site_file_id = site.site_file_id,
+                         .site_line = ev.site_line,
+                         .site_col = ev.site_col,
+                         .dst_id = *hit.id,
+                         .inst_display = ev.inst_display,
+                         .inst_usr = ev.inst_usr,
+                         .callee_text = ev.callee_text,
+                         .unresolved_reason =
+                             cg::extract::name_of(ev.unresolved_reason),
+                         .is_virtual = ev.is_virtual,
+                         .static_receiver_key = ev.static_receiver_key});
+                    if (!ev.is_virtual)
+                    {
+                        sync.entry_targets[t][site].push_back(*hit.id);
+                    }
+                    out.affected_set.insert(site);
+                }
+                for (auto& [_, dsts] : sync.entry_targets[t])
+                {
+                    sort_unique_(dsts);
+                }
+                for (const cg::extract::InstSeenRec& seen : seens)
+                {
+                    if (const auto sid = resolve_alive_sym_id_(
+                            seen.primary_key,
+                            phase_a.key_id))
+                    {
+                        ew.seens.push_back(
+                            {.src_id = *sid,
+                             .inst_display = seen.inst_display,
+                             .inst_usr = seen.inst_usr,
+                             .truncated = seen.truncated});
+                        out.seen_srcs.insert(*sid);
+                    }
+                }
+                for (const cg::extract::InstCallSiteRec& cs : call_sites)
+                {
+                    const auto caller_id =
+                        resolve_alive_sym_id_(cs.caller_key, phase_a.key_id);
+                    const auto callee_id =
+                        resolve_alive_sym_id_(cs.primary_key, phase_a.key_id);
+                    if (caller_id.has_value() && callee_id.has_value())
+                    {
+                        ew.inst_calls.push_back(
+                            {.caller_id = *caller_id,
+                             .callee_id = *callee_id,
+                             .site_file_id = file_id_of_(reg, st, cs.site_file),
+                             .site_line = cs.site_line,
+                             .site_col = cs.site_col,
+                             .inst_display = cs.inst_display,
+                             .inst_usr = cs.inst_usr});
+                    }
+                }
+            }
+
+            auto& erase_files = sync.erase_files;
+            for (const cg::db::FileId fid : st.all_failed_fids)
+            {
+                if (!emitted_fids.contains(fid))
+                {
+                    erase_files.push_back(fid);
+                }
+            }
+            erase_files.insert(
+                erase_files.end(),
+                st.retirements.missing_main_fids.begin(),
+                st.retirements.missing_main_fids.end());
+            sort_unique_(erase_files);
+
+            for (const auto& [site, _] : out.cascaded_fallbacks)
+            {
+                out.affected_set.insert(site);
+            }
+            for (const auto& ew : out.entries)
+            {
+                out.absorb_old(
+                    store_.template_evidence_sites_of_entry(ew.fid, ew.digest),
+                    store_.template_seen_srcs_of_entry(ew.fid, ew.digest));
+            }
+            for (const auto& [fid, digest] :
+                 st.retirements.retired_fingerprints)
+            {
+                out.absorb_old(
+                    store_.template_evidence_sites_of_entry(fid, digest),
+                    store_.template_seen_srcs_of_entry(fid, digest));
+            }
+            for (const cg::db::FileId fid : erase_files)
+            {
+                out.absorb_old(
+                    store_.template_evidence_sites_of_file(fid),
+                    store_.template_seen_srcs_of_file(fid));
+            }
+            sync.seen_affected_srcs.assign(
+                out.seen_srcs.begin(),
+                out.seen_srcs.end());
+            return out;
+        }
+
+        /**
+         * @brief 快照非重写站点旧态、刷新模板证据表、重算重写文件虚调用点并
+         *        批量加载全项目目标视图。
+         */
+        void commit_template_evidence_(
+            CommitState&          st,
+            BatchViews&           views,
+            PhaseAOut&            phase_a,
+            FileIdCtx&            reg,
+            LeaseBeat&            beat,
+            TemplateEvidenceBatch batch)
+        {
+            auto& sync = tpl_ev_sync_;
+            auto& non_writable = sync.affected_non_writable;
+            for (const cg::db::TemplateCallSite& s : batch.affected_set)
+            {
+                if (!site_rebuilt_(views, reg, s.site_file_id))
+                {
+                    non_writable.push_back(s);
+                }
+            }
+            std::ranges::sort(non_writable);
+            sync.before_targets =
+                store_.template_evidence_targets_of_sites(non_writable);
+            sync.before_virt_receivers =
+                store_.template_virtual_receivers_of_sites(non_writable);
+            sync.before_present =
+                store_.template_evidence_present_sites(non_writable);
+            sync.before_fallbacks =
+                store_.template_evidence_fallbacks_of_sites(non_writable);
+            for (auto& [site, fb] : batch.cascaded_fallbacks)
+            {
+                if (!site_rebuilt_(views, reg, site.site_file_id))
+                {
+                    sync.before_present.insert(site);
+                    if (!fb.callee_text.empty())
+                    {
+                        sync.before_fallbacks.try_emplace(site, std::move(fb));
+                    }
+                }
+            }
+            for (const auto& [site, virt] : batch.cascaded_virt_receivers)
+            {
+                if (!site_rebuilt_(views, reg, site.site_file_id))
+                {
+                    cg::db::merge_virtual_target_receivers(
+                        sync.before_virt_receivers[site],
+                        virt);
+                }
+            }
+
+            for (const auto& [fid, digest] :
+                 st.retirements.retired_fingerprints)
+            {
+                store_.erase_template_evidence_of_entry(fid, digest);
+            }
+            for (const cg::db::FileId fid : sync.erase_files)
+            {
+                store_.erase_template_evidence_of_file(fid);
+            }
+            for (const auto& ew : batch.entries)
+            {
+                lease_beat_(beat);
+                store_.replace_template_evidence_of_entry(
+                    ew.fid,
+                    ew.digest,
+                    ew.evs,
+                    ew.seens,
+                    ew.inst_calls);
+            }
+
+            sync.global_virt_receivers =
+                store_.template_virtual_receivers_of_sites(non_writable);
+
+            const bool fb = fb_.fb_active_;
+            for (std::size_t t = 0; t < batch.entries.size(); ++t)
+            {
+                const auto& ucalls = fb ? fb_.fb_ledger_[t].unresolved_calls
+                                        : views.batch[t].ex.unresolved_calls;
+                for (const cg::extract::UnresolvedCallRec& u : ucalls)
+                {
+                    if (const auto sid =
+                            resolve_alive_sym_id_(u.src_key, phase_a.key_id))
+                    {
+                        batch.affected_set.insert(
+                            {.src_id = *sid,
+                             .site_file_id = file_id_of_(reg, st, u.site_file),
+                             .site_line = u.site_line,
+                             .site_col = u.site_col});
+                    }
+                }
+            }
+            std::vector<cg::db::TemplateCallSite> query_list(
+                batch.affected_set.begin(),
+                batch.affected_set.end());
+            sync.global_targets =
+                store_.template_evidence_targets_of_sites(query_list);
+            sync.global_present =
+                store_.template_evidence_present_sites(query_list);
+        }
+
+        /**
+         * @brief 刷新模板实例调用证据表并装配三路连边与定点同步视图。
+         *
+         * @internal 前半段在内存中解析本批证据并与旧证据站点求并，后半段在改
+         *           写库前快照非重写站点的旧态，再刷库、重算虚调用点并加载全
+         *           项目目标视图。
+         */
+        void refresh_template_evidence_(
+            CommitState& st,
+            BatchViews&  views,
+            PhaseAOut&   phase_a,
+            FileIdCtx&   reg,
+            LeaseBeat&   beat)
+        {
+            commit_template_evidence_(
+                st,
+                views,
+                phase_a,
+                reg,
+                beat,
+                prepare_template_evidence_(st, views, phase_a, reg, beat));
+        }
+
+        /** @brief 从目标映射中按站点取只读符号切片（缺失返回空切片）。 */
+        [[nodiscard]]
+        static auto targets_span_(
+            const TemplateEvidenceSync::TargetMap& map,
+            const cg::db::TemplateCallSite&        site)
+            -> std::span<const cg::db::SymId>
+        {
+            const auto it = map.find(site);
+            return it != map.end() ? std::span<const cg::db::SymId>{it->second}
+                                   : std::span<const cg::db::SymId>{};
+        }
+
+        /** @brief 从虚目标映射中按站点取只读目标接收者表（缺失返回空表）。 */
+        [[nodiscard]]
+        static auto virt_receivers_of_(
+            const TemplateEvidenceSync::VirtMap& map,
+            const cg::db::TemplateCallSite&      site)
+            -> const cg::db::VirtualTargetReceivers&
+        {
+            static const cg::db::VirtualTargetReceivers empty;
+            const auto                                  it = map.find(site);
+            return it != map.end() ? it->second : empty;
+        }
+
+        /**
+         * @brief 按非重写模板站点刷新前后的虚调用证据映射同步各虚调用点行：
+         *        失去全部实例支撑的目标虚方法按 callee_key 精确删行，存活虚方
+         *        法静态接收者集合变化时直接用持久化真实接收者键列表重算。
+         *
+         * @return 任一目标虚方法或其静态接收者集合发生变化、需要重跑所在文件
+         *         派发分析时返回 true。
+         */
+        [[nodiscard]]
+        auto sync_virtual_call_site_(
+            const cg::db::TemplateCallSite&       site,
+            const cg::db::VirtualTargetReceivers& before_virt,
+            const cg::db::VirtualTargetReceivers& after_virt) -> bool
+        {
+            if (before_virt == after_virt)
+            {
+                return false;
+            }
+            for (const auto& [callee_key, _] : before_virt)
+            {
+                if (!after_virt.contains(callee_key))
+                {
+                    store_.erase_virtual_call_site(site, callee_key);
+                }
+            }
+            for (const auto& [callee_key, after_keys] : after_virt)
+            {
+                const auto bit = before_virt.find(callee_key);
+                if (bit != before_virt.end() && bit->second != after_keys)
+                {
+                    store_.refresh_virtual_call_site_static_types(
+                        site,
+                        callee_key,
+                        after_keys);
+                }
+            }
+            return true;
+        }
+
+        /** @brief 按主模板是否已有已走过函数体的实例决定依赖调用的未解析原因。
+         */
+        [[nodiscard]]
+        auto dependent_unresolved_reason_(cg::db::SymId src_id)
+            -> std::string_view
+        {
+            return cg::extract::name_of(
+                store_.template_has_walked_instance(src_id)
+                    ? cg::extract::UnresolvedCallReason::TargetNotIndexed
+                    : cg::extract::UnresolvedCallReason::
+                          DependentUninstantiated);
+        }
+
+        /** @brief 证据归零时按快照元信息为模板站点补回未解析调用行。 */
+        void restore_unresolved_call_if_known_(
+            const cg::db::TemplateCallSite&          site,
+            const TemplateEvidenceSync::FallbackMap& fallbacks,
+            IndexSummary&                            sum)
+        {
+            const auto fit = fallbacks.find(site);
+            if (fit == fallbacks.end() || fit->second.callee_text.empty())
+            {
+                return;
+            }
+            const std::string_view raw = fit->second.reason;
+            const bool dep = raw.empty()
+                             || raw
+                                    == cg::extract::name_of(
+                                        cg::extract::UnresolvedCallReason::
+                                            DependentUninstantiated);
+            const std::string_view reason =
+                dep ? dependent_unresolved_reason_(site.src_id) : raw;
+            store_.upsert_unresolved_call(
+                {.src_id = site.src_id,
+                 .site_file_id = site.site_file_id,
+                 .site_line = site.site_line,
+                 .site_col = site.site_col,
+                 .callee_text = fit->second.callee_text,
+                 .reason = reason,
+                 .is_dependent = dep});
+            ++sum.unresolved_calls;
+        }
+
         cg::db::GraphStore& store_;
         IndexOptions        opt_;
         /**
@@ -741,5 +1340,6 @@ export namespace cg::graph
         detail::HeadCacheDomain hc_;
         detail::IncrCapture     incr_;
         detail::Timing          timing_;
+        TemplateEvidenceSync    tpl_ev_sync_;
     };
 } // namespace cg::graph

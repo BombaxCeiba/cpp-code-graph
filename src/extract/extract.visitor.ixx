@@ -219,6 +219,45 @@ export namespace cg::extract
                 call_of(c, ctx);
                 walk_children(c, ctx);
                 return;
+            case CXCursor_LambdaExpr:
+            {
+                bool generic_lambda = ctx.in_generic_lambda;
+                if (!generic_lambda)
+                {
+                    cg::clang::children(
+                        c,
+                        [&](const CXCursor& ch)
+                        {
+                            const CXCursorKind ck = cg::clang::kind(ch);
+                            if (is_template_param_kind(ck))
+                            {
+                                generic_lambda = true;
+                            }
+                            else if (ck == CXCursor_ParmDecl)
+                            {
+                                const std::string cs =
+                                    cg::clang::canonical_type_spelling(ch);
+                                if (cs.find("type-parameter-")
+                                    != std::string::npos)
+                                {
+                                    generic_lambda = true;
+                                }
+                            }
+                            return false;
+                        });
+                }
+                if (generic_lambda != ctx.in_generic_lambda)
+                {
+                    Ctx inner = ctx;
+                    inner.in_generic_lambda = true;
+                    walk_children(c, inner);
+                }
+                else
+                {
+                    walk_children(c, ctx);
+                }
+                return;
+            }
             default:
                 walk_children(c, ctx);
                 return;
@@ -336,6 +375,10 @@ export namespace cg::extract
             Ctx inner = ctx;
             inner.parent_key = key;
             inner.fn_key.clear(); // 类作用域不在函数体内
+            inner.in_template =
+                ctx.in_template || k == CXCursor_ClassTemplate
+                || k == CXCursor_ClassTemplatePartialSpecialization;
+            inner.in_generic_lambda = false;
             walk_children(c, inner);
         }
 
@@ -357,28 +400,8 @@ export namespace cg::extract
                 return;
             }
 
-            SymKind kind;
-            switch (k)
-            {
-            case CXCursor_Constructor:
-                kind = SymKind::Constructor;
-                break;
-            case CXCursor_Destructor:
-                kind = SymKind::Destructor;
-                break;
-            case CXCursor_CXXMethod:
-                kind = SymKind::Method;
-                break;
-            default: // FunctionDecl / FunctionTemplate
-                kind = parent_record_name(c).empty() ? SymKind::Function
-                                                     : SymKind::Method;
-                break;
-            }
-            SymbolRec s = base_symbol(c, kind, loc, file);
-            s.name = cg::clang::spelling(c);
+            SymbolRec s = base_function_symbol(c, loc, file);
             s.param_types = cg::clang::arg_type_spellings(c);
-            s.sig_hash = sig_hash_of(cg::clang::arg_type_skeletons(c));
-            s.const_method = cg::clang::is_const_method(c);
             if (s.const_method)
             {
                 s.flags |= sym_flags::is_const;
@@ -450,6 +473,24 @@ export namespace cg::extract
 
             Ctx inner = ctx;
             inner.fn_key = key;
+            bool in_tpl = ctx.in_template || k == CXCursor_FunctionTemplate;
+            for (CXCursor sp = cg::clang::semantic_parent(c);
+                 !in_tpl && !cg::clang::is_null(sp);
+                 sp = cg::clang::semantic_parent(sp))
+            {
+                const CXCursorKind spk = cg::clang::kind(sp);
+                if (spk == CXCursor_ClassTemplate
+                    || spk == CXCursor_ClassTemplatePartialSpecialization)
+                {
+                    in_tpl = true;
+                }
+                else if (!cg::clang::is_scope_kind(spk))
+                {
+                    break;
+                }
+            }
+            inner.in_template = in_tpl;
+            inner.in_generic_lambda = false;
             walk_children(c, inner);
         }
 
@@ -487,6 +528,7 @@ export namespace cg::extract
             w.out.errors.push_back(d.spelling);
         }
         w.walk_children(parsed.tu.cursor(), detail::Ctx{});
+        w.walk_template_instances(parsed.tu.cursor());
         return std::move(w.out);
     }
 

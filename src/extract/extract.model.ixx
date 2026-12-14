@@ -151,9 +151,9 @@ export namespace cg::extract
     };
 
     /**
-     * @brief 供延迟解析的结构化 callee 元数据（翻译
-     *        单元 A 的调用目标通常活在翻译单元 B）。图构建器拿它们对着
-     *        符号索引跑三层级联解析。
+     * @brief 供延迟解析的结构化被调方元数据（翻译单元 A 的调用目标通常
+     *        活在翻译单元 B）。调用边在图构建器中仅做精确匹配；类型别名
+     *        等其余边类仍按规则解析。
      */
     struct CalleeMeta
     {
@@ -163,16 +163,6 @@ export namespace cg::extract
         std::optional<std::int64_t> sig_hash; // 不可计算时为 nullopt
         bool                        const_method = false;
         SymKind kind = SymKind::Function; // function 与 method 的提示
-        /**
-         * @brief 调用点任一实参是依赖类型（canonical 含 type-parameter）。
-         *
-         * @internal 重载归属裁决：同名"非模板+模板"并存时（实测大库中
-         * 先入库的非模板版曾吃掉全部 4378 条调用归属），clang 在
-         * 模板上下文解析到模板版但隐式实例符号不入库，边解析按名字兜底
-         * 命中入库序第一个（非模板版）。该标志让解析侧在多个名字命中时
-         * 选模板版重载。
-         */
-        bool arg_dep = false;
     };
 
     /**
@@ -202,8 +192,118 @@ export namespace cg::extract
         EdgeKind      kind = EdgeKind::Calls;
         std::string   site_file; // 拥有该引用站点的规范化路径
         int           site_line = 0;
+        int           site_col = 0;
         std::uint32_t attrs = 0;
         int           occurrences = 1;
+    };
+
+    /**
+     * @brief 认不出目标的调用点的未解析原因分类。
+     *
+     * @internal 名称字符串直接写入数据库 unresolved_calls.reason 列。
+     */
+    enum class UnresolvedCallReason : std::uint8_t
+    {
+        DependentUninstantiated = 0, ///< 模板体内的依赖调用且无实例证据
+        GenericLambda = 1,           ///< 泛型匿名函数内的依赖调用
+        TargetNotIndexed = 2,        ///< 目标在项目外或库中无精确匹配行
+        MacroOrUnrecognized = 3,     ///< 宏展开或无法识别的被调表达式
+    };
+
+    /** @brief 未解析调用原因的稳定文本名称。 */
+    [[nodiscard]]
+    constexpr auto name_of(UnresolvedCallReason r) noexcept -> std::string_view
+    {
+        switch (r)
+        {
+        case UnresolvedCallReason::DependentUninstantiated:
+            return "dependent_uninstantiated";
+        case UnresolvedCallReason::GenericLambda:
+            return "generic_lambda";
+        case UnresolvedCallReason::TargetNotIndexed:
+            return "target_not_indexed";
+        case UnresolvedCallReason::MacroOrUnrecognized:
+            return "macro_or_unrecognized";
+        }
+        return "macro_or_unrecognized";
+    }
+
+    /**
+     * @brief 一条认不出精确目标的调用点记录（不连符号行、不记账）。
+     *
+     * @internal 抽取层记录依赖调用的源码被调表达式文字与原因；连边层对有
+     *           模板实例证据的站点不落未解析表，对普通调用精确匹配失败的
+     *           站点以 TargetNotIndexed 落表。
+     */
+    struct UnresolvedCallRec
+    {
+        std::string          src_key;
+        std::string          site_file;
+        int                  site_line = 0;
+        int                  site_col = 0;
+        std::string          callee_text;
+        UnresolvedCallReason reason =
+            UnresolvedCallReason::DependentUninstantiated;
+    };
+
+    /**
+     * @brief 模板实例函数体中解析出的单条依赖调用证据。
+     *
+     * @internal src_key 指向主模板符号的唯一键；(site_file, site_line,
+     *           site_col) 与主模板原始写法里依赖调用游标的源位置精确对齐；
+     *           dst_meta 携带实例中解析到的真实被调方元数据；is_virtual
+     *           标记目标为虚方法（不发静态调用边，交由分析层做派发分析）；
+     *           inst_display 与 inst_usr 标识产出该证据的模板实例；
+     *           callee_text 与 unresolved_reason 保存主模板站点原文，供增量
+     *           证据归零时补回未解析调用行；static_receiver_key 在虚调用上记
+     *           录实例接收者真实的静态类型记录键，供增量重算静态接收者集合。
+     */
+    struct InstCallEvidence
+    {
+        std::string          src_key;
+        std::string          site_file;
+        int                  site_line = 0;
+        int                  site_col = 0;
+        CalleeMeta           dst_meta;
+        bool                 is_virtual = false;
+        std::string          inst_display;
+        std::string          inst_usr;
+        std::string          callee_text;
+        UnresolvedCallReason unresolved_reason =
+            UnresolvedCallReason::DependentUninstantiated;
+        std::string static_receiver_key;
+    };
+
+    /**
+     * @brief 单个翻译单元中见到的项目模板实例记录。
+     *
+     * @internal 记录主模板唯一键、实例打印写法、实例唯一编号以及是否因单翻
+     *           译单元走查预算用尽而跳过函数体走查，供存证与查询面展示。
+     */
+    struct InstSeenRec
+    {
+        std::string primary_key;
+        std::string inst_display;
+        std::string inst_usr;
+        bool        truncated = false;
+    };
+
+    /**
+     * @brief 调用者调用项目模板实例的一条使用点记录。
+     *
+     * @internal caller_key 为调用者符号唯一键，primary_key 为被调主模板唯一键，
+     *           site_file/site_line/site_col 为调用点坐标，inst_display 与
+     *           inst_usr 标识该调用点命中的具体实例，供 callers 标注与过滤。
+     */
+    struct InstCallSiteRec
+    {
+        std::string caller_key;
+        std::string primary_key;
+        std::string site_file;
+        int         site_line = 0;
+        int         site_col = 0;
+        std::string inst_display;
+        std::string inst_usr;
     };
 
     /**
@@ -273,6 +373,26 @@ export namespace cg::extract
          * 本数组是记录面的归属依据；缺项时回退 s.file。
          */
         std::vector<std::string> symbol_regions;
+        /** @brief 本翻译单元的未解析调用点记录（含模板依赖调用原文）。 */
+        std::vector<UnresolvedCallRec> unresolved_calls;
+        /** @brief 本翻译单元从项目模板实例体中采集的依赖调用证据列表。 */
+        std::vector<InstCallEvidence> inst_evidence;
+        /** @brief 与 inst_evidence 平行的发射区标注（仅头缓存开启时填充）。 */
+        std::vector<std::string> inst_evidence_regions;
+        /** @brief 本翻译单元见到的项目模板实例列表（含因预算未走体的标记）。 */
+        std::vector<InstSeenRec> inst_seen;
+        /** @brief 与 inst_seen 平行的发射区标注（仅头缓存开启时填充）。 */
+        std::vector<std::string> inst_seen_regions;
+        /** @brief 调用者调用项目模板实例的使用点列表（供 callers 标注与过滤）。
+         */
+        std::vector<InstCallSiteRec> inst_call_sites;
+        /** @brief 与 inst_call_sites 平行的发射区标注（仅头缓存开启时填充）。
+         */
+        std::vector<std::string> inst_call_sites_regions;
+        /** @brief 本翻译单元见到的项目模板实例总数（含被预算截断的）。 */
+        std::int64_t inst_bodies_seen = 0;
+        /** @brief 本翻译单元因走查预算用尽未进入函数体的实例数。 */
+        std::int64_t inst_bodies_truncated = 0;
     };
 
     /**
@@ -293,11 +413,15 @@ export namespace cg::extract
         std::vector<SymbolRec> symbols;
         /** @brief 与 symbols 平行的发射区标注（TuExtract.symbol_regions
          *         的分区切片；缓存回放后再记录时保持原发射区）。 */
-        std::vector<std::string> symbol_regions;
-        std::vector<EdgeRec>     edges;
-        std::vector<IncludeRec>  includes;
-        std::int64_t             external_dropped = 0;
-        std::int64_t             operator_dropped = 0;
+        std::vector<std::string>       symbol_regions;
+        std::vector<EdgeRec>           edges;
+        std::vector<UnresolvedCallRec> unresolved_calls;
+        std::vector<IncludeRec>        includes;
+        std::vector<InstCallEvidence>  inst_evidence;
+        std::vector<InstSeenRec>       inst_seen;
+        std::vector<InstCallSiteRec>   inst_call_sites;
+        std::int64_t                   external_dropped = 0;
+        std::int64_t                   operator_dropped = 0;
     };
 
     /**

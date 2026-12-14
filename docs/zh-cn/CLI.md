@@ -362,8 +362,17 @@ indexing 660 TUs under E:/src/widget (db: .ccg/main/ccg.db, mode: incremental)
   symbols: 18411  edges: 50237 (calls 44891, extends 1523, overrides 1502, ...)
   includes: 15203  imports: 135
   unresolved edges dropped: 311
+  unresolved calls recorded: 12
+  template instantiations: 48 seen, 0 truncated (walk budget)
   elapsed: 41.3s   db size: 9.4 MB
 ```
+
+`unresolved calls recorded` 统计写入 `unresolved_calls` 表的未解析调用
+点数（`--json` 中为 `unresolvedCalls`）。当本轮见到项目内模板实例时，
+摘要还会输出 `template instantiations: <seen> seen, <truncated> truncated
+(walk budget)`（`--json` 中为 `templateInstantiations: {"seen": N,
+"truncated": K}`，两者均为 0 时省略），用于报告单翻译单元走查预算是否
+触发截断。
 
 `imports` 计数具名模块导入关系（schema v5）：在模块 TU 中编写、
 且以其构建的 BMI 供料解析的每个 `import <name>;` 一行
@@ -1125,7 +1134,45 @@ taken at N site(s) below`（有则附取地址证据行），退出码 1。
 （`ccg: error: no callees found`，退出码 1）而不是死代码注记——
 被调用侧为零通常意味着查询选错了符号、或函数体在未索引的文件
 里，那是查询问题而不是答案；`callers` 侧为零保持普通（退出码
-1）的答案，因为死代码本身是一个发现。
+1）的答案，因为死代码本身是一个发现。**例外**：当被查符号虽然
+没有已解析调用边，但存在未解析调用点（见下文），或是全项目未找到
+实例的模板时，`callees` 正常返回（退出码 0）并展示提示与未解析
+调用清单，不再报 `no callees found`。
+
+#### 模板查询与未解析调用（callers / callees / context）
+
+- **按主模板名查询**（例如 `ccg callees blend`、`ccg callers blend`、
+  `ccg context blend`）：返回全项目全部已知实例的结果并集，默认
+  全部返回不截断（除非显式传入 `--top N`）。输出**第一行**是模板
+  提示：说明这是模板、全项目找到的实例个数与写法、当前结果是并集，
+  并给出一个可直接照抄的单实例查询写法 `callees(已知实例的写法)`
+  （优先取走过函数体的实例，照着它查一定对得上）。若有实例因单翻译
+  单元走查预算未走函数体，
+  第一行会说明截断个数；若全项目没有找到任何实例，第一行会说明
+  “全项目未找到实例，依赖模板参数的调用无法解析到符号”。`--json`
+  在顶层附带 `"template"` 对象（含 `instantiations`、
+  `instantiationCount`、`truncatedCount`、`union`，指定单实例时另带
+  `selectedInstantiation`、`selectedTruncated`）。
+- **按具体实例查询**（`名字<实参>`，例如 `ccg callees "blend<int>"`、
+  `ccg callers "Box<int>::get"`）：在深度为零的尖括号处切开，按主模板
+  定位符号，并对实参文本按 C++ 词法记号序列做空白无关的规范化比对
+  （`blend< int >` 与 `blend<int>` 视为同一个实例）。实例写法每个实例
+  一个样子：函数模板与成员函数模板的实例都带自己的模板实参（例如
+  `Plain::tmpl_member<int>`、`Box<int>::tmpl_member<int>`，成员函数模板
+  的实参取自引擎对实例声明的打印）。`callees` 只返回该实例的调用目标
+  （连同模板体内的非依赖调用）；`callers` 只返回调用了该实例的调用者。
+  若找不到匹配的实例，报错并列出已知实例清单（JSON 含
+  `knownInstantiations`）。
+- **`callers` 的实例标注**：查询模板的调用者时，每个深度 1 的调用点
+  标注实际调用的实例写法（文本带 `[inst: ...]`，JSON 条目带
+  `templateInstances` 数组）；`context` 的入边同理。
+- **未解析调用单列**（`callees` 与 `context`）：在已解析调用之后
+  单列一段 `unresolved calls (not linked to any symbol):`，列出源码中
+  书写的被调表达式文字、位置与原因标签（`dependent, uninstantiated`、
+  `generic lambda`、`target not indexed`、`macro or unrecognized`）。
+  `--json` 仅在非空时输出 `"unresolvedCalls"` 数组（每项含
+  `calleeText`、`file`、`line`、`col`、`reason`）。`callers` 与钩子
+  注入不带这一段。
 
 取地址注解（`callers` / `callees` / `impact`）：当被查符号
 （或其合并覆写家族的成员）被取过地址——`&Class::method`、

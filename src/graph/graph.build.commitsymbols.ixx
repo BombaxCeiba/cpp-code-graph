@@ -420,8 +420,20 @@ export namespace cg::graph
                     kept_emitted_files == 1 ? "" : "s");
             }
 
+            tpl_ev_sync_.pre_cascade_fallbacks.clear();
+            tpl_ev_sync_.pre_cascade_virt_receivers.clear();
             if (!views.dead_symbol_rows.empty())
             {
+                tpl_ev_sync_.pre_cascade_fallbacks =
+                    store_.template_evidence_fallbacks_of_dsts(
+                        views.dead_symbol_rows);
+                if (!tpl_ev_sync_.pre_cascade_fallbacks.empty())
+                {
+                    tpl_ev_sync_.pre_cascade_virt_receivers =
+                        store_.template_virtual_receivers_of_sites(
+                            cg::db::sorted_template_sites_of(
+                                tpl_ev_sync_.pre_cascade_fallbacks));
+                }
                 store_.erase_symbols(views.dead_symbol_rows);
             }
         }

@@ -5,7 +5,7 @@ module;
  * @module cg.clang.capi.type
  *
  * @brief 类型判定域：声明类型记录走查、TypeClass 分类与逐层剥型、canonical
- * 拼写与指针/引用判定、children 收集。
+ *        拼写与指针/引用判定、children 收集，以及模板特化的打印实参与可读写法。
  */
 export module cg.clang.capi.type;
 
@@ -13,6 +13,7 @@ import std;
 import cg.clang.loader;
 import cg.util; // 伞形模块；此处用的是 cg.util.guard（崩溃防护）
 import cg.util.cpplex;
+import cg.util.xxhash;
 import cg.clang.capi.api;
 import cg.clang.capi.model;
 import cg.clang.capi.cursor;
@@ -919,13 +920,261 @@ export namespace cg::clang
     /**
      * @brief 访问 parent 的每个直接子（fn 返回 true 时含其整个子树）。
      *
-     * 这是 cg.extract 赖以构建的递归走查原语。
+     * 这是 cg.extract、cg.analysis 与模板实例体走查赖以构建的零分配递归走查
+     * 原语。
      */
-    void children(
-        const CXCursor&                             parent,
-        const std::function<bool(const CXCursor&)>& fn)
+    template <typename Fn>
+    void children(const CXCursor& parent, Fn&& fn)
     {
-        detail::VisitCtx ctx{&fn};
-        detail::api().clang_visitChildren(parent, detail::visitor, &ctx);
+        using Callback = std::remove_reference_t<Fn>;
+        detail::api().clang_visitChildren(
+            parent,
+            [](CXCursor cursor,
+               CXCursor,
+               CXClientData data) -> CXChildVisitResult
+            {
+                auto* callback = static_cast<Callback*>(data);
+                return (*callback)(cursor) ? CXChildVisit_Recurse
+                                           : CXChildVisit_Continue;
+            },
+            &fn);
+    }
+
+    namespace detail
+    {
+
+        /** @brief 引擎打印策略的删除器：交还时经引擎接口释放。 */
+        struct PrintingPolicyDeleter
+        {
+            auto operator()(void* policy) const noexcept -> void
+            {
+                api().clang_PrintingPolicy_dispose(policy);
+            }
+        };
+
+        /** @brief 精简输出打印策略的拥有者（析构时交还引擎）。 */
+        using PrintingPolicyOwner =
+            cg::util::handle::OwnedPtr<void, PrintingPolicyDeleter>;
+
+        /**
+         * @brief
+         * 在打印文本里基于词法记号序列定位“名字后紧跟一层平衡的尖括号段”，
+         *        返回段首左尖括号与段尾右尖括号在原串中的字节下标；找不到时均为
+         *        npos。
+         *
+         * @internal 直接复用 cg::util::cpplex::tokenize 切分打印输出与声明名：
+         *           字符字面量、字符串字面量、原始字符串与 `->` 均作为独立记号
+         *           天然保护，圆括号与方括号内的 `<` / `>` / `>>` 不计入尖括号
+         *           深度；在括号外把嵌套 `>>`
+         * 按当前深度拆层闭合。函数类声明要求
+         *           实参段后紧跟形参左圆括号并取最后一处（返回类型里可能出现同名
+         *           模板）；记录类取第一处。
+         */
+        [[nodiscard]]
+        auto find_angle_args(
+            std::string_view text,
+            std::string_view name,
+            bool function_like) -> std::pair<std::size_t, std::size_t>
+        {
+            constexpr auto                      npos = std::string_view::npos;
+            std::pair<std::size_t, std::size_t> found{npos, npos};
+            const std::vector<std::string_view> tokens =
+                cg::util::cpplex::tokenize(text);
+            const std::vector<std::string_view> name_tokens =
+                cg::util::cpplex::tokenize(name);
+            if (tokens.empty() || name_tokens.empty()
+                || name_tokens.size() + 2 > tokens.size())
+            {
+                return found;
+            }
+            const std::size_t name_len = name_tokens.size();
+            for (std::size_t i = 0; i + name_len < tokens.size(); ++i)
+            {
+                bool matched = true;
+                for (std::size_t k = 0; k < name_len; ++k)
+                {
+                    if (tokens[i + k] != name_tokens[k])
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                const std::size_t open_idx = i + name_len;
+                if (!matched || tokens[open_idx] != "<")
+                {
+                    continue;
+                }
+                std::size_t angle = 1;
+                std::size_t paren = 0;
+                std::size_t close_byte = npos;
+                std::size_t after_idx = npos;
+                bool        clean_close = false;
+                for (std::size_t j = open_idx + 1; j < tokens.size(); ++j)
+                {
+                    const std::string_view tok = tokens[j];
+                    if (tok == "(" || tok == "[")
+                    {
+                        ++paren;
+                        continue;
+                    }
+                    if (tok == ")" || tok == "]")
+                    {
+                        if (paren == 0)
+                        {
+                            break;
+                        }
+                        --paren;
+                        continue;
+                    }
+                    if (paren > 0)
+                    {
+                        continue;
+                    }
+                    if (tok == "<")
+                    {
+                        ++angle;
+                    }
+                    else if (tok == ">")
+                    {
+                        --angle;
+                        if (angle == 0)
+                        {
+                            close_byte = static_cast<std::size_t>(
+                                tok.data() - text.data());
+                            after_idx = j + 1;
+                            clean_close = true;
+                            break;
+                        }
+                    }
+                    else if (tok == ">>")
+                    {
+                        if (angle == 1)
+                        {
+                            angle = 0;
+                            close_byte = static_cast<std::size_t>(
+                                tok.data() - text.data());
+                            after_idx = j;
+                            clean_close = false;
+                            break;
+                        }
+                        if (angle == 2)
+                        {
+                            angle = 0;
+                            close_byte = static_cast<std::size_t>(
+                                             tok.data() - text.data())
+                                         + 1;
+                            after_idx = j + 1;
+                            clean_close = true;
+                            break;
+                        }
+                        angle -= 2;
+                    }
+                }
+                if (angle != 0 || close_byte == npos)
+                {
+                    continue;
+                }
+                if (function_like
+                    && (!clean_close || after_idx >= tokens.size()
+                        || tokens[after_idx] != "("))
+                {
+                    continue;
+                }
+                const std::size_t open_byte = static_cast<std::size_t>(
+                    tokens[open_idx].data() - text.data());
+                found = {open_byte, close_byte};
+                if (!function_like)
+                {
+                    break;
+                }
+            }
+            return found;
+        }
+
+    } // namespace detail
+
+    /**
+     * @brief 模板特化声明的模板实参段文字（含两端尖括号）。
+     *
+     * @internal
+     * 取模板实参个数的接口只认普通函数与记录两种游标种类，成员函数模板的
+     * 实例恒报负一；打印接口按语义重建声明，模板实参齐全。这里用精简输出
+     * 的打印策略取声明头（不带函数体），再按“名字后紧跟一层平衡的尖括号”
+     * 截出实参段。说明符抑制位不能开：开了会把实参里的记录类型名整个抹掉。
+     *
+     * @param spec          模板特化声明游标。
+     * @param name          声明名字的游标拼写。
+     * @param function_like 函数类声明传真（实参段之后必须紧跟形参左圆括号）。
+     * @return 截到的实参段；打印文本里没有该形态时返回空串。
+     */
+    [[nodiscard]]
+    auto printed_template_args(
+        const CXCursor&  spec,
+        std::string_view name,
+        bool             function_like) -> std::string
+    {
+        const detail::PrintingPolicyOwner policy =
+            detail::PrintingPolicyOwner::adopt(
+                detail::api().clang_getCursorPrintingPolicy(spec));
+        detail::api().clang_PrintingPolicy_setProperty(
+            policy.get(),
+            CXPrintingPolicy_TerseOutput,
+            1);
+        const Str printed{
+            detail::api().clang_getCursorPrettyPrinted(spec, policy.get())};
+        const std::string_view text = printed.view();
+        const auto [open, close] =
+            detail::find_angle_args(text, name, function_like);
+        if (open == std::string_view::npos)
+        {
+            return {};
+        }
+        return std::string{text.substr(open, close - open + 1)};
+    }
+
+    /**
+     * @brief 模板特化游标的可读写法：名字后接模板实参段。
+     *
+     * @internal 显式特化的拼写若已带实参则原样返回；不是特化的游标只有名字。
+     *           若游标自身是函数模板或类模板的特化、但精简打印仍取不到实参段，
+     *           则在名字末尾拼上由实例唯一编号算出的短鉴别串 `<#xxxxxxxx>`，
+     *           确保不同实例绝不退化成重名；类模板普通成员函数（其模板实参在
+     *           外围类特化上）不拼额外鉴别串。
+     */
+    [[nodiscard]]
+    auto instance_spelling(const CXCursor& c) -> std::string
+    {
+        std::string name = spelling(c);
+        if (name.find('<') != std::string::npos)
+        {
+            return name;
+        }
+        const CXCursor spec = specialized_template(c);
+        if (is_null(spec))
+        {
+            return name;
+        }
+        const std::string args =
+            printed_template_args(c, name, is_callable_decl_kind(kind(c)));
+        if (!args.empty())
+        {
+            name += args;
+            return name;
+        }
+        const CXCursorKind sk = kind(spec);
+        const bool         own_template =
+            sk == CXCursor_FunctionTemplate || sk == CXCursor_ClassTemplate
+            || sk == CXCursor_ClassTemplatePartialSpecialization;
+        if (own_template)
+        {
+            const std::string inst_usr = usr(c);
+            if (!inst_usr.empty())
+            {
+                const auto tag = static_cast<std::uint32_t>(
+                    cg::util::xxhash::hash64(inst_usr));
+                name += std::format("<#{:08x}>", tag);
+            }
+        }
+        return name;
     }
 } // namespace cg::clang

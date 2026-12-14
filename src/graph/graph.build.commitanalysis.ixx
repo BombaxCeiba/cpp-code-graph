@@ -14,6 +14,7 @@ import cg.util;
 import cg.util.cstd;
 import cg.db;
 import cg.clang;
+import cg.extract;
 import cg.analysis;
 import cg.graph.waveflush;
 import cg.graph.build.files;
@@ -124,64 +125,7 @@ export namespace cg::graph
                     for (const cg::analysis::CallSiteRec& site :
                          tu.analysis->call_sites)
                     {
-                        const auto caller =
-                            analysis_owner_id_(phase_a.key_id, site.caller_key);
-                        if (!caller.has_value())
-                        {
-                            continue;
-                        }
-                        std::vector<std::string> static_types =
-                            site.static_receiver_types;
-                        std::ranges::sort(static_types);
-                        static_types.erase(
-                            std::unique(
-                                static_types.begin(),
-                                static_types.end()),
-                            static_types.end());
-                        const std::string static_json =
-                            cg::analysis::json_string_array(static_types);
-                        const std::string args_json =
-                            cg::analysis::json_string_array_2d(site.arg_types);
-                        const std::string arg_vars_json =
-                            cg::analysis::json_string_array(site.arg_vars);
-                        const std::string arg_keys_json =
-                            cg::analysis::json_string_array(site.arg_call_keys);
-                        const std::string targets_json =
-                            cg::analysis::json_string_array(site.arg_targets);
-                        store_.upsert_call_site(
-                            {.caller_id = *caller,
-                             .callee_id = std::nullopt,
-                             .callee_key = std::string_view{},
-                             .callee_name = site.callee.name,
-                             .callee_ns = site.callee.ns,
-                             .callee_parent = site.callee.parent,
-                             .callee_sig = site.callee.sig_hash,
-                             .callee_const = site.callee.const_method,
-                             .method_id = std::nullopt,
-                             .method_key = std::string_view{},
-                             .is_virtual = site.is_virtual,
-                             .qualified = site.qualified,
-                             .indirect = site.indirect,
-                             .receiver_name = site.receiver_name,
-                             .receiver_is_this = site.receiver_is_this,
-                             .receiver_owner_key = site.receiver_owner_key,
-                             .file_id = file_id_of_(reg, st, site.file),
-                             .line = site.line,
-                             .col = site.col,
-                             .arg_types = args_json,
-                             .arg_vars = arg_vars_json,
-                             .arg_call_keys = arg_keys_json,
-                             .arg_targets = targets_json,
-                             .receiver_types = static_json,
-                             .receiver_static = static_json,
-                             .callee_resolved = false,
-                             .resolved = false,
-                             .confidence = 3,
-                             .candidates = std::string_view{},
-                             .fallback_reason = std::string_view{},
-                             .callee_usr = site.callee_usr,
-                             .callee_expr = site.callee_expr,
-                             .callee_param = site.callee_param});
+                        emit_call_site_(st, phase_a, reg, site);
                     }
                 } // !fb_.fb_active_：三段重载荷已去重进全局槽，独立发射
                 // 平台回调契约线索边（type=8）：src=注册处函数，
@@ -247,6 +191,116 @@ export namespace cg::graph
                          .col = v.col});
                 }
             }
+        }
+
+        /**
+         * @brief 落库单条调用点记录（逐 TU 与波式槽位两路径共用）。
+         *
+         * @internal 模板实例体采集的依赖虚调用点携带目标虚方法含文件路径的
+         *           真实符号唯一键（rec.callee_key），落库前优先按 by_key
+         *           精确直查以隔离不同翻译单元匿名命名空间或内部链接同名虚类，
+         *           仅直查未命中（如头文件声明与源文件类外定义分离的外部链接
+         *           虚方法）时回退到符号索引解析；最终将库中权威 unique_key
+         *           写进 call_sites.callee_key，目标未索引时跳过以与证据表保持
+         *           一致。普通调用点维持 callee_key 为空串的既有语义。
+         */
+        void emit_call_site_(
+            CommitState&                     st,
+            PhaseAOut&                       phase_a,
+            FileIdCtx&                       reg,
+            const cg::analysis::CallSiteRec& site)
+        {
+            const auto caller =
+                analysis_owner_id_(phase_a.key_id, site.caller_key);
+            if (!caller.has_value())
+            {
+                return;
+            }
+            std::string persisted_callee_key;
+            if (!site.callee_key.empty())
+            {
+                std::optional<cg::db::SymId> resolved_id =
+                    syms_.sym_index_.by_key(site.callee_key);
+                if (!resolved_id.has_value()
+                    || !store_.symbol_exists(*resolved_id))
+                {
+                    resolved_id.reset();
+                    const cg::extract::CalleeMeta meta{
+                        .name = site.callee.name,
+                        .ns = site.callee.ns,
+                        .parent = site.callee.parent,
+                        .sig_hash = site.callee.sig_hash,
+                        .const_method = site.callee.const_method,
+                        .kind = cg::extract::SymKind::Method};
+                    const auto hit = syms_.sym_index_.resolve(
+                        meta,
+                        cg::extract::EdgeKind::Calls,
+                        nullptr);
+                    if (hit.id.has_value() && hit.confidence >= 1.0)
+                    {
+                        resolved_id = hit.id;
+                    }
+                }
+                if (!resolved_id.has_value())
+                {
+                    return;
+                }
+                const auto row = store_.symbol_row(*resolved_id);
+                if (!row.has_value() || row->unique_key.empty())
+                {
+                    return;
+                }
+                persisted_callee_key = std::move(row->unique_key);
+            }
+            std::vector<std::string> static_types = site.static_receiver_types;
+            std::ranges::sort(static_types);
+            static_types.erase(
+                std::unique(static_types.begin(), static_types.end()),
+                static_types.end());
+            const std::string static_json =
+                cg::analysis::json_string_array(static_types);
+            const std::string args_json =
+                cg::analysis::json_string_array_2d(site.arg_types);
+            const std::string arg_vars_json =
+                cg::analysis::json_string_array(site.arg_vars);
+            const std::string arg_keys_json =
+                cg::analysis::json_string_array(site.arg_call_keys);
+            const std::string targets_json =
+                cg::analysis::json_string_array(site.arg_targets);
+            store_.upsert_call_site(
+                {.caller_id = *caller,
+                 .callee_id = std::nullopt,
+                 .callee_key = persisted_callee_key,
+                 .callee_name = site.callee.name,
+                 .callee_ns = site.callee.ns,
+                 .callee_parent = site.callee.parent,
+                 .callee_sig = site.callee.sig_hash,
+                 .callee_const = site.callee.const_method,
+                 .method_id = std::nullopt,
+                 .method_key = std::string_view{},
+                 .is_virtual = site.is_virtual,
+                 .qualified = site.qualified,
+                 .indirect = site.indirect,
+                 .receiver_name = site.receiver_name,
+                 .receiver_is_this = site.receiver_is_this,
+                 .receiver_owner_key = site.receiver_owner_key,
+                 .file_id = file_id_of_(reg, st, site.file),
+                 .line = site.line,
+                 .col = site.col,
+                 .arg_types = args_json,
+                 .arg_vars = arg_vars_json,
+                 .arg_call_keys = arg_keys_json,
+                 .arg_targets = targets_json,
+                 .receiver_types = static_json,
+                 .receiver_static = static_json,
+                 .callee_resolved = false,
+                 .resolved = false,
+                 .confidence = 3,
+                 .candidates = std::string_view{},
+                 .fallback_reason = std::string_view{},
+                 .callee_usr = site.callee_usr,
+                 .callee_expr = site.callee_expr,
+                 .callee_param = site.callee_param});
         }
 
         /**
@@ -343,62 +397,7 @@ export namespace cg::graph
             for (const cg::analysis::CallSiteRec& site : fb_.fb_sites_)
             {
                 lease_beat_(beat);
-                const auto caller =
-                    analysis_owner_id_(phase_a.key_id, site.caller_key);
-                if (!caller.has_value())
-                {
-                    continue;
-                }
-                std::vector<std::string> static_types =
-                    site.static_receiver_types;
-                std::ranges::sort(static_types);
-                static_types.erase(
-                    std::unique(static_types.begin(), static_types.end()),
-                    static_types.end());
-                const std::string static_json =
-                    cg::analysis::json_string_array(static_types);
-                const std::string args_json =
-                    cg::analysis::json_string_array_2d(site.arg_types);
-                const std::string arg_vars_json =
-                    cg::analysis::json_string_array(site.arg_vars);
-                const std::string arg_keys_json =
-                    cg::analysis::json_string_array(site.arg_call_keys);
-                const std::string targets_json =
-                    cg::analysis::json_string_array(site.arg_targets);
-                store_.upsert_call_site(
-                    {.caller_id = *caller,
-                     .callee_id = std::nullopt,
-                     .callee_key = std::string_view{},
-                     .callee_name = site.callee.name,
-                     .callee_ns = site.callee.ns,
-                     .callee_parent = site.callee.parent,
-                     .callee_sig = site.callee.sig_hash,
-                     .callee_const = site.callee.const_method,
-                     .method_id = std::nullopt,
-                     .method_key = std::string_view{},
-                     .is_virtual = site.is_virtual,
-                     .qualified = site.qualified,
-                     .indirect = site.indirect,
-                     .receiver_name = site.receiver_name,
-                     .receiver_is_this = site.receiver_is_this,
-                     .receiver_owner_key = site.receiver_owner_key,
-                     .file_id = file_id_of_(reg, st, site.file),
-                     .line = site.line,
-                     .col = site.col,
-                     .arg_types = args_json,
-                     .arg_vars = arg_vars_json,
-                     .arg_call_keys = arg_keys_json,
-                     .arg_targets = targets_json,
-                     .receiver_types = static_json,
-                     .receiver_static = static_json,
-                     .callee_resolved = false,
-                     .resolved = false,
-                     .confidence = 3,
-                     .candidates = std::string_view{},
-                     .fallback_reason = std::string_view{},
-                     .callee_usr = site.callee_usr,
-                     .callee_expr = site.callee_expr,
-                     .callee_param = site.callee_param});
+                emit_call_site_(st, phase_a, reg, site);
             }
         }
 

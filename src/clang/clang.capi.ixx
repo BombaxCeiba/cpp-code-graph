@@ -37,6 +37,7 @@ export import cg.clang.capi.api;
 export import cg.clang.capi.model;
 export import cg.clang.capi.cursor;
 export import cg.clang.capi.type;
+export import cg.clang.capi.instwalk;
 
 export {
     using ::CX_BinaryOperatorKind;

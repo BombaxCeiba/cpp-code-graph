@@ -2,21 +2,23 @@
  * @module cg.db.store.payload
  *
  * @brief 图存储门面分层继承链的分析载荷层 GraphStorePayload：调用点、槽终态、透
- *        传包装、实例桥三表的写入与读取，以及清除前捕获。
+ *        传包装、实例桥三表与模板实例调用证据表的写入与读取，以及清除前捕获。
  *
  * @internal
- * 图存储门面 cg.db.store 家族的单元。继承 cg.db.store.typehints。成员函数体与拆
- * 分前一字不改，只是类外定义的限定名从门面改成这一层。
+ * 图存储门面 cg.db.store 家族的单元。继承 cg.db.store.unresolved；模板调用证据
+ * 旁路表统一经 cg.db.native 的 NativeStatement 封装执行，不直接包含底层 C 头。
  */
 export module cg.db.store.payload;
 
 import std;
+import cg.util;
 import sqlpp23.core;
 import sqlpp23.sqlite3;
 import cg.db.schema;
+import cg.db.native;
 import cg.db.tables;
 import cg.db.typeset;
-export import cg.db.store.typehints;
+export import cg.db.store.unresolved;
 
 namespace cg::db::store_detail
 {
@@ -26,14 +28,13 @@ namespace cg::db::store_detail
      *
      * @internal
      * 分层继承链的一层：链头 GraphStoreBase 在 cg.db.store.base，门面
-     * GraphStore 在 cg.db.store。本层继承 GraphStoreTypeHints，只放成员函数，调
-     * 用只能从上层到下层；函数体与拆分前一字不改，只是类外定义的限定名从门面改
-     * 成这一层的类名。
+     * GraphStore 在 cg.db.store。本层继承 GraphStoreUnresolved，只放成员函数，
+     * 调用只能从上层到下层。
      */
-    export class GraphStorePayload : public GraphStoreTypeHints
+    export class GraphStorePayload : public GraphStoreUnresolved
     {
     public:
-        using GraphStoreTypeHints::GraphStoreTypeHints;
+        using GraphStoreUnresolved::GraphStoreUnresolved;
 
         /**
          * @brief 写入一条调用点并返回 site_id；同一唯一键重复写返回既有 id
@@ -120,6 +121,97 @@ namespace cg::db::store_detail
         void erase_analysis_slots_all();
         /** @brief 删除一行槽终态（增量写回的消失槽半边）。 */
         void erase_analysis_slot(SlotId id);
+
+        /**
+         * @brief 定点清理失去全部模板证据支撑的 calls 边：无普通调用来源位时
+         *        删除整行；包含普通调用来源位时保留该行并仅清除模板证据来源位。
+         *
+         * @param src       主模板符号编号。
+         * @param dst       失去所有条目支撑的旧目标符号编号。
+         * @param site_file 调用站点所属文件编号。
+         * @param site_line 调用站点行号。
+         */
+        void erase_exact_call_edge(
+            SymId  src,
+            SymId  dst,
+            FileId site_file,
+            int    site_line);
+
+        /**
+         * @name 模板实例调用证据表与见到实例表读写。
+         *
+         * @internal 两张表均按贡献条目归属并挂外键级联；条目刷新或退役前先读
+         *           旧站点集以驱动非重写文件的增量定点边同步。
+         */
+        ///@{
+        /** @brief 读取指定贡献条目在证据表里登记过的全部去重站点。 */
+        [[nodiscard]]
+        auto template_evidence_sites_of_entry(
+            FileId           file,
+            std::string_view digest) -> std::vector<TemplateCallSite>;
+
+        /** @brief 读取指定文件全部贡献条目在证据表里登记过的去重站点。 */
+        [[nodiscard]]
+        auto template_evidence_sites_of_file(FileId file)
+            -> std::vector<TemplateCallSite>;
+
+        /**
+         * @brief 整体替换单个贡献条目的模板调用证据、见到实例与调用点实例记录。
+         *
+         * @param file       条目主文件编号。
+         * @param digest     条目命令摘要。
+         * @param evs 本条目本批解析出的模板实例调用证据（含静态与虚调用）。
+         * @param seen       本条目本批见到的项目模板实例（含预算截断标记）。
+         * @param inst_calls 本条目本批调用项目模板实例的使用点记录。
+         */
+        void replace_template_evidence_of_entry(
+            FileId                                     file,
+            std::string_view                           digest,
+            std::span<const TemplateCallEvidenceWrite> evs,
+            std::span<const TemplateSeenInstWrite>     seen,
+            std::span<const TemplateInstCallWrite>     inst_calls = {});
+
+        /** @brief 删除指定贡献条目的模板调用证据与见到实例记录。 */
+        void erase_template_evidence_of_entry(
+            FileId           file,
+            std::string_view digest);
+
+        /** @brief 删除指定文件全部贡献条目的模板调用证据与见到实例记录。 */
+        void erase_template_evidence_of_file(FileId file);
+
+        /**
+         * @brief
+         * 批量查询一组站点在全项目存活条目下汇总的全部静态调用目标符号编号。
+         *
+         * @param sites 待查询的模板依赖调用站点列表。
+         * @return
+         * 站点到静态调用目标符号编号升序去重列表的映射（无证据的站点不入映射）。
+         */
+        [[nodiscard]]
+        auto template_evidence_targets_of_sites(
+            std::span<const TemplateCallSite> sites)
+            -> std::unordered_map<
+                TemplateCallSite,
+                std::vector<SymId>,
+                TemplateCallSiteHash>;
+
+        /**
+         * @brief 判断同一行上（不限列号）是否仍有任一静态证据支撑 (src, dst)。
+         */
+        [[nodiscard]]
+        auto template_evidence_line_has_target(
+            SymId  src,
+            FileId site_file,
+            int    site_line,
+            SymId  dst) -> bool;
+
+        /** @brief 读取指定主模板符号在全项目见到的实例清单（按 inst_usr
+         * 去重）。 */
+        [[nodiscard]]
+        auto template_seen_instances_of(SymId src_id)
+            -> std::vector<TemplateSeenInstRow>;
+        ///@}
+
         /**
          * @brief purge/erase 前捕获该文件的派生数据旧边见证（设计评审修正）。
          *
@@ -131,6 +223,34 @@ namespace cg::db::store_detail
         auto capture_analysis_purge(
             FileId                 file,
             std::span<const StrId> fresh_unique_key_ids) -> PurgeCapture;
+
+    protected:
+        /**
+         * @internal 条目映射表里（文件，命令摘要）对应的条目编号；这个
+         *           条目还没有映射行时无值。条目编号不做内存缓存：文件行
+         *           被删时映射行随外键级联消失，编号可能被新条目复用，
+         *           每次都问库。
+         */
+        [[nodiscard]]
+        auto contrib_entry_of_(FileId file, std::string_view digest)
+            -> std::optional<std::int64_t>;
+
+        /** @internal 同上，但这个条目第一次落库时建映射行。 */
+        auto intern_contrib_entry_(FileId file, std::string_view digest)
+            -> std::int64_t;
+
+    private:
+        void merge_call_site_static_types_(
+            std::int64_t     site_id,
+            std::string_view existing_static,
+            std::string_view existing_types,
+            std::string_view incoming_static);
+
+        void erase_template_evidence_by_entry_id_(std::int64_t entry_id);
+
+        [[nodiscard]]
+        auto query_template_evidence_sites_(const char* sql, std::int64_t key)
+            -> std::vector<TemplateCallSite>;
     };
 
     auto GraphStorePayload::upsert_call_site(const CallSiteWrite& w)
@@ -171,7 +291,7 @@ namespace cg::db::store_detail
         ins.parameters.calleeUsr = to_string_param(w.callee_usr);
         ins.parameters.calleeExpr = to_string_param(w.callee_expr);
         ins.parameters.calleeParam = w.callee_param;
-        impl_->run(ins);
+        const auto ins_res = impl_->run(ins);
 
         auto& sel = std::get<SITE_BY_KEY>(*impl_->st_);
         sel.parameters.callerId = w.caller_id;
@@ -185,12 +305,25 @@ namespace cg::db::store_detail
         // 既有 id"的承诺对这类行被打破。
         sel.parameters.indirect = w.indirect ? 1 : 0;
         std::int64_t found = 0;
+        std::string  existing_static;
+        std::string  existing_types;
         {
             auto rows = impl_->run(sel);
             for (const auto& row : rows)
             {
                 found = static_cast<std::int64_t>(row.siteId);
+                existing_static = std::string{row.receiverStatic};
+                existing_types = std::string{row.receiverTypes};
             }
+        }
+        if (ins_res.affected_rows == 0 && found != 0 && w.is_virtual
+            && !w.receiver_static.empty() && w.receiver_static != "[]")
+        {
+            merge_call_site_static_types_(
+                found,
+                existing_static,
+                existing_types,
+                w.receiver_static);
         }
         return found;
     }
@@ -525,15 +658,30 @@ namespace cg::db::store_detail
             out.slots.assign(seen.begin(), seen.end());
         }
         {
-            const tab::CallSites cs{};
-            auto                 rows = impl_->run(
-                sqlpp::select(cs.calleeKey)
-                    .from(cs)
-                    .where(cs.fileId == file and cs.calleeKey != ""));
+            // 被删站点喂过的被调方：其形参槽多在别的文件里（行不在本文件，
+            // 不会被整槽剔除），要靠这份清单当“被删行下游”的种子重算。直连
+            // 站点的键列恒为空串（插入时未解析，目标编号由传播回填），所以
+            // 既收直接写了键文本的行，也按回填的目标编号反查唯一键。
+            const tab::CallSites  cs{};
+            const tab::Symbols    m{};
+            const tab::Str        k{};
             std::set<std::string> seen;
-            for (const auto& row : rows)
+            for (const auto& row : impl_->run(
+                     sqlpp::select(cs.calleeKey)
+                         .from(cs)
+                         .where(cs.fileId == file and cs.calleeKey != "")))
             {
                 seen.insert(std::string{row.calleeKey});
+            }
+            for (const auto& row : impl_->run(
+                     sqlpp::select(k.s)
+                         .from(cs.join(m)
+                                   .on(m.symId == cs.calleeId)
+                                   .join(k)
+                                   .on(k.id == m.uniqueKeyId))
+                         .where(cs.fileId == file)))
+            {
+                seen.insert(std::string{row.s});
             }
             out.callee_keys.assign(seen.begin(), seen.end());
         }
@@ -557,6 +705,365 @@ namespace cg::db::store_detail
                         str_of(static_cast<StrId>(row.nameId)));
                 }
             }
+        }
+        return out;
+    }
+
+    namespace
+    {
+        /** @brief
+         * 把新来的静态接收者类型并入既有数组并排序去重，返回数组与是否变化。 */
+        [[nodiscard]]
+        auto merge_json_type_list(
+            std::string_view             existing,
+            std::span<const std::string> incoming)
+            -> std::pair<std::vector<std::string>, bool>
+        {
+            std::vector<std::string> out =
+                cg::util::json::parse_json_string_array(existing);
+            std::ranges::sort(out);
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            const std::size_t before = out.size();
+            for (const std::string& item : incoming)
+            {
+                if (!std::ranges::binary_search(
+                        out.begin(),
+                        out.begin() + static_cast<std::ptrdiff_t>(before),
+                        item))
+                {
+                    out.push_back(item);
+                }
+            }
+            if (out.size() == before)
+            {
+                return {std::move(out), existing.empty()};
+            }
+            std::ranges::sort(out);
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+            return {std::move(out), true};
+        }
+    } // namespace
+
+    void GraphStorePayload::erase_exact_call_edge(
+        SymId  src,
+        SymId  dst,
+        FileId site_file,
+        int    site_line)
+    {
+        const auto existing =
+            find_edge_by_key_(src, dst, EdgeType::Calls, site_file, site_line);
+        if (!existing.has_value())
+        {
+            return;
+        }
+        constexpr auto direct_bit =
+            static_cast<std::int64_t>(edge_attrs::call_source_direct);
+        constexpr auto tpl_bit = static_cast<std::int64_t>(
+            edge_attrs::call_source_template_evidence);
+        if ((existing->second & direct_bit) == 0)
+        {
+            auto& del = std::get<EDGE_DELETE_EXACT>(*impl_->st_);
+            del.parameters.srcId = src;
+            del.parameters.dstId = dst;
+            del.parameters.typeId = to_id(EdgeType::Calls);
+            del.parameters.siteFileId = site_file;
+            del.parameters.siteLine = site_line;
+            impl_->run(del);
+            return;
+        }
+        if ((existing->second & tpl_bit) != 0)
+        {
+            update_edge_occ_and_attrs_(
+                existing->first,
+                0,
+                existing->second & ~tpl_bit);
+        }
+    }
+
+    auto GraphStorePayload::contrib_entry_of_(
+        FileId           file,
+        std::string_view digest) -> std::optional<std::int64_t>
+    {
+        auto& sel = std::get<CONTRIB_ENTRY_OF_KEY>(*impl_->st_);
+        sel.parameters.fileId = file;
+        sel.parameters.cmdDigest = to_string_param(digest);
+        auto                        rows = impl_->run(sel);
+        std::optional<std::int64_t> found;
+        for (const auto& row : rows)
+        {
+            found = row.entryId;
+        }
+        return found;
+    }
+
+    auto GraphStorePayload::intern_contrib_entry_(
+        FileId           file,
+        std::string_view digest) -> std::int64_t
+    {
+        auto& ins = std::get<CONTRIB_ENTRY_INSERT>(*impl_->st_);
+        ins.parameters.fileId = file;
+        ins.parameters.cmdDigest = to_string_param(digest);
+        const auto result = impl_->run(ins);
+        if (result.affected_rows != 0)
+        {
+            return result.last_insert_id;
+        }
+        const auto found = contrib_entry_of_(file, digest);
+        if (!found.has_value())
+        {
+            throw std::runtime_error(
+                "cg.db: contrib entry row disappeared between upsert and "
+                "select");
+        }
+        return *found;
+    }
+
+    void GraphStorePayload::merge_call_site_static_types_(
+        std::int64_t     site_id,
+        std::string_view existing_static,
+        std::string_view existing_types,
+        std::string_view incoming_static)
+    {
+        const std::vector<std::string> incoming =
+            cg::util::json::parse_json_string_array(incoming_static);
+        if (incoming.empty())
+        {
+            return;
+        }
+        const auto [merged_static, static_changed] =
+            merge_json_type_list(existing_static, incoming);
+        const auto [merged_types, types_changed] =
+            merge_json_type_list(existing_types, incoming);
+        if (!static_changed && !types_changed)
+        {
+            return;
+        }
+        auto& upd = std::get<SITE_UPDATE_STATIC>(*impl_->st_);
+        upd.parameters.receiverStatic =
+            cg::util::json::json_string_array(merged_static);
+        upd.parameters.receiverTypes =
+            cg::util::json::json_string_array(merged_types);
+        upd.parameters.siteId = site_id;
+        impl_->run(upd);
+    }
+
+    void GraphStorePayload::erase_template_evidence_by_entry_id_(
+        std::int64_t entry_id)
+    {
+        exec_native_int64_(
+            "DELETE FROM template_call_evidence WHERE entry_id = ?",
+            entry_id);
+        exec_native_int64_(
+            "DELETE FROM template_seen_instances WHERE entry_id = ?",
+            entry_id);
+        exec_native_int64_(
+            "DELETE FROM template_inst_calls WHERE entry_id = ?",
+            entry_id);
+    }
+
+    auto GraphStorePayload::query_template_evidence_sites_(
+        const char*  sql,
+        std::int64_t key) -> std::vector<TemplateCallSite>
+    {
+        std::vector<TemplateCallSite> out;
+        cg::db::NativeStatement       sel = prepare_native_(sql);
+        static_cast<void>(sel.bind_int64(1, key));
+        while (sel.step().has_row())
+        {
+            out.push_back(
+                TemplateCallSite{
+                    .src_id = sel.column_int64(0),
+                    .site_file_id = sel.column_int64(1),
+                    .site_line = static_cast<int>(sel.column_int64(2)),
+                    .site_col = static_cast<int>(sel.column_int64(3))});
+        }
+        return out;
+    }
+
+    auto GraphStorePayload::template_evidence_sites_of_entry(
+        FileId           file,
+        std::string_view digest) -> std::vector<TemplateCallSite>
+    {
+        const auto entry = contrib_entry_of_(file, digest);
+        if (!entry.has_value())
+        {
+            return {};
+        }
+        return query_template_evidence_sites_(
+            "SELECT DISTINCT src_id, site_file_id, site_line, site_col "
+            "FROM template_call_evidence WHERE entry_id = ? "
+            "ORDER BY src_id, site_file_id, site_line, site_col",
+            *entry);
+    }
+
+    auto GraphStorePayload::template_evidence_sites_of_file(FileId file)
+        -> std::vector<TemplateCallSite>
+    {
+        return query_template_evidence_sites_(
+            "SELECT DISTINCT e.src_id, e.site_file_id, e.site_line, e.site_col "
+            "FROM template_call_evidence e "
+            "JOIN contrib_entries c ON e.entry_id = c.entry_id "
+            "WHERE c.file_id = ? "
+            "ORDER BY e.src_id, e.site_file_id, e.site_line, e.site_col",
+            file);
+    }
+
+    void GraphStorePayload::replace_template_evidence_of_entry(
+        FileId                                     file,
+        std::string_view                           digest,
+        std::span<const TemplateCallEvidenceWrite> evs,
+        std::span<const TemplateSeenInstWrite>     seen,
+        std::span<const TemplateInstCallWrite>     inst_calls)
+    {
+        if (evs.empty() && seen.empty() && inst_calls.empty())
+        {
+            erase_template_evidence_of_entry(file, digest);
+            return;
+        }
+        const std::int64_t entry = intern_contrib_entry_(file, digest);
+        erase_template_evidence_by_entry_id_(entry);
+        if (!evs.empty())
+        {
+            cg::db::NativeStatement ins = prepare_native_(
+                "INSERT OR IGNORE INTO template_call_evidence"
+                "(entry_id, src_id, site_file_id, site_line, site_col, "
+                "dst_id, inst_display, inst_usr, callee_text, "
+                "unresolved_reason, is_virtual, static_receiver_key) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            for (const TemplateCallEvidenceWrite& w : evs)
+            {
+                static_cast<void>(ins.bind_int64(1, entry));
+                static_cast<void>(ins.bind_int64(2, w.src_id));
+                static_cast<void>(ins.bind_int64(3, w.site_file_id));
+                static_cast<void>(ins.bind_int64(4, w.site_line));
+                static_cast<void>(ins.bind_int64(5, w.site_col));
+                static_cast<void>(ins.bind_int64(6, w.dst_id));
+                static_cast<void>(ins.bind_text(7, w.inst_display));
+                static_cast<void>(ins.bind_text(8, w.inst_usr));
+                static_cast<void>(ins.bind_text(9, w.callee_text));
+                static_cast<void>(ins.bind_text(10, w.unresolved_reason));
+                static_cast<void>(ins.bind_int64(11, w.is_virtual ? 1 : 0));
+                static_cast<void>(ins.bind_text(12, w.static_receiver_key));
+                static_cast<void>(ins.step());
+                static_cast<void>(ins.reset());
+                ins.clear_bindings();
+            }
+        }
+        if (!seen.empty())
+        {
+            cg::db::NativeStatement ins = prepare_native_(
+                "INSERT OR IGNORE INTO template_seen_instances"
+                "(entry_id, src_id, inst_display, inst_usr, truncated) "
+                "VALUES(?, ?, ?, ?, ?)");
+            for (const TemplateSeenInstWrite& w : seen)
+            {
+                static_cast<void>(ins.bind_int64(1, entry));
+                static_cast<void>(ins.bind_int64(2, w.src_id));
+                static_cast<void>(ins.bind_text(3, w.inst_display));
+                static_cast<void>(ins.bind_text(4, w.inst_usr));
+                static_cast<void>(ins.bind_int64(5, w.truncated ? 1 : 0));
+                static_cast<void>(ins.step());
+                static_cast<void>(ins.reset());
+                ins.clear_bindings();
+            }
+        }
+        insert_template_inst_calls_(entry, inst_calls);
+    }
+
+    void GraphStorePayload::erase_template_evidence_of_entry(
+        FileId           file,
+        std::string_view digest)
+    {
+        const auto entry = contrib_entry_of_(file, digest);
+        if (!entry.has_value())
+        {
+            return;
+        }
+        erase_template_evidence_by_entry_id_(*entry);
+    }
+
+    void GraphStorePayload::erase_template_evidence_of_file(FileId file)
+    {
+        exec_native_int64_(
+            "DELETE FROM template_call_evidence WHERE entry_id IN "
+            "(SELECT entry_id FROM contrib_entries WHERE file_id = ?)",
+            file);
+        exec_native_int64_(
+            "DELETE FROM template_seen_instances WHERE entry_id IN "
+            "(SELECT entry_id FROM contrib_entries WHERE file_id = ?)",
+            file);
+        exec_native_int64_(
+            "DELETE FROM template_inst_calls WHERE entry_id IN "
+            "(SELECT entry_id FROM contrib_entries WHERE file_id = ?)",
+            file);
+    }
+
+    auto GraphStorePayload::template_evidence_targets_of_sites(
+        std::span<const TemplateCallSite> sites)
+        -> std::unordered_map<
+            TemplateCallSite,
+            std::vector<SymId>,
+            TemplateCallSiteHash>
+    {
+        std::unordered_map<
+            TemplateCallSite,
+            std::vector<SymId>,
+            TemplateCallSiteHash>
+            out;
+        for_each_site_stmt_(
+            "SELECT DISTINCT dst_id FROM template_call_evidence "
+            "WHERE src_id = ? AND site_file_id = ? AND site_line = ? "
+            "AND site_col = ? AND is_virtual = 0 ORDER BY dst_id",
+            sites,
+            [&](cg::db::NativeStatement& sel, const TemplateCallSite& s)
+            {
+                std::vector<SymId> dsts;
+                while (sel.step().has_row())
+                {
+                    dsts.push_back(sel.column_int64(0));
+                }
+                if (!dsts.empty())
+                {
+                    out.emplace(s, std::move(dsts));
+                }
+            });
+        return out;
+    }
+
+    auto GraphStorePayload::template_evidence_line_has_target(
+        SymId  src,
+        FileId site_file,
+        int    site_line,
+        SymId  dst) -> bool
+    {
+        cg::db::NativeStatement sel = prepare_native_(
+            "SELECT 1 FROM template_call_evidence "
+            "WHERE src_id = ? AND site_file_id = ? AND site_line = ? "
+            "AND dst_id = ? AND is_virtual = 0 LIMIT 1");
+        static_cast<void>(sel.bind_int64(1, src));
+        static_cast<void>(sel.bind_int64(2, site_file));
+        static_cast<void>(sel.bind_int64(3, site_line));
+        static_cast<void>(sel.bind_int64(4, dst));
+        return sel.step().has_row();
+    }
+
+    auto GraphStorePayload::template_seen_instances_of(SymId src_id)
+        -> std::vector<TemplateSeenInstRow>
+    {
+        std::vector<TemplateSeenInstRow> out;
+        cg::db::NativeStatement          sel = prepare_native_(
+            "SELECT inst_display, inst_usr, MIN(truncated) "
+            "FROM template_seen_instances WHERE src_id = ? "
+            "GROUP BY inst_usr ORDER BY inst_display, inst_usr");
+        static_cast<void>(sel.bind_int64(1, src_id));
+        while (sel.step().has_row())
+        {
+            out.push_back(
+                TemplateSeenInstRow{
+                    .src_id = src_id,
+                    .inst_display = std::string{sel.column_text(0)},
+                    .inst_usr = std::string{sel.column_text(1)},
+                    .truncated = sel.column_int64(2) != 0});
         }
         return out;
     }

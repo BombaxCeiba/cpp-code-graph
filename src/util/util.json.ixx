@@ -557,4 +557,69 @@ export namespace cg::util::json
         return stringify(std::move(arr));
     }
 
+    /**
+     * @brief 与 json_string_array 成对的 JSON 字符串数组解析函数（仓内单点）。
+     *
+     * 解析失败、文本为空或根不是数组时返回空列表而不抛出；元素为字符串时直接
+     * 收录，元素为子数组时按序拍平收录其中的字符串元素（兼容历史二维形态）。
+     *
+     * @param text 待解析的 JSON 数组文本。
+     * @return 解析得到的字符串列表。
+     */
+    [[nodiscard]]
+    inline auto parse_json_string_array(std::string_view text)
+        -> std::vector<std::string>
+    {
+        std::vector<std::string> out;
+        if (text.empty() || text == "[]")
+        {
+            return out;
+        }
+        try
+        {
+            const Document  doc = Document::parse(text);
+            const ValueView root = doc.root();
+            if (!root.is_array())
+            {
+                return out;
+            }
+            const std::size_t n = root.size();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const auto elem = root.at(i);
+                if (!elem.has_value())
+                {
+                    continue;
+                }
+                if (elem->is_string())
+                {
+                    if (const auto value = elem->as_string())
+                    {
+                        out.emplace_back(*value);
+                    }
+                }
+                else if (elem->is_array())
+                {
+                    const std::size_t inner = elem->size();
+                    for (std::size_t j = 0; j < inner; ++j)
+                    {
+                        const auto item = elem->at(j);
+                        if (item.has_value() && item->is_string())
+                        {
+                            if (const auto value = item->as_string())
+                            {
+                                out.emplace_back(*value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (const std::runtime_error&)
+        {
+            return {};
+        }
+        return out;
+    }
+
 } // namespace cg::util::json

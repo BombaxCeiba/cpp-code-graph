@@ -53,6 +53,12 @@ export namespace cg::analysis
             /** @brief 已扫描的实例 host（TU
              * 内去重：同实例多调用点只扫体一次）。 */
             cg::util::StringSet ext_host_seen_;
+            /** @brief
+             * 主走查已发射的非依赖虚调用站点集合（caller|file|line|col）。 */
+            cg::util::StringSet normal_virt_sites_;
+            /** @brief
+             * 模板实例虚调用站点的同点合并索引（caller|file|line|col）。 */
+            cg::util::StringMap<std::size_t> proj_virt_site_of_;
             // 结构判据缓存（usr 键）：判据要遍历类成员/方法体，按唯一游标身份
             // 记一次结论；Walker 与 TU 同生命周期，天然按 TU 隔离。
             cg::util::StringMap<std::optional<OutparamWrapper>> wrapper_cache_;
@@ -148,6 +154,9 @@ export namespace cg::analysis
             }
 
             [[nodiscard]]
+            auto norm_raw(std::string_view raw) -> std::string;
+
+            [[nodiscard]]
             auto norm(const cg::clang::SourceLocation& loc) -> std::string;
 
             /** @brief 记录声明游标 -> record unique_key（项目外为空）。 */
@@ -219,6 +228,20 @@ export namespace cg::analysis
             static auto referenced_callable(const CXCursor& call) -> CXCursor;
 
             /**
+             * @brief 被调子式是否为未实例化模板里的依赖成员或依赖限定名引用。
+             *
+             * @internal 仅在调用表达式自身 referenced 为空时使用：
+             *           DependentScopeDeclRefExpr（如 T::speak()）与依赖基类上
+             *           的 CXXDependentScopeMemberExpr（如 this->speak()）暴露
+             *           为 DeclRefExpr 或 MemberRefExpr 且规范类型形状为
+             *           Dependent；它们并非间接调用，真实目标在实例体走查时按
+             *           静态边或虚调用点处理。函数指针、成员指针、模板可调用
+             *           形参、解引用与下标表达式等真实间接调用均不命中本判据。
+             */
+            [[nodiscard]]
+            static auto is_dependent_callee_ref(const CXCursor& call) -> bool;
+
+            /**
              * @brief 类型线索发射的公共骨架（位置三件套 + Declared/Low
              * 默认档）。
              *
@@ -235,12 +258,55 @@ export namespace cg::analysis
                 const cg::clang::SourceLocation& loc) -> TypeHintRec;
 
             void emit_hint(TypeHintRec hint);
+
+            /** @brief 构造虚调用站点的同点定位键（caller|file|line|col）。 */
+            [[nodiscard]]
+            static auto virtual_site_key(const CallSiteRec& rec) -> std::string;
+
+            /** @brief 模板实例虚调用站点的按目标虚方法合并键（五元组）。 */
+            [[nodiscard]]
+            static auto project_virtual_site_key(const CallSiteRec& rec)
+                -> std::string;
+
+            /**
+             * @brief 发射主走查采集的正常调用点；若是虚调用，登记非依赖虚调用
+             *        站点供主走查后的模板实例体走查避让。
+             *
+             * @param rec 主走查构造的完整调用点记录。
+             */
+            void emit_normal_call_site(CallSiteRec rec);
+
+            /**
+             * @brief 非函数域调用（全局变量初始化、静态成员初始化等）的实参流
+             *        注入：把已解析的具体实参类型按形参位直接写入被调函数形参
+             *        槽（归属调用点所在文件，按文件清除天然保持增量等价）。
+             */
+            void emit_non_fn_param_flow(
+                const CXCursor&                  ref,
+                const CallSiteRec&               rec,
+                const cg::clang::SourceLocation& site);
+
+            /**
+             * @brief 登记模板实例体中采集到的虚调用站点，按目标虚方法分别合并
+             *        静态接收者类型。
+             *
+             * @param rec        单个模板实例体中采集的虚调用点记录。
+             * @param raw_callee 实例体中解析到的被调虚方法游标。
+             *
+             * @internal 主走查已登记的非依赖虚调用点直接跳过，避免覆盖带有
+             *           接收者变量名的完整站点；同一模板调用点被多个实参类型
+             *           实例化为不同虚方法时，按 (caller, file, line, col,
+             *           callee_key) 各自独立成行，仅对命中同一虚方法的实例合并
+             *           静态接收者类型并去重。
+             */
+            void record_project_virtual_site(
+                CallSiteRec     rec,
+                const CXCursor& node,
+                const CXCursor& raw_callee);
         };
 
-        inline auto WalkerBase::norm(const cg::clang::SourceLocation& loc)
-            -> std::string
+        inline auto WalkerBase::norm_raw(std::string_view raw) -> std::string
         {
-            const std::string raw{loc.file};
             if (const auto hit = path_cache_.find(raw);
                 hit != path_cache_.end())
             {
@@ -248,41 +314,41 @@ export namespace cg::analysis
             }
             std::string result = anchored_at_spelling(
                 case_cache.canonical_case_spelling(
-                    cg::util::collapse_dot_segments(loc.file)),
+                    cg::util::collapse_dot_segments(raw)),
                 opt);
-            path_cache_.emplace(raw, result);
+            path_cache_.emplace(std::string{raw}, result);
             return result;
+        }
+
+        inline auto WalkerBase::norm(const cg::clang::SourceLocation& loc)
+            -> std::string
+        {
+            return norm_raw(loc.file);
         }
 
         inline auto WalkerBase::record_key_of_decl(const CXCursor& decl)
             -> std::string
         {
-            if (cg::clang::is_null(decl)
-                || !cg::clang::is_record_kind(cg::clang::kind(decl)))
-            {
-                return {};
-            }
-            const CXCursor primary = cg::clang::specialized_template(decl);
-            CXCursor       use = decl;
-            if (!cg::clang::is_null(primary))
-            {
-                const CXCursor def = cg::clang::definition_of(primary);
-                if (!cg::clang::is_null(def)
-                    && cg::clang::is_record_kind(cg::clang::kind(def))
-                    && under_roots(norm(cg::clang::location(def)), opt))
+            const auto rec = cg::clang::canonical_project_record_decl(
+                decl,
+                [this](const cg::clang::SourceLocation& loc)
+                    -> std::optional<std::string>
                 {
-                    use = def;
-                }
-            }
-            const std::string file = norm(cg::clang::location(use));
-            if (!under_roots(file, opt))
+                    std::string file = norm(loc);
+                    if (!under_roots(file, opt))
+                    {
+                        return std::nullopt;
+                    }
+                    return file;
+                });
+            if (!rec.has_value())
             {
                 return {};
             }
             return make_record_key(
-                scope_of(use),
-                cg::clang::spelling(use),
-                file);
+                scope_of(rec->cursor),
+                cg::clang::spelling(rec->cursor),
+                rec->file);
         }
 
         inline auto WalkerBase::declared_type_key(const CXCursor& c)
@@ -293,22 +359,7 @@ export namespace cg::analysis
 
         inline auto WalkerBase::unwrap_expr(const CXCursor& e) -> CXCursor
         {
-            CXCursor cur = e;
-            for (int depth = 0; depth < 16; ++depth)
-            {
-                const CXCursorKind k = cg::clang::kind(cur);
-                if (k != CXCursor_UnexposedExpr && k != CXCursor_ParenExpr)
-                {
-                    return cur;
-                }
-                const std::vector<CXCursor> kids = direct_children(cur);
-                if (kids.size() != 1)
-                {
-                    return cur;
-                }
-                cur = kids.front();
-            }
-            return cur;
+            return cg::clang::unwrap_expr(e);
         }
 
         inline auto WalkerBase::is_type_ref(const CXCursor& c) -> bool
@@ -421,8 +472,25 @@ export namespace cg::analysis
             {
                 return CXCursor{};
             }
-            const CXCursor primary = cg::clang::specialized_template(ref);
-            return cg::clang::is_null(primary) ? ref : primary;
+            return cg::clang::primary_template_of(ref);
+        }
+
+        inline auto WalkerBase::is_dependent_callee_ref(const CXCursor& call)
+            -> bool
+        {
+            const CXCursor first = cg::clang::first_direct_child(call);
+            if (cg::clang::is_null(first))
+            {
+                return false;
+            }
+            const CXCursor     callee = unwrap_expr(first);
+            const CXCursorKind k = cg::clang::kind(callee);
+            if (k != CXCursor_DeclRefExpr && k != CXCursor_MemberRefExpr)
+            {
+                return false;
+            }
+            return cg::clang::canonical_type_class(callee)
+                   == cg::clang::TypeClass::Dependent;
         }
 
         inline auto WalkerBase::make_hint(
@@ -475,6 +543,132 @@ export namespace cg::analysis
             if (hint_seen_.insert(key).second)
             {
                 out.hints.push_back(std::move(hint));
+            }
+        }
+
+        inline auto WalkerBase::virtual_site_key(const CallSiteRec& rec)
+            -> std::string
+        {
+            return std::format(
+                "{}|{}|{}|{}",
+                rec.caller_key,
+                rec.file,
+                rec.line,
+                rec.col);
+        }
+
+        inline auto WalkerBase::project_virtual_site_key(const CallSiteRec& rec)
+            -> std::string
+        {
+            return std::format(
+                "{}|{}|{}|{}|{}",
+                rec.caller_key,
+                rec.file,
+                rec.line,
+                rec.col,
+                rec.callee_key);
+        }
+
+        inline void WalkerBase::emit_normal_call_site(CallSiteRec rec)
+        {
+            if (rec.is_virtual)
+            {
+                normal_virt_sites_.insert(virtual_site_key(rec));
+            }
+            out.call_sites.push_back(std::move(rec));
+        }
+
+        inline void WalkerBase::emit_non_fn_param_flow(
+            const CXCursor&                  ref,
+            const CallSiteRec&               rec,
+            const cg::clang::SourceLocation& site)
+        {
+            if (rec.arg_types.empty())
+            {
+                return;
+            }
+            CXCursor def = cg::clang::resolve_definition(ref);
+            if (cg::clang::is_null(def))
+            {
+                def = ref;
+            }
+            const std::string def_file = norm(cg::clang::location(def));
+            if (!under_roots(def_file, opt))
+            {
+                return;
+            }
+            const std::string owner_key = function_key_of(def, def_file);
+            int               param_index = 0;
+            cg::clang::children(
+                def,
+                [&](const CXCursor& ch) -> bool
+                {
+                    if (cg::clang::kind(ch) != CXCursor_ParmDecl)
+                    {
+                        return false;
+                    }
+                    const int ordinal = param_index++;
+                    if (static_cast<std::size_t>(ordinal)
+                        >= rec.arg_types.size())
+                    {
+                        return false;
+                    }
+                    const std::vector<std::string>& types =
+                        rec.arg_types[ordinal];
+                    if (types.empty())
+                    {
+                        return false;
+                    }
+                    const std::string pname = cg::clang::spelling(ch);
+                    if (pname.empty())
+                    {
+                        return false;
+                    }
+                    TypeHintRec hint = make_hint(owner_key, pname, site);
+                    hint.type_keys = types;
+                    hint.source = HintSource::ParamFlow;
+                    hint.confidence =
+                        types.size() > 1 ? Confidence::Low : Confidence::Medium;
+                    hint.fallback_reason = types.size() > 1
+                                               ? "param_flow_multiple"
+                                               : "param_flow_single";
+                    hint.param_index = ordinal;
+                    emit_hint(std::move(hint));
+                    return false;
+                });
+        }
+
+        inline void WalkerBase::record_project_virtual_site(
+            CallSiteRec     rec,
+            const CXCursor& node,
+            const CXCursor& raw_callee)
+        {
+            if (normal_virt_sites_.contains(virtual_site_key(rec)))
+            {
+                return;
+            }
+            if (const std::string recv_key = record_key_of_decl(
+                    cg::clang::virtual_call_receiver_decl(
+                        node,
+                        host_fn_,
+                        raw_callee));
+                !recv_key.empty())
+            {
+                rec.static_receiver_types.assign(1, recv_key);
+            }
+            const std::string key = project_virtual_site_key(rec);
+            const auto [it, fresh] =
+                proj_virt_site_of_.try_emplace(key, out.call_sites.size());
+            if (fresh)
+            {
+                out.call_sites.push_back(std::move(rec));
+                return;
+            }
+            std::vector<std::string>& dst =
+                out.call_sites[it->second].static_receiver_types;
+            for (std::string& t : rec.static_receiver_types)
+            {
+                cg::util::push_unique(dst, std::move(t));
             }
         }
 

@@ -105,12 +105,19 @@ export namespace cg::clang
             decltype(&::clang_equalRanges)  clang_equalRanges;
             decltype(&::clang_Range_isNull) clang_Range_isNull;
             decltype(&::clang_getCursorPrettyPrinted)
-                                                   clang_getCursorPrettyPrinted;
+                clang_getCursorPrettyPrinted;
+            decltype(&::clang_getCursorPrintingPolicy)
+                clang_getCursorPrintingPolicy;
+            decltype(&::clang_PrintingPolicy_setProperty)
+                clang_PrintingPolicy_setProperty;
+            decltype(&::clang_PrintingPolicy_dispose)
+                                                   clang_PrintingPolicy_dispose;
             decltype(&::clang_getCursorLocation)   clang_getCursorLocation;
             decltype(&::clang_getSpellingLocation) clang_getSpellingLocation;
-            decltype(&::clang_getFileLocation)     clang_getFileLocation;
-            decltype(&::clang_getFileName)         clang_getFileName;
-            decltype(&::clang_getFileContents)     clang_getFileContents;
+            decltype(&::clang_getExpansionLocation) clang_getExpansionLocation;
+            decltype(&::clang_getFileLocation)      clang_getFileLocation;
+            decltype(&::clang_getFileName)          clang_getFileName;
+            decltype(&::clang_getFileContents)      clang_getFileContents;
             decltype(&::clang_getCursorSemanticParent)
                 clang_getCursorSemanticParent;
             decltype(&::clang_getCursorLexicalParent)
@@ -356,14 +363,6 @@ export namespace cg::clang
                 symbol_as<decltype(a.clang_disposeOverriddenCursors)>(
                     library,
                     "clang_disposeOverriddenCursors");
-            a.clang_Cursor_getNumTemplateArguments =
-                symbol_as<decltype(a.clang_Cursor_getNumTemplateArguments)>(
-                    library,
-                    "clang_Cursor_getNumTemplateArguments");
-            a.clang_Cursor_getTemplateArgumentType =
-                symbol_as<decltype(a.clang_Cursor_getTemplateArgumentType)>(
-                    library,
-                    "clang_Cursor_getTemplateArgumentType");
             a.clang_Cursor_getTranslationUnit =
                 symbol_as<decltype(a.clang_Cursor_getTranslationUnit)>(
                     library,
@@ -406,6 +405,26 @@ export namespace cg::clang
                 symbol_as<decltype(a.clang_getCursorPrettyPrinted)>(
                     library,
                     "clang_getCursorPrettyPrinted");
+            a.clang_Cursor_getNumTemplateArguments =
+                symbol_as<decltype(a.clang_Cursor_getNumTemplateArguments)>(
+                    library,
+                    "clang_Cursor_getNumTemplateArguments");
+            a.clang_Cursor_getTemplateArgumentType =
+                symbol_as<decltype(a.clang_Cursor_getTemplateArgumentType)>(
+                    library,
+                    "clang_Cursor_getTemplateArgumentType");
+            a.clang_getCursorPrintingPolicy =
+                symbol_as<decltype(a.clang_getCursorPrintingPolicy)>(
+                    library,
+                    "clang_getCursorPrintingPolicy");
+            a.clang_PrintingPolicy_setProperty =
+                symbol_as<decltype(a.clang_PrintingPolicy_setProperty)>(
+                    library,
+                    "clang_PrintingPolicy_setProperty");
+            a.clang_PrintingPolicy_dispose =
+                symbol_as<decltype(a.clang_PrintingPolicy_dispose)>(
+                    library,
+                    "clang_PrintingPolicy_dispose");
             a.clang_getCursorLocation =
                 symbol_as<decltype(a.clang_getCursorLocation)>(
                     library,
@@ -414,6 +433,10 @@ export namespace cg::clang
                 symbol_as<decltype(a.clang_getSpellingLocation)>(
                     library,
                     "clang_getSpellingLocation");
+            a.clang_getExpansionLocation =
+                symbol_as<decltype(a.clang_getExpansionLocation)>(
+                    library,
+                    "clang_getExpansionLocation");
             a.clang_getFileLocation =
                 symbol_as<decltype(a.clang_getFileLocation)>(
                     library,

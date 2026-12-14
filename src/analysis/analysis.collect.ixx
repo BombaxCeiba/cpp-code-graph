@@ -213,6 +213,7 @@ export namespace cg::analysis
         {
             Ctx ctx;
             for_each_child(root, [&](const CXCursor& ch) { visit(ch, ctx); });
+            walk_project_template_instances(root);
             std::ranges::stable_sort(
                 out.hints,
                 [](const TypeHintRec& a, const TypeHintRec& b)
@@ -241,12 +242,14 @@ export namespace cg::analysis
                                a.file,
                                a.line,
                                a.col,
+                               a.callee_key,
                                a.callee.name)
                            < std::tie(
                                b.caller_key,
                                b.file,
                                b.line,
                                b.col,
+                               b.callee_key,
                                b.callee.name);
                 });
             std::ranges::stable_sort(

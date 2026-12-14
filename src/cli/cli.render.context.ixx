@@ -66,11 +66,12 @@ export namespace cg::cli::render
                         ? std::string{}
                         : dispatch_note(e.dispatch_status, e.edge.confidence);
                 out += std::format(
-                    "  {:<14}{:<33} {}{}{}\n",
+                    "  {:<14}{:<33} {}{}{}{}\n",
                     label,
                     e.other.qualified_name,
                     site_text(store, e.edge),
                     family_note(store, e.family_origin),
+                    template_instances_note(e.template_instances),
                     note);
             }
         }
@@ -131,6 +132,12 @@ export namespace cg::cli::render
                         "familyOrigin",
                         origin ? origin->qualified_name : std::string{"?"});
                 }
+                if (!e.template_instances.empty())
+                {
+                    entry.set(
+                        "templateInstances",
+                        template_instances_json(e.template_instances));
+                }
                 groups.back().second.add(std::move(entry));
             }
             for (auto& [type, array] : groups)
@@ -138,6 +145,25 @@ export namespace cg::cli::render
                 obj.set(cg::db::name_of(type), std::move(array));
             }
             return obj;
+        }
+        /** @brief 解析单条邻域结果的调用点坐标（实例过滤优先用精确站点）。 */
+        [[nodiscard]]
+        auto neighbor_site_of(
+            GraphStore&                     store,
+            bool                            up,
+            const SymbolRow&                target,
+            const cg::graph::NeighborEntry& entry) -> std::optional<SiteSpot>
+        {
+            if (entry.inst_site_file.has_value())
+            {
+                return SiteSpot{
+                    .file = cycle_file_path(store, *entry.inst_site_file),
+                    .line = entry.inst_site_line};
+            }
+            const cg::db::SymId pred =
+                entry.via_id != 0 ? entry.via_id : target.id;
+            return up ? call_site_of(store, entry.id, pred, entry.via)
+                      : call_site_of(store, pred, entry.id, entry.via);
         }
     } // namespace detail
 
@@ -154,7 +180,8 @@ export namespace cg::cli::render
         std::span<const cg::db::TypeHintRow> addr_taken) -> std::string
     {
         const SymbolRow& s = view.symbol;
-        std::string      out = std::format(
+        std::string out = template_note_text(view.template_info, "callees");
+        out += std::format(
             "symbol  {} {}\n",
             cg::db::name_of(s.kind),
             std::format("{}{}", s.qualified_name, params_suffix(s)));
@@ -253,6 +280,7 @@ export namespace cg::cli::render
             view.dispatch_mode,
             "outgoing",
             view.outgoing);
+        out += unresolved_calls_text(store, view.unresolved_calls);
         if (view.family.size() > 1)
         {
             out += std::format(
@@ -286,6 +314,10 @@ export namespace cg::cli::render
     {
         json::Object root;
         root.set("symbol", symbol_json(view.symbol));
+        if (view.template_info.is_template)
+        {
+            root.set("template", template_info_json(view.template_info));
+        }
         // 外部边界 RTA 标注（root set 线，context 展示；与文本输出口径一致）。
         if (view.symbol.kind == SymbolKind::Record)
         {
@@ -302,6 +334,12 @@ export namespace cg::cli::render
 
         root.set("incoming", detail::context_edges_bucket(view, store, true));
         root.set("outgoing", detail::context_edges_bucket(view, store, false));
+        if (!view.unresolved_calls.empty())
+        {
+            root.set(
+                "unresolvedCalls",
+                unresolved_calls_json(store, view.unresolved_calls));
+        }
         if (view.dispatch_mode != cg::graph::DispatchMode::Off)
         {
             DispatchCounts counts;
@@ -351,7 +389,10 @@ export namespace cg::cli::render
         std::optional<int>                   top,
         std::span<const cg::db::TypeHintRow> addr_taken) -> std::string
     {
-        std::string out = std::format(
+        std::string out = template_note_text(
+            result.template_info,
+            up ? "callers" : "callees");
+        out += std::format(
             "{}  ({}, {})\n",
             std::format("{}{}", target.qualified_name, params_suffix(target)),
             cg::db::name_of(target.kind),
@@ -364,7 +405,7 @@ export namespace cg::cli::render
         }
         const bool dispatch_visible =
             result.dispatch_mode != cg::graph::DispatchMode::Off;
-        if (dispatch_visible)
+        if (dispatch_visible && !result.entries.empty())
         {
             DispatchCounts counts;
             for (const auto& entry : result.entries)
@@ -393,12 +434,9 @@ export namespace cg::cli::render
             // 双行号口径（实测）：主坐标=对端符号定义
             // 行（与 query/impact/trace 一致），调用点移入 calls: 段（同文件
             // 省文件名）；边行缺失时只有定义坐标（诚实降级，不冒充调用点）。
-            const cg::db::SymId pred =
-                entry.via_id != 0 ? entry.via_id : target.id;
             std::string where;
             if (const auto site =
-                    up ? call_site_of(store, entry.id, pred, entry.via)
-                       : call_site_of(store, pred, entry.id, entry.via))
+                    detail::neighbor_site_of(store, up, target, entry))
             {
                 const std::string def_where =
                     row ? location_of(*row) : std::string{"?"};
@@ -431,6 +469,7 @@ export namespace cg::cli::render
                     std::format("   (via {})", via ? via->qualified_name : "?");
             }
             out += family_note(store, entry.family_origin);
+            out += template_instances_note(entry.template_instances);
             if (dispatch_visible)
             {
                 out += dispatch_note(
@@ -453,6 +492,10 @@ export namespace cg::cli::render
             up ? "callers" : "callees",
             yes_no(top.has_value() && shown < total));
         out += deeper_note(result.truncated);
+        if (!up)
+        {
+            out += unresolved_calls_text(store, result.unresolved_calls);
+        }
         out += address_taken_text(store, target, addr_taken);
         out += dispatch_stale_text(result.dispatch_stale_files);
         return out;
@@ -472,6 +515,10 @@ export namespace cg::cli::render
     {
         json::Object root;
         root.set("target", symbol_json(target));
+        if (result.template_info.is_template)
+        {
+            root.set("template", template_info_json(result.template_info));
+        }
         root.set("depth", static_cast<std::int64_t>(depth));
         root.set("direction", up ? "up" : "down");
         root.set("total", static_cast<std::int64_t>(result.entries.size()));
@@ -506,9 +553,7 @@ export namespace cg::cli::render
             json::Object o;
             // file/line = 调用点坐标（与 context_json 同口径）；
             // 边行缺失时回退对端符号的定义坐标。
-            const cg::db::SymId pred = e.via_id != 0 ? e.via_id : target.id;
-            const auto site = up ? call_site_of(store, e.id, pred, e.via)
-                                 : call_site_of(store, pred, e.id, e.via);
+            const auto site = detail::neighbor_site_of(store, up, target, e);
             if (row)
             {
                 o.set("uid", row->id);
@@ -567,6 +612,12 @@ export namespace cg::cli::render
                     "familyOrigin",
                     origin ? origin->qualified_name : std::string{"?"});
             }
+            if (!e.template_instances.empty())
+            {
+                o.set(
+                    "templateInstances",
+                    template_instances_json(e.template_instances));
+            }
             o.set("occurrences", e.occurrences);
             if (result.dispatch_mode != cg::graph::DispatchMode::Off)
             {
@@ -587,6 +638,12 @@ export namespace cg::cli::render
         root.set("truncated", top.has_value() && shown < total);
         root.set("deeperEdgesExist", result.truncated);
         root.set("entries", std::move(entries));
+        if (!up && !result.unresolved_calls.empty())
+        {
+            root.set(
+                "unresolvedCalls",
+                unresolved_calls_json(store, result.unresolved_calls));
+        }
         if (result.dispatch_mode != cg::graph::DispatchMode::Off)
         {
             DispatchCounts counts;

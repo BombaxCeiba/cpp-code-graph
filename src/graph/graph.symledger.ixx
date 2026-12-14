@@ -173,6 +173,61 @@ export namespace cg::graph
         };
 
         /**
+         * @brief 将符号集合沿父子隶属关系级联展开至不动点，并入全部后代符号。
+         *
+         * @param store 图数据库句柄。
+         * @param ids   待扩展的种子符号集合（就地并入新增后代）。
+         *
+         * @internal 增量驱动：首轮以当前集合起查，其后每轮仅把上一轮新并入的
+         *           子行交给 child_symbols，直至无新增。
+         */
+        inline void cascade_symbol_children(
+            cg::db::GraphStore&                store,
+            std::unordered_set<cg::db::SymId>& ids)
+        {
+            std::vector<cg::db::SymId> frontier(ids.begin(), ids.end());
+            while (!frontier.empty())
+            {
+                const std::vector<cg::db::SymId> kids =
+                    cg::db::child_symbols(store, frontier);
+                frontier.clear();
+                for (const cg::db::SymId id : kids)
+                {
+                    if (ids.insert(id).second)
+                    {
+                        frontier.push_back(id);
+                    }
+                }
+            }
+        }
+
+        /**
+         * @brief 收集指定文件的全部既有符号并沿子成员级联展开至不动点。
+         *
+         * @param store 图数据库句柄。
+         * @param fid   待收集的文件编号。
+         * @return 文件自身符号及全部后代符号的去重编号列表。
+         */
+        [[nodiscard]]
+        inline auto file_symbols_with_children(
+            cg::db::GraphStore& store,
+            cg::db::FileId      fid) -> std::vector<cg::db::SymId>
+        {
+            if (fid == 0)
+            {
+                return {};
+            }
+            std::unordered_set<cg::db::SymId> ids;
+            for (const cg::db::FileSymbolKey& k :
+                 cg::db::file_symbol_keys(store, fid))
+            {
+                ids.insert(k.id);
+            }
+            cascade_symbol_children(store, ids);
+            return std::vector<cg::db::SymId>(ids.begin(), ids.end());
+        }
+
+        /**
          * @brief 暂退集：本轮边解析前先从内存解析索引里跳过的符号集合，
          *        由确死集与重写集里的既有符号合并并向子成员级联得到。
          *
@@ -208,28 +263,10 @@ export namespace cg::graph
                 }
             }
 
-            /**
-             * @brief 把暂退集向子成员级联至不动点。
-             *
-             * @internal 增量驱动：首轮以当前集合起查，其后每轮只把上一轮新
-             *           并入的子行交给 child_symbols，直到无新增。
-             */
+            /** @brief 把暂退集向子成员级联至不动点。 */
             void cascade_children(cg::db::GraphStore& store)
             {
-                std::vector<cg::db::SymId> frontier(ids_.begin(), ids_.end());
-                while (!frontier.empty())
-                {
-                    const std::vector<cg::db::SymId> kids =
-                        cg::db::child_symbols(store, frontier);
-                    frontier.clear();
-                    for (const cg::db::SymId id : kids)
-                    {
-                        if (ids_.insert(id).second)
-                        {
-                            frontier.push_back(id);
-                        }
-                    }
-                }
+                cascade_symbol_children(store, ids_);
             }
 
             [[nodiscard]]
@@ -273,7 +310,8 @@ export namespace cg::graph
             struct ResolvedCallee
             {
                 std::optional<cg::db::SymId> id;
-                /** @brief 获胜层级（1.0 / 0.75 / 0.7 / 0.4）。 */
+                /** @brief 获胜层级（调用边恒为 1.0；其余边类可为 1.0 / 0.7 /
+                 * 0.4）。 */
                 double confidence = 1.0;
             };
 
@@ -521,41 +559,29 @@ export namespace cg::graph
             }
 
             /**
-             * @brief 三层级联解析一个被调用者元数据到符号 id。
+             * @brief 解析一个延迟边目标元数据到符号 id。
              *
-             * 返回值携带获胜层级的置信度（1.0 / 0.75 / 0.7 / 0.4）。
+             * 调用边（EdgeKind::Calls）只认精确匹配（1.0），不走名字猜测；
+             * 类型别名等其余边类仍沿用三级级联（1.0 / 0.7 / 0.4）。
              *
              * @internal
              * 类别过滤：calls/overrides 仅函数形候选；type_alias 取记录与类型
              * 别名；uses 恒为记录——延迟 USES 目标（项目前置声明）的规范化
              * 遍历已剥掉 typedef，终点必是记录。
              * 层级：第 1 层名字 + 父类 + 命名空间 + 签名全精确（重载正确、
-             * const 方法感知）；第 2 层名字 + 父类、命名空间尾精确；第 3 层
-             * 项目内裸名唯一（歧义 = 不解析，计数超 8 即足证歧义而提前截断）。
-             * 无签名的依赖调用（模板体、未实例化）在同名候选中取唯一主模板
-             * 作既定落点（"调用落在模板的符号上"）。
+             * const 方法感知）；非调用边继续走第 2 层（名字 + 父类、命名空间
+             * 尾精确）与第 3 层（项目内裸名唯一，计数超 8 即足证歧义而提前截
+             * 断）。第 3 层在裸名有多个候选时为无签名的非调用边保留模板
+             * 候选回退（落在带模板标记的候选上，把握 0.4）：类型别名等边
+             * 没有函数签名，模板名与非模板同名候选并存时按模板候选归属；
+             * 调用边在第 1 层精确匹配之后已直接返回空，绝不进入这一档猜测。
              *
-             * TU 域（internal-linkage 串线修复，早期反馈）：
+             * TU 域（内部链接跨文件孪生过滤）：
              * - 定义：身份 = (父类, 命名空间, 签名, const)（第 1 层等价类）。
-             *   同一身份在 ≥2 个文件各有定义行 = "跨 TU 孪生"。symbols 表只存
-             *   定义（visitor 以 is_definition 门控），而 ODR 禁止外部链接实体
-             *   多处定义，因此孪生必是 static/匿名命名空间函数（或记录）的
-             *   逐 TU 拷贝——FooBiz 在 SampleStore.cpp 与
-             *   SampleScheduler.cpp 各一份的形状。孪生候选仅在定义文件属于
-             *   发射这条边的 TU（tu_scope，本 TU 符号定义文件的全集，含头）
-             *   时可选；三层全部沿用同一判定，域内无候选则按序降级直至
-             *   不解析。
-             * - soundness 边界：ODR 违例的双外部定义会被同判为孪生——选本
-             *   TU 的那份不劣于原先的桶序首个；单一文件内的 static 与匿名
-             *   ns 同名同签名共存时二者皆在域内，桶序判定（同为合法目标）。
-             *   单文件 internal-linkage 符号（项目里唯一同名定义）无孪生可
-             *   侦测，仍按全局解析——提取侧无链接性旗标，图合并侧不可分；
-             *   完整修复需 visitor 记 clang_getCursorLinkage，超出本簇文件
-             *   边界。
-             * - fallback 清单：域内无孪生候选 → 维持不解析（计入
-             *   unresolved/ambiguous，knows_name 区分口径不变）；tu_scope 为
-             *   nullptr（裸名无跨文件定义）→ 行为与旧版逐字节一致；同文件
-             *   内的调用照常解析（站点文件天然在域内）。
+             *   同一身份在 ≥2 个文件各有定义行 = "跨 TU 孪生"。孪生候选仅在
+             *   定义文件属于发射这条边的 TU（tu_scope，本 TU 符号定义文件的
+             *   全集，含头）时可选；域内无候选则对调用边直接返回空、对其余
+             *   边类按序降级直至不解析。
              */
             [[nodiscard]]
             auto resolve(
@@ -586,40 +612,9 @@ export namespace cg::graph
                     }
                     return ResolvedCallee{.id = e.id, .confidence = 1.0};
                 }
-                // 重载归属判定（名字段之前的窄闸）：同名候选里"非模板+
-                // 模板"并存、调用点实参是依赖类型（模板上下文——clang 已把
-                // 调用解析到模板版但隐式实例符号不入库）时，选唯一模板版。
-                // 判不动（多模板/无模板/无依赖标志）走原名字段——宁缺原序
-                // 不硬改（防先入库非模板版吃掉全部调用归属的实测形态）。
-                if (meta.arg_dep)
+                if (edge_kind == cg::extract::EdgeKind::Calls)
                 {
-                    std::optional<cg::db::SymId> sole_tmpl;
-                    int                          tmpl_count = 0;
-                    for (const Entry& e : cands)
-                    {
-                        if (retired_.contains(e.id)
-                            || !kind_matches(edge_kind, e)
-                            || !tu_scope_eligible(tu_scope, cands, e)
-                            || e.parent != meta.parent
-                            || !cg::analysis::ns_tail_match(e.ns, meta.ns))
-                        {
-                            continue;
-                        }
-                        if ((e.flags & cg::db::sym_flags::is_template) != 0)
-                        {
-                            ++tmpl_count;
-                            if (tmpl_count == 1)
-                            {
-                                sole_tmpl = e.id;
-                            }
-                        }
-                    }
-                    if (tmpl_count == 1)
-                    {
-                        return ResolvedCallee{
-                            .id = sole_tmpl,
-                            .confidence = 0.75};
-                    }
+                    return ResolvedCallee{};
                 }
                 for (const Entry& e : cands)
                 {

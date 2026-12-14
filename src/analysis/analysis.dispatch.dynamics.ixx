@@ -436,21 +436,130 @@ export namespace cg::analysis
             return true;
         }
 
+        /** @brief 模板实例虚调用点按静态接收者子树裁剪动态流的结果。 */
+        struct TemplateDynamicScope
+        {
+            /** @brief 经静态子树过滤（并补入未覆盖 final 根）后的动态类型集。
+             */
+            std::vector<std::string> dynamic_types;
+            /** @brief
+             * 未被任何动态类型覆盖且含派生的静态根键（额外走静态决议）。 */
+            std::vector<std::string> uncovered_static_keys;
+            /** @brief 是否完成了有效裁剪（false
+             * 表示静态根不可立界，原样回退）。 */
+            bool applied = false;
+        };
+
         /**
-         * @brief 多类型路径映射到同一 target 的合并：排序去重，置信
-         *        度取最高。
+         * @brief 模板实例虚调用点的动态形参流范围过滤与未覆盖静态根分流。
          *
-         * @internal 同 target 多条候选并一条——置信度取最高（枚举值
-         *           小者为高），reason 随胜出置信度走。
+         * @internal 主模板的形参槽跨全部实例混合；直接用全槽动态类型覆盖单个
+         *           虚调用点会把其他实例的类型带入当前行（跨类家族污染）或把
+         *           经全局初始化、类成员默认初始化器、形参默认实参、嵌套模板
+         *           调用传入而未进形参槽的实例彻底遮蔽。按本行各静态接收者根
+         *           的派生子树过滤动态类型：
+         *           - 过滤后为空：说明形参槽无本行相关动态证据，清空动态集交
+         *             给静态决议阶梯（final/唯一覆写直连或静态子树收窄）；
+         *           - 过滤后非空且存在未被任何动态类型覆盖的静态根：其中无派
+         *             生/final 根的运行时类型必为自身，直接并入动态集；含派
+         *             生的未覆盖根单独输出，由调用方补充静态决议并合并候选与
+         *             派发边，确保任何已证实实例分支都不被不完整形参槽吞掉。
          */
-        inline void merge_multi_type_targets(StaticSiteOutcome& out)
+        [[nodiscard]]
+        inline auto scope_template_instance_dynamics(
+            ResolveContext&       ctx,
+            const PropagatedSite& site) -> TemplateDynamicScope
+        {
+            TemplateDynamicScope out;
+            if (!site.from_template_instance || site.dynamic_types.empty())
+            {
+                return out;
+            }
+            const StaticRoots roots = resolve_static_roots(ctx, site);
+            if (!roots.ok)
+            {
+                return out;
+            }
+            std::vector<Subtree> subtrees;
+            subtrees.reserve(roots.roots.size());
+            for (const std::int64_t r : roots.roots)
+            {
+                Subtree sub = ctx.hierarchy.descendant_subtree({r});
+                if (sub.overflow)
+                {
+                    return out;
+                }
+                subtrees.push_back(std::move(sub));
+            }
+            std::vector<bool> covered(roots.roots.size(), false);
+            for (const std::string& key : site.dynamic_types)
+            {
+                const auto dyn = ctx.id_of_key(key);
+                if (!dyn.has_value())
+                {
+                    continue;
+                }
+                bool in_any = false;
+                for (std::size_t i = 0; i < subtrees.size(); ++i)
+                {
+                    if (subtrees[i].ids.contains(*dyn))
+                    {
+                        covered[i] = true;
+                        in_any = true;
+                    }
+                }
+                if (in_any)
+                {
+                    out.dynamic_types.push_back(key);
+                }
+            }
+            out.applied = true;
+            if (out.dynamic_types.empty())
+            {
+                return out;
+            }
+            for (std::size_t i = 0; i < roots.roots.size(); ++i)
+            {
+                if (covered[i])
+                {
+                    continue;
+                }
+                const std::int64_t r = roots.roots[i];
+                const auto         row = ctx.by_id.find(r);
+                if (row == ctx.by_id.end())
+                {
+                    continue;
+                }
+                const bool is_leaf =
+                    ctx.is_final_record(r) || !ctx.hierarchy.has_descendant(r);
+                if (is_leaf)
+                {
+                    out.dynamic_types.push_back(row->second->unique_key);
+                }
+                else
+                {
+                    out.uncovered_static_keys.push_back(
+                        row->second->unique_key);
+                }
+            }
+            std::ranges::sort(out.dynamic_types);
+            out.dynamic_types.erase(
+                std::unique(out.dynamic_types.begin(), out.dynamic_types.end()),
+                out.dynamic_types.end());
+            return out;
+        }
+
+        /**
+         * @brief 按目标键去重合并候选列表（置信度取较高者，保持目标键升序）。
+         */
+        inline void merge_candidate_list(std::vector<DispatchCandidate>& list)
         {
             std::ranges::sort(
-                out.edge_targets,
+                list,
                 [](const DispatchCandidate& a, const DispatchCandidate& b)
                 { return a.target_key < b.target_key; });
             std::vector<DispatchCandidate> merged;
-            for (const DispatchCandidate& c : out.edge_targets)
+            for (const DispatchCandidate& c : list)
             {
                 if (!merged.empty() && merged.back().target_key == c.target_key)
                 {
@@ -463,7 +572,19 @@ export namespace cg::analysis
                 }
                 merged.push_back(c);
             }
-            out.edge_targets = std::move(merged);
+            list = std::move(merged);
+        }
+
+        /**
+         * @brief 多类型路径映射到同一 target 的合并：排序去重，置信
+         *        度取最高。
+         *
+         * @internal 同 target 多条候选并一条——置信度取最高（枚举值
+         *           小者为高），reason 随胜出置信度走。
+         */
+        inline void merge_multi_type_targets(StaticSiteOutcome& out)
+        {
+            merge_candidate_list(out.edge_targets);
         }
 
     } // namespace dispatch_detail

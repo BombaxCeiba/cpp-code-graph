@@ -7,6 +7,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     db.tables.ixx
     db.typeset.ixx
     db.schema.ixx
+    db.schema.side.ixx
     db.native.ixx
     db.hookjournal.connection.ixx
     db.hookjournal.ixx
@@ -17,6 +18,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     db.store.files.ixx
     db.store.symbols.ixx
     db.store.typehints.ixx
+    db.store.unresolved.ixx
     db.store.payload.ixx
     db.store.contrib.ixx
     db.store.sidecaches.ixx

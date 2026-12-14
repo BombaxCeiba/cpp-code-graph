@@ -769,14 +769,16 @@ export namespace cg::extract
         }
 
         /**
-         * @brief 走查上下文：树形知道而游标不知道的两个事实——哪个记录拥有
-         *        当前子树（基说明符需要；访问记录的子游标时 ctx 已设好）、
-         *        哪个函数拥有它（调用点需要；访问函数体时设置）。
+         * @brief 走查上下文：树形知道而游标不知道的事实——哪个记录拥有
+         *        当前子树（基说明符需要）、哪个函数拥有它（调用点需要），
+         *        以及当前是否处在模板声明体或泛型匿名函数体内。
          */
         struct Ctx
         {
-            std::string parent_key; // 包围记录的 unique_key（无则 ''）
-            std::string fn_key;     // 包围函数的 unique_key（无则 ''）
+            std::string parent_key;          // 包围记录的 unique_key（无则 ''）
+            std::string fn_key;              // 包围函数的 unique_key（无则 ''）
+            bool        in_template = false; // 处于函数模板或类模板子树内
+            bool        in_generic_lambda = false; // 处于泛型匿名函数体内
         };
     } // namespace detail
 

@@ -380,6 +380,7 @@ export namespace cg::cli::render
                 classes.empty() ? std::string{"none"} : classes.substr(2));
         }
         out += std::format("  unresolved edges dropped: {}\n", sum.unresolved);
+        out += index_side_counts_text(sum);
         if (sum.type_hints != 0 || sum.call_sites != 0
             || sum.dispatch_edges != 0)
         {
@@ -565,6 +566,7 @@ export namespace cg::cli::render
             root.set("failureClasses", std::move(classes));
         }
         root.set("unresolvedDropped", sum.unresolved);
+        index_side_counts_json(root, sum);
         // 指令门槛与头级缓存观测面（启用判定的数据出口）：指令门槛门控
         // 分类计数与头级缓存命中口径。缓存关闭时 headcacheEnabled=0
         // 且命中键缺席。

@@ -11,6 +11,7 @@ import std;
 import cg.util;
 import cg.util.platform;
 import cg.clang;
+import cg.extract;
 import cg.db;
 import cg.graph;
 import cg.analysis;
@@ -31,11 +32,11 @@ namespace
             std::string{fixture_root} + "/" + std::string{name});
     }
 
+    /** @brief 按给定项目根目录运行内存全量索引（夹具与内联语料共用）。 */
     [[nodiscard]]
-    auto index_fixture(cg::db::GraphStore& store, std::string_view name)
+    auto index_root(cg::db::GraphStore& store, const std::string& root)
         -> cg::graph::IndexSummary
     {
-        const std::string       root = fixture(name);
         cg::graph::IndexOptions opt;
         opt.roots = {root};
         opt.force = true;
@@ -44,6 +45,38 @@ namespace
         cg::graph::Indexer indexer{store, std::move(opt)};
         return indexer.run(
             cg::clang::load(root + "/compile_commands.json", {}));
+    }
+
+    [[nodiscard]]
+    auto index_fixture(cg::db::GraphStore& store, std::string_view name)
+        -> cg::graph::IndexSummary
+    {
+        return index_root(store, fixture(name));
+    }
+
+    /** @brief 在临时目录写入单文件内联源码与编译数据库并运行内存全量索引。 */
+    [[nodiscard]]
+    auto index_inline_cpp(
+        cg::db::GraphStore& store,
+        std::string_view    scratch_name,
+        std::string_view    main_cpp) -> cg::graph::IndexSummary
+    {
+        const cg::test::ScratchDir scratch{std::filesystem::absolute(
+            std::filesystem::temp_directory_path() / scratch_name)};
+        const std::string          root =
+            cg::util::norm_path(scratch.base.generic_string());
+        scratch.put(scratch.base / "main.cpp", main_cpp);
+        const std::string main_path =
+            cg::util::norm_path((scratch.base / "main.cpp").generic_string());
+        scratch.put(
+            scratch.base / "compile_commands.json",
+            std::format(
+                "[{{\"directory\":\"{}\",\"file\":\"{}\","
+                "\"command\":\"clang++ -std=c++23 -c {}\"}}]",
+                root,
+                main_path,
+                main_path));
+        return index_root(store, root);
     }
 
     struct DEdge
@@ -4335,15 +4368,9 @@ export int main() { return cg::test::run_all(); }
 
 // ------------------------------------------ 重载归属裁决 ------------------
 
-// 同名"非模板+模板"并存（IsFailed 形态）：模板上下文的依赖调用
-// （clang 解析到模板版但隐式实例符号不入库）经名字段兜底会命中入库
-// 序第一个（非模板版）——实测定性的"错连"在夹具上可复现；随后的
-// arg_dep（实参 canonical 含 type-parameter）让解析侧在恰一模板候选
-// 时选模板版（conf 0.75）。具体实参调用不受影响（第 1 段 sig_hash
-// 精确命中）。注：实测大库的 Acme::IsFailed 4378 条经查实参是具体类型
-// （qi_result=QueryInterface 的返回值），连接本就正确——先前诊断的
-// "模板版 0 边"是缺口误判，本机制是防未来真实错连的护栏，pristine 上按
-// 宁缺原序不触发（行为正确）。
+// 同名"非模板+模板"并存（IsFailed 形态）：模板体内的依赖调用按真实实例
+// 归属精确目标（1.0），不按名字猜测。仅以 Ret 实例化时落到非模板版；同时
+// 以 Ret 与 int 实例化时，两个精确目标各自以 1.0 连边。
 void overload_arg_dep_resolution(R& r)
 {
     db::GraphStore store{":memory:"};
@@ -4376,7 +4403,7 @@ void overload_arg_dep_resolution(R& r)
     cg::test::check(r, host_t != 0 && host_c != 0, "both hosts are symbols");
     if (host_t && host_c && plain && tmpl)
     {
-        bool t_to_tmpl = false, t_to_plain = false;
+        bool t_to_tmpl = false, t_to_plain_exact = false;
         for (const db::EdgeRow& e :
              db::edges_of(store, host_t, true, db::EdgeType::Calls))
         {
@@ -4384,26 +4411,26 @@ void overload_arg_dep_resolution(R& r)
             {
                 t_to_tmpl = true;
             }
-            if (e.dst == *plain)
+            if (e.dst == *plain && e.confidence == 1.0)
             {
-                t_to_plain = true;
+                t_to_plain_exact = true;
             }
         }
+        // overload 夹具只以 Ret 实参实例化 host_t(r)：按 C++ 重载决议，真实调用
+        // 落在非模板 IsFailed(const Ret&)；按实例认目标后以把握 1.0 精确命中。
         cg::test::check(
             r,
-            t_to_tmpl,
-            "dependent-arg call resolves to the template "
-            "overload");
+            t_to_plain_exact,
+            "host_t(Ret) resolves to the non-template overload at 1.0");
         cg::test::check(
             r,
-            !t_to_plain,
-            "dependent-arg call no longer lands on the plain "
-            "overload");
+            !t_to_tmpl,
+            "host_t(Ret) does not falsely link to the template overload");
         bool c_to_plain = false;
         for (const db::EdgeRow& e :
              db::edges_of(store, host_c, true, db::EdgeType::Calls))
         {
-            if (e.dst == *plain)
+            if (e.dst == *plain && e.confidence == 1.0)
             {
                 c_to_plain = true;
             }
@@ -4411,14 +4438,754 @@ void overload_arg_dep_resolution(R& r)
         cg::test::check(
             r,
             c_to_plain,
-            "concrete-arg call still resolves to the plain "
-            "overload");
+            "concrete-arg call still resolves to the plain overload at 1.0");
+    }
+
+    // 同时以 Ret 与 int 两个实参实例化时，host_t 应以 1.0
+    // 同时连到非模板与模板版。
+    {
+        db::GraphStore both_store{":memory:"};
+        const auto     bsum = index_inline_cpp(
+            both_store,
+            "ccg-analysis-overload-both",
+            "struct Ret { int code = 0; };\n"
+            "inline bool IsFailed(const Ret& r) { return r.code != 0; }\n"
+            "template <class T>\n"
+            "inline bool IsFailed(const T& t) { (void)t; return false; }\n"
+            "template <class T>\n"
+            "int host_t(T x) { return IsFailed(x) ? 1 : 0; }\n"
+            "int main() { Ret r; return host_t(r) + host_t(42); }\n");
+        cg::test::check(
+            r,
+            bsum.failed == 0,
+            "dual-instantiated overload fixture indexes cleanly");
+        std::optional<cg::db::SymId> bplain, btmpl;
+        for (const db::SymbolRow& m :
+             db::find_symbols(both_store, "IsFailed", db::SymbolFilter{})
+                 .matches)
+        {
+            if ((m.flags & db::sym_flags::is_template) != 0)
+            {
+                btmpl = m.id;
+            }
+            else
+            {
+                bplain = m.id;
+            }
+        }
+        const cg::db::SymId bhost = exact_symbol_id(both_store, "host_t");
+        bool                hit_plain = false;
+        bool                hit_tmpl = false;
+        if (bhost != 0 && bplain && btmpl)
+        {
+            for (const db::EdgeRow& e :
+                 db::edges_of(both_store, bhost, true, db::EdgeType::Calls))
+            {
+                if (e.dst == *bplain && e.confidence == 1.0)
+                {
+                    hit_plain = true;
+                }
+                if (e.dst == *btmpl && e.confidence == 1.0)
+                {
+                    hit_tmpl = true;
+                }
+            }
+        }
+        cg::test::check(
+            r,
+            hit_plain && hit_tmpl,
+            "host_t instantiated with Ret and int hits both overloads at 1.0");
+    }
+}
+
+/**
+ * @brief 模板实例中的虚调用：不发静态 calls 边，同点合并多个实例的静态
+ *        接收者类型并交给派发分析产出 virtual_dispatch 边；且模板体内普通的
+ *        非依赖虚调用即使使用点出现在主模板定义之前也保留完整接收者信息。
+ */
+void template_virtual_dispatch_no_static_call(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_inline_cpp(
+        store,
+        "ccg-analysis-tpl-virt",
+        "struct Shape {\n"
+        "    virtual ~Shape() = default;\n"
+        "    virtual int area() const { return 0; }\n"
+        "};\n"
+        "struct Circle : Shape {\n"
+        "    int area() const override { return 3; }\n"
+        "};\n"
+        "struct Square : Shape {\n"
+        "    int area() const override { return 4; }\n"
+        "};\n"
+        "template <class T>\n"
+        "int run_virt(const T& s) { return s.area(); }\n"
+        "int driver() {\n"
+        "    Circle c; Square sq;\n"
+        "    return run_virt(c) + run_virt(sq);\n"
+        "}\n");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "template virtual dispatch fixture indexes cleanly");
+
+    const cg::db::SymId rv = exact_symbol_id(store, "run_virt");
+    cg::test::check(r, rv != 0, "run_virt template symbol present");
+    if (rv == 0)
+    {
+        return;
+    }
+    cg::test::check(
+        r,
+        db::edges_of(store, rv, true, db::EdgeType::Calls).empty(),
+        "virtual call inside template emits no static calls edge");
+
+    bool has_circle_site = false;
+    bool has_square_site = false;
+    for (const db::CallSiteRow& cs : db::all_call_sites(store))
+    {
+        if (cs.caller_id != rv || !cs.is_virtual || cs.callee_name != "area")
+        {
+            continue;
+        }
+        if (cs.callee_parent == "Circle"
+            && cs.receiver_static.find("|Circle|") != std::string::npos)
+        {
+            has_circle_site = true;
+        }
+        if (cs.callee_parent == "Square"
+            && cs.receiver_static.find("|Square|") != std::string::npos)
+        {
+            has_square_site = true;
+        }
+    }
+    cg::test::check(
+        r,
+        has_circle_site && has_square_site,
+        "multi-instantiation virtual call site creates per-callee rows for "
+        "Circle::area and Square::area with their static receiver types");
+
+    const std::vector<DEdge> vds = dispatch_edges(store);
+    cg::test::check(
+        r,
+        find_edge(vds, "run_virt", "Circle::area") != nullptr
+            && find_edge(vds, "run_virt", "Square::area") != nullptr,
+        "dispatch analysis produces virtual_dispatch edges to both Circle::area "
+        "and Square::area");
+
+    // 模板前置声明且使用点在定义之前：主模板内的普通非依赖虚调用 p->area()
+    // 必须保留主走查采集的 receiver_name="p" 与 receiver_is_this=false。
+    db::GraphStore fwd_store{":memory:"};
+    const auto     fsum = index_inline_cpp(
+        fwd_store,
+        "ccg-analysis-tpl-virt-fwd",
+        "struct Shape {\n"
+        "    virtual ~Shape() = default;\n"
+        "    virtual int area() const { return 0; }\n"
+        "    virtual int tag() const { return 1; }\n"
+        "};\n"
+        "struct Circle : Shape {\n"
+        "    int area() const override { return 3; }\n"
+        "    int tag() const override { return 30; }\n"
+        "};\n"
+        "template <class T>\n"
+        "int run_mixed(const T& s, Shape* p);\n"
+        "int caller() {\n"
+        "    Circle c; Circle c2;\n"
+        "    return run_mixed(c, &c2);\n"
+        "}\n"
+        "template <class T>\n"
+        "int run_mixed(const T& s, Shape* p) {\n"
+        "    return s.area() + p->tag();\n"
+        "}\n");
+    cg::test::check(
+        r,
+        fsum.failed == 0,
+        "forward-declared mixed template virtual fixture indexes cleanly");
+    const auto non_dep = site_named(fwd_store, "run_mixed", "tag");
+    cg::test::check(
+        r,
+        non_dep.has_value() && non_dep->is_virtual
+            && non_dep->receiver_name == "p" && !non_dep->receiver_is_this,
+        "non-dependent virtual call in template preserves receiver_name and "
+        "receiver_is_this=false even when instantiated before definition");
+
+    // 模板实例体里的虚运算符调用必须与抽取层保持一致被忽略：既不写进
+    // call_sites，也不产出 virtual_dispatch 边。
+    db::GraphStore op_store{":memory:"};
+    const auto     osum = index_inline_cpp(
+        op_store,
+        "ccg-analysis-tpl-virt-op",
+        "struct EqBase {\n"
+        "    virtual ~EqBase() = default;\n"
+        "    virtual bool operator==(const EqBase&) const { return false; }\n"
+        "};\n"
+        "struct EqImpl : EqBase {\n"
+        "    bool operator==(const EqBase&) const override { return true; }\n"
+        "};\n"
+        "template <class T>\n"
+        "bool same_val(const T& a, const T& b) { return a == b; }\n"
+        "bool check_eq() {\n"
+        "    EqImpl x; EqImpl y;\n"
+        "    return same_val(x, y);\n"
+        "}\n");
+    cg::test::check(
+        r,
+        osum.failed == 0,
+        "template virtual operator fixture indexes cleanly");
+    cg::test::check(
+        r,
+        !site_named(op_store, "same_val", "operator==").has_value(),
+        "virtual operator call inside template instance does not enter "
+        "call_sites");
+    const std::vector<DEdge> op_vds = dispatch_edges(op_store);
+    cg::test::check(
+        r,
+        find_edge(op_vds, "same_val", "EqImpl::operator==") == nullptr
+            && find_edge(op_vds, "same_val", "EqBase::operator==") == nullptr,
+        "virtual operator call inside template instance produces no "
+        "virtual_dispatch edge");
+}
+
+/**
+ * @brief 抽取层与分析层共用同一份严格两阶段广度优先模板实例走查器：
+ *        覆盖全局变量初始化、形参默认实参（未触发实例化）、类成员默认初始化器
+ *        与多层嵌套调用；两层在默认预算与受限预算下看到的实例集合、次序与截断
+ *        点必须逐项相同，且无定义的仅声明实例不得只进 template_inst_calls。
+ */
+void template_inst_walk_shared_bfs_consistency(R& r)
+{
+    namespace cc = cg::clang;
+    namespace ex = cg::extract;
+    const cg::test::ScratchDir  scratch{std::filesystem::absolute(
+        std::filesystem::temp_directory_path() / "ccg-analysis-shared-bfs")};
+    const std::filesystem::path src = scratch.base / "main.cpp";
+    scratch.put(
+        src,
+        "inline int pick(int x) { return x + 1; }\n"
+        "inline int pick(double x) { return static_cast<int>(x); }\n"
+        "inline int sink(int x) { return x; }\n"
+        "struct Shape { virtual ~Shape() = default; virtual int area() const { "
+        "return 0; } };\n"
+        "struct Circle : Shape { int area() const override { return 3; } };\n"
+        "struct Square : Shape { int area() const override { return 4; } };\n"
+        "template <class T> int measure(const T& s) { return s.area(); }\n"
+        "template <class T> int choose(T v) { return pick(v); }\n"
+        "template <int N> int leaf(int x) { return sink(x + N); }\n"
+        "template <int N> int top(int x) { return leaf<N>(x); }\n"
+        "template <class T> int wrap_plain(T v) { return pick(v); }\n"
+        "int g_init = measure(Circle{});\n"
+        "int g_plain = choose(1);\n"
+        "int with_default(int v = measure(Square{})) { return wrap_plain(v); }\n"
+        "int driver() { return top<1>(1) + top<2>(2) + top<3>(3); }\n");
+
+    const std::string root = cg::util::norm_path(scratch.base.generic_string());
+    const std::string main_path = cg::util::norm_path(src.generic_string());
+    const cc::Index   index;
+    const cc::ParsedTu parsed = cc::parse(index, main_path, {"-std=c++23"});
+    cg::test::check(
+        r,
+        parsed.errors.empty(),
+        "shared BFS consistency fixture parses cleanly");
+
+    const ex::ExtractOptions           ex_opt{.roots = {root}, .spellings = {}};
+    const cg::analysis::CollectOptions an_opt{.roots = {root}, .spellings = {}};
+
+    // 1. 默认预算：两层看到的实例 USR 序列（集合与次序）逐项相等，包含全局变量
+    // 初始化中的 measure<Circle> 与 choose<int>，且未实例化的 measure<Square>
+    // 既不进 inst_seen 也不进 inst_call_sites。
+    {
+        cg::util::PathCaseCache ex_cases;
+        cg::util::PathCaseCache an_cases;
+        const ex::TuExtract     ex_out = ex::extract(parsed, ex_opt, ex_cases);
+        const cg::analysis::TuAnalysis an_out =
+            cg::analysis::collect(parsed, an_opt, an_cases);
+        std::vector<std::string> ex_usrs;
+        ex_usrs.reserve(ex_out.inst_seen.size());
+        for (const ex::InstSeenRec& s : ex_out.inst_seen)
+        {
+            ex_usrs.push_back(s.inst_usr);
+        }
+        cg::test::check(
+            r,
+            ex_usrs == an_out.inst_seen_usrs
+                && ex_out.inst_bodies_truncated == an_out.inst_bodies_truncated
+                && ex_out.inst_bodies_truncated == 0,
+            std::format(
+                "default budget: extract and analysis observe identical "
+                "instance set and order (ex={}, an={})",
+                ex_usrs.size(),
+                an_out.inst_seen_usrs.size()));
+        bool has_measure_circle = false;
+        bool has_measure_square = false;
+        bool has_choose_int = false;
+        for (const ex::InstSeenRec& s : ex_out.inst_seen)
+        {
+            if (s.inst_display == "measure<Circle>")
+            {
+                has_measure_circle = true;
+            }
+            if (s.inst_display == "measure<Square>")
+            {
+                has_measure_square = true;
+            }
+            if (s.inst_display == "choose<int>")
+            {
+                has_choose_int = true;
+            }
+        }
+        bool call_sites_has_square = false;
+        for (const ex::InstCallSiteRec& cs : ex_out.inst_call_sites)
+        {
+            if (cs.inst_display == "measure<Square>")
+            {
+                call_sites_has_square = true;
+            }
+        }
+        cg::test::check(
+            r,
+            has_measure_circle && has_choose_int && !has_measure_square
+                && !call_sites_has_square,
+            "global-init instantiations captured by both layers and "
+            "uninstantiated default-arg measure<Square> omitted from both "
+            "inst_seen and inst_call_sites");
+    }
+
+    // 2. 预算 = 2：两层按严格广度优先在同一点截断，序列、截断数与第 0 层前 2 个
+    // 走查实例严格一致。
+    {
+        const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+        budget_env.set("2");
+        cg::util::PathCaseCache ex_cases;
+        cg::util::PathCaseCache an_cases;
+        const ex::TuExtract     ex_out = ex::extract(parsed, ex_opt, ex_cases);
+        const cg::analysis::TuAnalysis an_out =
+            cg::analysis::collect(parsed, an_opt, an_cases);
+        budget_env.restore();
+
+        std::vector<std::string> ex_usrs;
+        std::vector<std::string> walked;
+        for (const ex::InstSeenRec& s : ex_out.inst_seen)
+        {
+            ex_usrs.push_back(s.inst_usr);
+            if (!s.truncated)
+            {
+                walked.push_back(s.inst_display);
+            }
+        }
+        cg::test::check(
+            r,
+            ex_usrs == an_out.inst_seen_usrs
+                && ex_out.inst_bodies_truncated == an_out.inst_bodies_truncated
+                && ex_out.inst_bodies_truncated > 0,
+            std::format(
+                "budget=2: extract and analysis share exact instance order and "
+                "truncation count (ex_trunc={}, an_trunc={})",
+                ex_out.inst_bodies_truncated,
+                an_out.inst_bodies_truncated));
+        cg::test::check(
+            r,
+            walked
+                == std::vector<std::string>{"measure<Circle>", "choose<int>"},
+            "budget=2 walks depth-0 global-init seeds first in strict BFS "
+            "order: "
+                + cg::util::join(walked, ", "));
+    }
+
+    // 3. 完整建库验证：全局变量初始化里的 measure<Circle> 既产出见到实例行，
+    //    也经分析层产出指向 Circle::area 的派发边，choose<int> 产出精确调用边。
+    {
+        scratch.put(
+            scratch.base / "compile_commands.json",
+            std::format(
+                "[{{\"directory\":\"{}\",\"file\":\"{}\","
+                "\"command\":\"clang++ -std=c++23 -c {}\"}}]",
+                root,
+                main_path,
+                main_path));
+        db::GraphStore           store{":memory:"};
+        const auto               sum = index_root(store, root);
+        const cg::db::SymId      measure_id = exact_symbol_id(store, "measure");
+        const cg::db::SymId      choose_id = exact_symbol_id(store, "choose");
+        const std::vector<DEdge> vds = dispatch_edges(store);
+        cg::test::check(
+            r,
+            sum.failed == 0 && measure_id != 0 && choose_id != 0
+                && store.template_seen_instances_of(measure_id).size() == 1
+                && find_edge(vds, "measure", "Circle::area") != nullptr
+                && !db::edges_of(store, choose_id, true, db::EdgeType::Calls)
+                        .empty()
+                && store.count_unresolved_calls() == 0,
+            "full index: global-init measure<Circle> yields seen row and "
+            "dispatch edge, choose<int> yields exact call edge, no "
+            "unresolved calls");
+    }
+}
+
+/**
+ * @brief 辅助：在主模板已见实例清单里按展示名查实例唯一编号。
+ */
+[[nodiscard]]
+auto find_seen_inst_usr(
+    db::GraphStore&  store,
+    cg::db::SymId    src_id,
+    std::string_view display) -> std::string
+{
+    for (const db::TemplateSeenInstRow& row :
+         store.template_seen_instances_of(src_id))
+    {
+        if (row.inst_display == display)
+        {
+            return row.inst_usr;
+        }
+    }
+    return {};
+}
+
+/**
+ * @brief 辅助：把 callees 查询结果的邻接目标整理为限定名集合。
+ */
+[[nodiscard]]
+auto callee_qualified_names(
+    db::GraphStore&                   store,
+    const cg::graph::NeighborsResult& res) -> std::set<std::string>
+{
+    std::set<std::string> out;
+    for (const cg::graph::NeighborEntry& e : res.entries)
+    {
+        if (const auto row = store.symbol_row(e.id); row.has_value())
+        {
+            out.insert(
+                row->parent.empty()
+                    ? row->name
+                    : std::format("{}::{}", row->parent, row->name));
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief 无共同继承关系的多个类共用同一模板虚调用点时，按目标虚方法各自
+ *        独立落行进入各自覆写家族的派发分析；主模板 callees 与单实例
+ *        callees 均返回各自家族的真实虚派发目标，不丢边。
+ */
+void template_virtual_unrelated_families(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_inline_cpp(
+        store,
+        "ccg-analysis-tpl-virt-unrelated",
+        "struct Cat {\n"
+        "    virtual ~Cat() = default;\n"
+        "    virtual int speak() const { return 1; }\n"
+        "};\n"
+        "struct Dog {\n"
+        "    virtual ~Dog() = default;\n"
+        "    virtual int speak() const { return 2; }\n"
+        "};\n"
+        "struct Puppy : Dog {\n"
+        "    int speak() const override { return 3; }\n"
+        "};\n"
+        "template <class T>\n"
+        "int talk(const T& pet) { return pet.speak(); }\n"
+        "int driver() {\n"
+        "    Cat c;\n"
+        "    Dog d;\n"
+        "    Puppy p;\n"
+        "    const Dog& pd = p;\n"
+        "    return talk(c) + talk(d) + talk(pd);\n"
+        "}\n");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "unrelated families template virtual fixture indexes cleanly");
+    const cg::db::SymId talk_id = exact_symbol_id(store, "talk");
+    cg::test::check(r, talk_id != 0, "talk template symbol present");
+    if (talk_id == 0)
+    {
+        return;
+    }
+    int  virt_rows = 0;
+    bool has_cat_row = false;
+    bool has_dog_row = false;
+    for (const db::CallSiteRow& cs : db::all_call_sites(store))
+    {
+        if (cs.caller_id != talk_id || !cs.is_virtual)
+        {
+            continue;
+        }
+        ++virt_rows;
+        if (cs.callee_parent == "Cat" && !cs.callee_key.empty())
+        {
+            has_cat_row = true;
+        }
+        if (cs.callee_parent == "Dog" && !cs.callee_key.empty())
+        {
+            has_dog_row = true;
+        }
+    }
+    cg::test::check(
+        r,
+        virt_rows == 2 && has_cat_row && has_dog_row,
+        std::format(
+            "unrelated families split into two distinct virtual call_site "
+            "rows (rows={}, cat={}, dog={})",
+            virt_rows,
+            has_cat_row,
+            has_dog_row));
+
+    const std::vector<DEdge> vds = dispatch_edges(store);
+    cg::test::check(
+        r,
+        find_edge(vds, "talk", "Cat::speak") != nullptr
+            && find_edge(vds, "talk", "Dog::speak") != nullptr
+            && find_edge(vds, "talk", "Puppy::speak") != nullptr,
+        "dispatch produces edges to Cat::speak, Dog::speak, and "
+        "Puppy::speak");
+
+    const std::set<std::string> all_callees =
+        callee_qualified_names(store, cg::graph::callees(store, talk_id));
+    cg::test::check(
+        r,
+        all_callees.contains("Cat::speak") && all_callees.contains("Dog::speak")
+            && all_callees.contains("Puppy::speak"),
+        "callees(talk) returns Cat::speak, Dog::speak, and Puppy::speak");
+
+    const std::string dog_usr = find_seen_inst_usr(store, talk_id, "talk<Dog>");
+    cg::test::check(r, !dog_usr.empty(), "talk<Dog> seen instance found");
+    if (!dog_usr.empty())
+    {
+        const std::set<std::string> dog_callees = callee_qualified_names(
+            store,
+            cg::graph::callees(
+                store,
+                talk_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                dog_usr));
+        cg::test::check(
+            r,
+            dog_callees.contains("Dog::speak")
+                && dog_callees.contains("Puppy::speak")
+                && !dog_callees.contains("Cat::speak"),
+            "callees(\"talk<Dog>\") returns Dog::speak and Puppy::speak "
+            "without Cat::speak");
+    }
+}
+
+/**
+ * @brief 模板虚调用点在全局变量初始化与函数体调用共存、以及嵌套模板调用
+ *        与直接调用共存时，不完整的动态形参流不得遮蔽其他实例的静态接收
+ *        者分支，两个实例的虚派发边与单实例 callees 均不得丢失。
+ */
+void template_virtual_global_init_and_nested_coexist(R& r)
+{
+    // 1. 全局变量初始化 + 普通函数体调用并存。
+    {
+        db::GraphStore store{":memory:"};
+        const auto     sum = index_inline_cpp(
+            store,
+            "ccg-analysis-tpl-virt-global-coexist",
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int run() const { return 0; }\n"
+            "};\n"
+            "struct ImplA : Base {\n"
+            "    int run() const override { return 1; }\n"
+            "};\n"
+            "struct ImplB : Base {\n"
+            "    int run() const override { return 2; }\n"
+            "};\n"
+            "template <class T>\n"
+            "int call_virt(const T& x) { return x.run(); }\n"
+            "int g_a = call_virt(ImplA{});\n"
+            "int driver() {\n"
+            "    ImplB b;\n"
+            "    return call_virt(b);\n"
+            "}\n");
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "global-init + body coexist fixture indexes cleanly");
+        const cg::db::SymId cv = exact_symbol_id(store, "call_virt");
+        cg::test::check(r, cv != 0, "call_virt symbol present");
+        if (cv != 0)
+        {
+            const std::vector<DEdge> vds = dispatch_edges(store);
+            cg::test::check(
+                r,
+                find_edge(vds, "call_virt", "ImplA::run") != nullptr
+                    && find_edge(vds, "call_virt", "ImplB::run") != nullptr,
+                "global-init + body coexist emits dispatch edges to both "
+                "ImplA::run and ImplB::run");
+            const std::string usr_a =
+                find_seen_inst_usr(store, cv, "call_virt<ImplA>");
+            const std::string usr_b =
+                find_seen_inst_usr(store, cv, "call_virt<ImplB>");
+            const std::set<std::string> all_c =
+                callee_qualified_names(store, cg::graph::callees(store, cv));
+            const std::set<std::string> a_c = callee_qualified_names(
+                store,
+                cg::graph::callees(
+                    store,
+                    cv,
+                    1,
+                    true,
+                    cg::graph::DispatchMode::Precise,
+                    usr_a));
+            const std::set<std::string> b_c = callee_qualified_names(
+                store,
+                cg::graph::callees(
+                    store,
+                    cv,
+                    1,
+                    true,
+                    cg::graph::DispatchMode::Precise,
+                    usr_b));
+            cg::test::check(
+                r,
+                !usr_a.empty() && !usr_b.empty() && all_c.contains("ImplA::run")
+                    && all_c.contains("ImplB::run")
+                    && a_c.contains("ImplA::run") && !a_c.contains("ImplB::run")
+                    && b_c.contains("ImplB::run")
+                    && !b_c.contains("ImplA::run"),
+                "global-init + body coexist: callees on primary and each "
+                "single instance return exact targets");
+        }
+    }
+
+    // 2. 嵌套模板调用 + 直接调用并存。
+    {
+        db::GraphStore store{":memory:"};
+        const auto     sum = index_inline_cpp(
+            store,
+            "ccg-analysis-tpl-virt-nested-coexist",
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int run() const { return 0; }\n"
+            "};\n"
+            "struct ImplA : Base {\n"
+            "    int run() const override { return 1; }\n"
+            "};\n"
+            "struct ImplB : Base {\n"
+            "    int run() const override { return 2; }\n"
+            "};\n"
+            "template <class T>\n"
+            "int call_virt(const T& x) { return x.run(); }\n"
+            "template <class T>\n"
+            "int outer(const T& x) { return call_virt(x); }\n"
+            "int driver() {\n"
+            "    ImplA a;\n"
+            "    ImplB b;\n"
+            "    return outer(a) + call_virt(b);\n"
+            "}\n");
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "nested template + direct coexist fixture indexes cleanly");
+        const cg::db::SymId cv = exact_symbol_id(store, "call_virt");
+        cg::test::check(r, cv != 0, "nested coexist call_virt present");
+        if (cv != 0)
+        {
+            const std::vector<DEdge> vds = dispatch_edges(store);
+            cg::test::check(
+                r,
+                find_edge(vds, "call_virt", "ImplA::run") != nullptr
+                    && find_edge(vds, "call_virt", "ImplB::run") != nullptr,
+                "nested template + direct coexist emits dispatch edges to "
+                "both ImplA::run and ImplB::run");
+            const std::string usr_a =
+                find_seen_inst_usr(store, cv, "call_virt<ImplA>");
+            const std::string usr_b =
+                find_seen_inst_usr(store, cv, "call_virt<ImplB>");
+            const std::set<std::string> a_c = callee_qualified_names(
+                store,
+                cg::graph::callees(
+                    store,
+                    cv,
+                    1,
+                    true,
+                    cg::graph::DispatchMode::Precise,
+                    usr_a));
+            const std::set<std::string> b_c = callee_qualified_names(
+                store,
+                cg::graph::callees(
+                    store,
+                    cv,
+                    1,
+                    true,
+                    cg::graph::DispatchMode::Precise,
+                    usr_b));
+            cg::test::check(
+                r,
+                !usr_a.empty() && !usr_b.empty() && a_c.contains("ImplA::run")
+                    && !a_c.contains("ImplB::run") && b_c.contains("ImplB::run")
+                    && !b_c.contains("ImplA::run"),
+                "nested template + direct coexist: single-instance callees "
+                "return exact targets without dropping ImplA::run");
+        }
+    }
+
+    // 3. 同目标虚方法（Base::run）被两个未覆写中间子类共用：一个经嵌套
+    //    模板传入、一个经直接调用传入，两个分支的候选均不被吞掉。
+    {
+        db::GraphStore store{":memory:"};
+        const auto     sum = index_inline_cpp(
+            store,
+            "ccg-analysis-tpl-virt-same-method-coexist",
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int run() const = 0;\n"
+            "};\n"
+            "struct MidA : Base {};\n"
+            "struct LeafA : MidA {\n"
+            "    int run() const override { return 1; }\n"
+            "};\n"
+            "struct MidB : Base {};\n"
+            "struct LeafB : MidB {\n"
+            "    int run() const override { return 2; }\n"
+            "};\n"
+            "template <class T>\n"
+            "int call_virt(const T& x) { return x.run(); }\n"
+            "template <class T>\n"
+            "int outer(const T& x) { return call_virt(x); }\n"
+            "int driver() {\n"
+            "    LeafA la; LeafB lb;\n"
+            "    const MidA& ma = la; const MidB& mb = lb;\n"
+            "    return outer(ma) + call_virt(mb);\n"
+            "}\n");
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "same-method nested + direct coexist fixture indexes cleanly");
+        const auto site = site_named(store, "call_virt", "run");
+        cg::test::check(
+            r,
+            site.has_value()
+                && site->candidates.find("|LeafA|run|") != std::string::npos
+                && site->candidates.find("|LeafB|run|") != std::string::npos,
+            "same-method coexist preserves both LeafA::run and LeafB::run "
+            "candidates without shadowing");
     }
 }
 
 const cg::test::Registrar reg_overload_arg_dep{
     "analysis.overload.arg_dep",
     &overload_arg_dep_resolution};
+const cg::test::Registrar reg_tpl_virtual_dispatch{
+    "analysis.template_virtual_dispatch_no_static_call",
+    &template_virtual_dispatch_no_static_call};
+const cg::test::Registrar reg_tpl_shared_bfs_consistency{
+    "analysis.template_inst_walk_shared_bfs_consistency",
+    &template_inst_walk_shared_bfs_consistency};
+const cg::test::Registrar reg_tpl_virtual_unrelated_families{
+    "analysis.template_virtual_unrelated_families",
+    &template_virtual_unrelated_families};
+const cg::test::Registrar reg_tpl_virtual_global_nested_coexist{
+    "analysis.template_virtual_global_init_and_nested_coexist",
+    &template_virtual_global_init_and_nested_coexist};
 
 // ------------------------------------------------------------ 件 1-4 -------
 

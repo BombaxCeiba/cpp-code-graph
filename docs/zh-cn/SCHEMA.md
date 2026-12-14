@@ -40,7 +40,7 @@ CREATE TABLE meta (
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 -- Seeded rows:
---   schema_version = <current schema version (21)>  (bumped on incompatible
+--   schema_version = <current schema version (22)>  (bumped on incompatible
 --                                 DDL change OR an extraction change that
 --                                 alters rows for unchanged sources; see
 --                                 section 4)
@@ -179,10 +179,16 @@ CREATE TABLE symbols (
     name_id       INTEGER NOT NULL REFERENCES str(id),   -- unqualified name
     ns_id         INTEGER NOT NULL REFERENCES str(id),   -- full namespace path ''
     sig_hash      INTEGER,          -- signed-64 reinterpretation of xxh3 (64-bit,
-                                    -- seed 0) over the canonical parameter-type
-                                    -- list. NULL for non-function-like kinds.
-                                    -- Overload identity without storing signature
-                                    -- text.
+                                    -- seed 0) over the comma-joined type-skeleton
+                                    -- spellings of the parameters (canonical
+                                    -- structural encoding by
+                                    -- cg::clang::arg_type_skeletons; top-level
+                                    -- const/volatile of function parameters
+                                    -- stripped, so _Bool/bool, an alias and its
+                                    -- underlying type, a declaration and its
+                                    -- definition agree). NULL for non-function-
+                                    -- like kinds. Overload identity without
+                                    -- storing signature text.
     file_id       INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     line          INTEGER NOT NULL, -- 1-based definition location
     col           INTEGER NOT NULL, -- 1-based
@@ -190,8 +196,12 @@ CREATE TABLE symbols (
                                     -- enclosing record for methods/fields/ctors/
                                     -- dtors/nested types; NULL otherwise
     flags         INTEGER NOT NULL DEFAULT 0,  -- bitfield, see §3
-    param_types   TEXT,             -- JSON array of canonical type spellings;
-                                    -- function-like kinds ONLY (resolution tier 1)
+    param_types   TEXT,             -- JSON array of display spellings;
+                                    -- function-like kinds ONLY. Display only:
+                                    -- resolution reads sig_hash, never this
+                                    -- column. Spelling as written in a C++ TU
+                                    -- whenever any C++ TU observes the
+                                    -- declaration (flags 0x800, from_cxx).
     template_params TEXT            -- JSON array; templates ONLY (sparse)
 );
 CREATE INDEX symbols_name   ON symbols(name_id);              -- query tier 1/2
@@ -215,8 +225,9 @@ CREATE TABLE edges (
                  -- line...). Edges are purged/re-extracted by this column.
     site_line    INTEGER NOT NULL,  -- 1-based line of the reference
     attrs        INTEGER NOT NULL DEFAULT 0,   -- bitfield, see §3
-    confidence   REAL NOT NULL DEFAULT 1.0,    -- resolution tier that created
-                 -- the edge: 1.0 exact / 0.7 ns-tail / 0.4 bare-name
+    confidence   REAL NOT NULL DEFAULT 1.0,    -- 静态 calls 边恒为 1.0；
+                 -- virtual_dispatch 边为 1.0 / 0.7 / 0.4 / 0.0；
+                 -- 其余延迟边（如 type_alias）可为 1.0 / 0.7 / 0.4
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -507,8 +518,87 @@ CREATE TABLE symbol_contributions (
 CREATE INDEX symbol_contributions_entry ON symbol_contributions(
     entry_id, sym_id);
 
--- v1 adds nothing else. (No FTS table: search tiers run over str/symbols —
--- measured fine at our scale; FTS5 is a documented LATER addition.)
+-- ---------------------------------------------------- unresolved calls ----
+-- 旁路表（schema v22）：认不出精确目标的调用点，只记调用者符号、站点坐标、
+-- 源码里书写的被调表达式文字、原因四类之一（dependent_uninstantiated /
+-- generic_lambda / target_not_indexed / macro_or_unrecognized）以及是否来自
+-- 模板依赖调用（is_dependent）。不连目标符号、不进 symbol_contributions
+-- 记账。按 site_file_id 随重写集清理重写；与模板实例旁路表联动：有实例证据
+-- 的站点不写入本表，增量中证据由无变有或由有变无时同步定点删除或补回对应
+-- 行；对于 is_dependent = 1 的行，主模板在 template_seen_instances 存在至少
+-- 一条 truncated = 0 记录时原因记为 target_not_indexed，没有任何已走过函数体
+-- 的实例时记为 dependent_uninstantiated，并在增量切换时同步刷新。
+CREATE TABLE unresolved_calls (
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    callee_text  TEXT    NOT NULL,
+    reason       TEXT    NOT NULL,
+    is_dependent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (src_id, site_file_id, site_line, site_col, callee_text)
+) WITHOUT ROWID;
+CREATE INDEX unresolved_calls_file ON unresolved_calls(site_file_id);
+
+-- ------------------------------------------- template instantiation evidence --
+-- 模板实例旁路表三张（schema v22）：模板体里的依赖调用按实例认目标。三张表
+-- 都按贡献条目归属（entry_id 外键级联）：提交段按条目整批替换（先清该条目
+-- 的旧行再插新行），条目退役或文件抹除时随之清空。
+-- template_call_evidence：某个条目见到的每个实例的函数体里，主模板依赖调用
+-- 站点上解析到的精确目标；is_virtual 区分静态调用与交给派发分析的虚调用；
+-- static_receiver_key 在虚调用上记录该实例接收者真实的静态类型记录键；
+-- callee_text 与 unresolved_reason 留着站点原文，证据归零时据此补回
+-- unresolved_calls 行。连边阶段读它：静态目标连精确调用边并记账，虚目标按
+-- 目标虚方法分别同步调用点表里的虚调用点行与静态接收者类型集合。
+CREATE TABLE template_call_evidence (
+    entry_id            INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id              INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id        INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line           INTEGER NOT NULL,
+    site_col            INTEGER NOT NULL,
+    dst_id              INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display        TEXT    NOT NULL DEFAULT '',   -- 实例的可读写法，一实例一样
+    inst_usr            TEXT    NOT NULL DEFAULT '',   -- 实例唯一编号
+    callee_text         TEXT    NOT NULL DEFAULT '',
+    unresolved_reason   TEXT    NOT NULL DEFAULT '',
+    is_virtual          INTEGER NOT NULL DEFAULT 0,
+    static_receiver_key TEXT    NOT NULL DEFAULT '',   -- 虚调用实例接收者的静态记录键
+    PRIMARY KEY (entry_id, src_id, site_file_id, site_line, site_col, dst_id, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_call_evidence_site ON template_call_evidence(
+    src_id, site_file_id, site_line, site_col);
+CREATE INDEX template_call_evidence_dst ON template_call_evidence(dst_id);
+CREATE INDEX template_call_evidence_file ON template_call_evidence(
+    site_file_id);
+-- template_seen_instances：条目见到的实例清单。truncated 标记因单翻译单元走查
+-- 预算用尽而没有走进函数体的实例（查询面的首行提示与单实例过滤读它；被截断
+-- 的实例既不产出证据，也不在分析层落下虚调用点）。
+CREATE TABLE template_seen_instances (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    truncated    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (entry_id, src_id, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_seen_instances_src ON template_seen_instances(src_id);
+-- template_inst_calls：调用者使用项目模板实例的调用点。callers 的实例标注与
+-- 按实例过滤读它。
+CREATE TABLE template_inst_calls (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    caller_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    callee_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    PRIMARY KEY (entry_id, caller_id, callee_id, site_file_id, site_line, site_col, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
 ```
 
 ## 3. 位域字典（成文契约，不是表）
@@ -528,19 +618,37 @@ CREATE INDEX symbol_contributions_entry ON symbol_contributions(
 | 0x100 | is_const（方法 —— 同时也是 `\|c` 这个 unique_key 后缀） |
 | 0x200 | external_body（符号体位于被索引根之外） |
 | 0x400 | is_final（record —— C++ 的 final，证据是 CXXFinalAttr 子游标） |
+| 0x800 | from_cxx（库里该行的显示拼写来自 C++ 翻译单元；增量批里只有 C 发射者时不覆写 `param_types` 与该位） |
 
 `edges.attrs` 对 `extends`：位 0-1 为访问级别（0 public、1 protected、
 2 private），位 2 为 is_virtual。对 `calls`：位 0-2 为派发方式
-（0 直接调用、1 成员调用、2 疑似虚派发），位 3（被运算符过滤器排除的
-标记）永远不会写入存储。对 `specializes`（若该探针落地）：位 0-3 存
+（0 直接调用、1 成员调用、2 疑似虚派发），位 3（`0x08`）标示包含普通
+非依赖调用来源，位 4（`0x10`）标示包含模板实例证据来源；同一行上普通
+调用与模板依赖调用指向同一目标时两位按位或保留，增量定点清理与单实例
+查询过滤据此避免误删或误滤普通调用边。对 `specializes`（若该探针落地）：位 0-3 存
 模板实参个数。对 `uses`：位 0-2 存产生这条边的声明点类别（0 字段、
 1 形参、2 返回、3 局部变量、4 变量）；当同一行上一个参数与返回类型
 引用同一个 record 时，该站点折叠（occurrences 计重复次数），attrs
 按遍历顺序保留第一个类别（先是返回，再是形参，最后是局部变量）。
 
+同一站点行被多次观察时的属性位合并规则（`cg::db::merge_edge_attrs`）：
+只有调用边把“普通调用来源”（`0x08`）与“模板实例证据来源”（`0x10`）两个
+位按位或进已有值，调用边的其余位与其他边类型一律保持先写者胜；站点内
+去重账本、边行冲突更新与定点插边三处同一条规则，关波与开波两种建库方式
+因此落出同一行值。
+
+`call_sites` 里由模板实例产出的虚调用点：一个模板调用点被多个实参类型
+实例化成不同虚方法时，按 `(caller_id, file_id, line, col, callee_key)`
+各自独立成行（每行各自保有该目标虚方法的 `callee_id`、`callee_name`、
+`callee_ns`、`callee_parent`、`callee_sig`、`callee_const`、`method_id`、
+`method_key`，与实例入库先后次序无关）。只有命中同一目标虚方法的多个
+实例会在该行合并 `receiver_static` 静态接收者类型集合；实例新增、缩减
+或归零时，按目标虚方法分别重算存活行的静态接收者类型集合，或删除失去
+全部实例支撑的对应行。
+
 ## 4. 版本管理与迁移
 
-当前版本：**21**。每次打开都会检查 `meta.schema_version`。
+当前版本：**22**。每次打开都会检查 `meta.schema_version`。
 
 - **项目尚未发布期间不维护任何跨版本迁移。** 全新数据库一步以当前
   版本创建；`schema_version` 不匹配的既有数据库——无论偏旧、偏新还是
@@ -611,7 +719,8 @@ CREATE INDEX symbol_contributions_entry ON symbol_contributions(
 （因此 `sym_id` 与串行运行一致），列负载 = 最后一次产出（与预编译
 upsert 的最后一次刷新一致）。阶段 B 按
 `(src,dst,type,site_file,site_line)` 折叠：`occurrences` 求和，
-`attrs`/`confidence` 先写者胜（与上面 INSERT-DO-NOTHING +
+`attrs` 只在调用边上把两个来源位按位或进去、其余保持先写者胜，
+`confidence` 先写者胜（与上面 INSERT-DO-NOTHING +
 `occurrences = occurrences + ?` 的形态一致）。只有折叠后的行才碰
 SQLite；在参考语料上实测，符号语句减少约 17.6 倍，边语句减少约
 7.2 倍。
@@ -644,8 +753,8 @@ SQLite；在参考语料上实测，符号语句减少约 17.6 倍，边语句�
 被内联（INLINED）的内容（从不驻留 —— 逐列说明理由）：
 
 - `sig_hash`：一个 64 位整数取代每个函数类符号上的签名文本（约 13k ×
-  约 45 B 的参数文本 → 各 8 B；完整的 `param_types` JSON 只在解析需要
-  的地方保留，约 13k × 约 30 B）。
+  约 45 B 的参数文本 → 各 8 B；完整的 `param_types` JSON 只用于展示
+  （解析不读它），约 13k × 约 30 B）。
 - `line`/`col`/`flags`/`attrs`/`occurrences`/`confidence`：定长整数；
   对整数做驻留毫无意义。
 - `content_hash`：按构造方式天然每文件唯一 —— 驻留只会为每个文件多加

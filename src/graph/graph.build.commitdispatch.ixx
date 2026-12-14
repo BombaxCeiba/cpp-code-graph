@@ -28,6 +28,50 @@ export namespace cg::graph
 
     protected:
         /**
+         * @brief 删除归零的符号行，并处理这次删除级联清掉的模板证据：证据行随
+         *        目标符号一并消失，起点仍存活而就此失去全部证据的站点补回未解析
+         *        调用行（原因按主模板是否仍有已走过函数体的实例判定）。
+         *
+         * @internal 与抹除不可达文件时的清理同构，只是受影响的站点按被删的目标
+         *           符号反查，站点文件本身没有改动。
+         */
+        void erase_dead_symbols_and_restore_unresolved_(
+            const std::vector<cg::db::SymId>& dead,
+            IndexSummary&                     sum)
+        {
+            const auto cascaded =
+                store_.template_evidence_fallbacks_of_dsts(dead);
+            const std::vector<cg::db::TemplateCallSite> sites =
+                cg::db::sorted_template_sites_of(cascaded);
+            const auto before_virt =
+                store_.template_virtual_receivers_of_sites(sites);
+            store_.erase_symbols(dead);
+            if (sites.empty())
+            {
+                return;
+            }
+            const auto after_virt =
+                store_.template_virtual_receivers_of_sites(sites);
+            const auto still_present =
+                store_.template_evidence_present_sites(sites);
+            for (const cg::db::TemplateCallSite& site : sites)
+            {
+                if (sync_virtual_call_site_(
+                        site,
+                        virt_receivers_of_(before_virt, site),
+                        virt_receivers_of_(after_virt, site)))
+                {
+                    tpl_ev_sync_.dirty_dispatch_files.insert(site.site_file_id);
+                }
+                if (!still_present.contains(site)
+                    && store_.symbol_exists(site.src_id))
+                {
+                    restore_unresolved_call_if_known_(site, cascaded, sum);
+                }
+            }
+        }
+
+        /**
          * @brief 贡献差集撤票/续票 + 归零删行（schema v18）。
          *
          * @internal 位置纪律：边发射（名字面投票）与抹除清扫都已完成、
@@ -128,7 +172,7 @@ export namespace cg::graph
                             }
                         }
                     }
-                    store_.erase_symbols(zeroed);
+                    erase_dead_symbols_and_restore_unresolved_(zeroed, st.sum);
                     if (cg::util::cstd::get_env("CCG_DEBUG_PURGE").has_value())
                     {
                         try
@@ -227,6 +271,15 @@ export namespace cg::graph
                         st.path_of,
                         dirty_paths);
                 }
+                for (const cg::db::FileId f : tpl_ev_sync_.dirty_dispatch_files)
+                {
+                    detail::mark_dispatch_dirty(
+                        store_,
+                        f,
+                        st.path_of,
+                        dirty_paths);
+                }
+                tpl_ev_sync_.dirty_dispatch_files.clear();
                 for (const std::string& p : erased_paths)
                 {
                     dirty_paths.insert(p);
@@ -275,6 +328,18 @@ export namespace cg::graph
             }
             else if (opt_.dispatch)
             {
+                std::unordered_set<cg::db::FileId>        merged_dirty;
+                const std::unordered_set<cg::db::FileId>* dispatch_dirty =
+                    &dirty_fids;
+                if (!tpl_ev_sync_.dirty_dispatch_files.empty())
+                {
+                    merged_dirty = dirty_fids;
+                    merged_dirty.insert(
+                        tpl_ev_sync_.dirty_dispatch_files.begin(),
+                        tpl_ev_sync_.dirty_dispatch_files.end());
+                    tpl_ev_sync_.dirty_dispatch_files.clear();
+                    dispatch_dirty = &merged_dirty;
+                }
                 commit_out = detail::dispatch_commit(
                     {.store = &store_,
                      .roots = &opt_.roots,
@@ -285,7 +350,7 @@ export namespace cg::graph
                      .row_by_path = &st.row_by_path,
                      .fold_row = &st.fold_row,
                      .beat = &beat,
-                     .dirty_files = &dirty_fids,
+                     .dirty_files = dispatch_dirty,
                      .prev_slots = &incr_.incr_prev_slots_,
                      .prev_callees = &incr_.incr_prev_callees_,
                      .doomed_keys = &incr_.incr_doomed_keys_,

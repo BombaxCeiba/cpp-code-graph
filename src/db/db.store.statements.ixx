@@ -66,10 +66,9 @@ namespace cg::db::store_detail
         SYM_REFRESH_KEEP_PARAMS, // update symbols set ...（保留
                                  // param_types）where sym_id = ?
         EDGE_INSERT,             // insert edges(...)，冲突 do nothing
-        EDGE_BY_KEY,             // select edge_id from edges where site key = ?
-        EDGE_BUMP,      // update edges set occurrences = occurrences + ? where
-                        // edge_id =
-                        // ?
+        EDGE_BY_KEY,    // select edge_id, attrs from edges where site key = ?
+        EDGE_BUMP,      // update edges set occurrences += ?, attrs = ? where
+                        // edge_id = ?
         INCLUDE_INSERT, // insert includes(...)，冲突 do nothing
         IMPORT_INSERT,  // insert imports(...)，冲突 do nothing
         DEL_EDGES_SITE, // delete from edges where site_file_id = ?
@@ -100,34 +99,38 @@ namespace cg::db::store_detail
         HINT_INSERT,      // insert type_hints，冲突 do nothing
         HINT_DELETE_FILE, // delete from type_hints where file_id = ?
         SITE_INSERT,      // insert call_sites，冲突 do nothing
-        SITE_BY_KEY,      // select site_id from call_sites where 唯一键
-        SITE_DELETE_FILE, // delete from call_sites where file_id = ?
-        SITE_REFRESH,     // update call_sites 解析结果列 where site_id
-        EDGE_DELETE_TYPE, // delete from edges where type_id = ?
+        SITE_BY_KEY, // select site_id, receiver_static, receiver_types from
+                     // call_sites where 唯一键
+        SITE_DELETE_FILE,    // delete from call_sites where file_id = ?
+        SITE_REFRESH,        // update call_sites 解析结果列 where site_id
+        SITE_UPDATE_STATIC,  // update call_sites 静态与接收者类型集合 where
+                             // site_id
+        EDGE_DELETE_TYPE,    // delete from edges where type_id = ?
         EDGE_DELETE_VD_FILE, // delete from edges where type_id=7 and
                              // site_file_id=?
         EDGE_DELETE_VD_SITE, // delete from edges where type_id=7 and
                              // (src,site_file,site_line)=?
-        SLOT_INSERT,         // insert analysis_slots（类型集绑定字节
-                             // 块），冲突 do nothing
-        SLOT_UPDATE,         // update analysis_slots 全列 where
-                             // (owner_key_id, var_id)
-        SLOT_SELECT_ALL,     // select * from analysis_slots，确定序
-        SLOT_DELETE_ALL,     // delete from analysis_slots
-        SLOT_DELETE_KEY,     // delete from analysis_slots where
-                             // (owner_key_id, var_id) = ?
-        PTW_INSERT,          // insert passthrough_wrappers，冲突 do nothing
-        PTW_SELECT_ALL,      // select * from passthrough_wrappers，确定序
-        EPA_INSERT,          // insert external_param_args，冲突 do nothing
-        EPA_SELECT_ALL,      // select * from external_param_args，确定序
-        EVI_INSERT,          // insert external_invokes，冲突 do nothing
-        EVI_SELECT_ALL,      // select * from external_invokes，确定序
-        EDGES_FROM_AGG,      // select dst,type,sum,min,max,max where src group
-                             // by
-        EDGES_TO_AGG,  // select src,type,sum,min,max,max where dst group by
-        EDGES_OF_OUT,  // select * from edges where src = ? and type = ?
-        EDGES_OF_IN,   // select * from edges where dst = ? and type = ?
-        DEL_SYM_BY_ID, // delete from symbols where sym_id = ?
+        EDGE_DELETE_EXACT, // delete from edges where (src,dst,type,file,line)=?
+        SLOT_INSERT,       // insert analysis_slots（类型集绑定字节
+                           // 块），冲突 do nothing
+        SLOT_UPDATE,       // update analysis_slots 全列 where
+                           // (owner_key_id, var_id)
+        SLOT_SELECT_ALL,   // select * from analysis_slots，确定序
+        SLOT_DELETE_ALL,   // delete from analysis_slots
+        SLOT_DELETE_KEY,   // delete from analysis_slots where
+                           // (owner_key_id, var_id) = ?
+        PTW_INSERT,        // insert passthrough_wrappers，冲突 do nothing
+        PTW_SELECT_ALL,    // select * from passthrough_wrappers，确定序
+        EPA_INSERT,        // insert external_param_args，冲突 do nothing
+        EPA_SELECT_ALL,    // select * from external_param_args，确定序
+        EVI_INSERT,        // insert external_invokes，冲突 do nothing
+        EVI_SELECT_ALL,    // select * from external_invokes，确定序
+        EDGES_FROM_AGG,    // select dst,type,sum,min,max,max where src group
+                           // by
+        EDGES_TO_AGG,      // select src,type,sum,min,max,max where dst group by
+        EDGES_OF_OUT,      // select * from edges where src = ? and type = ?
+        EDGES_OF_IN,       // select * from edges where dst = ? and type = ?
+        DEL_SYM_BY_ID,     // delete from symbols where sym_id = ?
         CONTRIB_ENTRY_INSERT, // insert contrib_entries，冲突 do nothing
         CONTRIB_ENTRY_OF_KEY, // select entry_id from contrib_entries
                               // where (file_id, cmd_digest) = ?
@@ -298,15 +301,19 @@ namespace cg::db::store_detail
                         e.siteFileId,
                         e.siteLine)
                     .do_nothing()),
-            db.prepare(select(e.edgeId).from(e).where(
-                e.srcId == parameter(e.srcId) and e.dstId == parameter(e.dstId)
-                and e.typeId == parameter(e.typeId)
-                and e.siteFileId == parameter(e.siteFileId)
-                and e.siteLine == parameter(e.siteLine))),
+            db.prepare(select(e.edgeId, e.attrs)
+                           .from(e)
+                           .where(
+                               e.srcId == parameter(e.srcId)
+                               and e.dstId == parameter(e.dstId)
+                               and e.typeId == parameter(e.typeId)
+                               and e.siteFileId == parameter(e.siteFileId)
+                               and e.siteLine == parameter(e.siteLine))),
             db.prepare(update(e)
                            .set(
                                e.occurrences =
-                                   e.occurrences + parameter(e.occurrences))
+                                   e.occurrences + parameter(e.occurrences),
+                               e.attrs = parameter(e.attrs))
                            .where(e.edgeId == parameter(e.edgeId))),
             db.prepare(
                 sqlpp::sqlite3::insert_into(inc)
@@ -526,14 +533,16 @@ namespace cg::db::store_detail
                         cs.isVirtual,
                         cs.indirect)
                     .do_nothing()),
-            db.prepare(select(cs.siteId).from(cs).where(
-                cs.callerId == parameter(cs.callerId)
-                and cs.fileId == parameter(cs.fileId)
-                and cs.line == parameter(cs.line)
-                and cs.col == parameter(cs.col)
-                and cs.calleeKey == parameter(cs.calleeKey)
-                and cs.isVirtual == parameter(cs.isVirtual)
-                and cs.indirect == parameter(cs.indirect))),
+            db.prepare(select(cs.siteId, cs.receiverStatic, cs.receiverTypes)
+                           .from(cs)
+                           .where(
+                               cs.callerId == parameter(cs.callerId)
+                               and cs.fileId == parameter(cs.fileId)
+                               and cs.line == parameter(cs.line)
+                               and cs.col == parameter(cs.col)
+                               and cs.calleeKey == parameter(cs.calleeKey)
+                               and cs.isVirtual == parameter(cs.isVirtual)
+                               and cs.indirect == parameter(cs.indirect))),
             db.prepare(
                 delete_from(cs).where(cs.fileId == parameter(cs.fileId))),
             db.prepare(update(cs)
@@ -549,6 +558,11 @@ namespace cg::db::store_detail
                                cs.candidates = parameter(cs.candidates),
                                cs.fallbackReason = parameter(cs.fallbackReason))
                            .where(cs.siteId == parameter(cs.siteId))),
+            db.prepare(update(cs)
+                           .set(
+                               cs.receiverStatic = parameter(cs.receiverStatic),
+                               cs.receiverTypes = parameter(cs.receiverTypes))
+                           .where(cs.siteId == parameter(cs.siteId))),
             db.prepare(delete_from(e).where(e.typeId == parameter(e.typeId))),
             db.prepare(delete_from(e).where(
                 e.typeId == parameter(e.typeId)
@@ -556,6 +570,11 @@ namespace cg::db::store_detail
             db.prepare(delete_from(e).where(
                 e.typeId == parameter(e.typeId)
                 and e.srcId == parameter(e.srcId)
+                and e.siteFileId == parameter(e.siteFileId)
+                and e.siteLine == parameter(e.siteLine))),
+            db.prepare(delete_from(e).where(
+                e.srcId == parameter(e.srcId) and e.dstId == parameter(e.dstId)
+                and e.typeId == parameter(e.typeId)
                 and e.siteFileId == parameter(e.siteFileId)
                 and e.siteLine == parameter(e.siteLine))));
     }

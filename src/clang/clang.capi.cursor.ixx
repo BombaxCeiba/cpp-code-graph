@@ -74,6 +74,21 @@ export namespace cg::clang
         return is_record_kind(k) || k == CXCursor_EnumDecl;
     }
 
+    /**
+     * @brief 游标种类是否为嵌套可调用声明（普通函数、成员函数、构造、析构与
+     *        函数模板）。
+     *
+     * @internal 抽取层与分析层遍历模板实例体时据此截断嵌套局部类方法等独立
+     *           函数体，防止内层调用被错误归属到外层主模板。
+     */
+    [[nodiscard]]
+    inline auto is_callable_decl_kind(CXCursorKind k) noexcept -> bool
+    {
+        return k == CXCursor_FunctionDecl || k == CXCursor_CXXMethod
+               || k == CXCursor_Constructor || k == CXCursor_Destructor
+               || k == CXCursor_FunctionTemplate;
+    }
+
     [[nodiscard]]
     auto spelling(const CXCursor& c) -> std::string
     {
@@ -187,6 +202,21 @@ export namespace cg::clang
             }
         }
         return true;
+    }
+
+    /**
+     * @brief 空游标判定：C API 的 null 与值初始化的空游标都视为空。
+     *
+     * @internal `clang_Cursor_isNull` 只把 `CXCursor_NoDeclFound(71)` 当作
+     * null；值初始化的 `CXCursor{}` 其 `kind == 0`（不是任何有效游标
+     * 种类），此前会被误判为非空，导致 analysis.collect 的
+     * `referenced_callable` 对 VarDecl/FieldDecl 返回的空游标被当成真实
+     * 声明。kind==0 在 libclang 中永远不是有效游标，两个约定一起接受。
+     */
+    [[nodiscard]]
+    auto is_null(const CXCursor& c) noexcept -> bool
+    {
+        return c.kind == 0 || detail::api().clang_Cursor_isNull(c) != 0;
     }
 
     /**
@@ -665,6 +695,527 @@ export namespace cg::clang
         return std::string{data + begin_off, end - begin_off};
     }
 
+    /** @brief 从调用表达式直读出的被调方源文字与宏展开标记。 */
+    struct CalleeExprText
+    {
+        std::string text;
+        bool        from_macro = false;
+    };
+
+    namespace detail
+    {
+        inline constexpr unsigned    max_callee_expr_span = 256;
+        inline constexpr std::size_t max_callee_text_len = 128;
+
+        struct FileSpan
+        {
+            CXFile   file = nullptr;
+            unsigned begin = 0;
+            unsigned end = 0;
+            bool     from_macro = false;
+        };
+
+        struct FirstChildState
+        {
+            CXCursor child{};
+            bool     found = false;
+        };
+
+        auto take_first_child(
+            CXCursor cursor,
+            CXCursor /*parent*/,
+            CXClientData data) -> CXChildVisitResult
+        {
+            auto* state = static_cast<FirstChildState*>(data);
+            state->child = cursor;
+            state->found = true;
+            return CXChildVisit_Break;
+        }
+
+        /** @brief 在宏展开被调表达式的子节点中提取重载/模板/成员引用游标。 */
+        auto take_macro_callee_child(
+            CXCursor cursor,
+            CXCursor /*parent*/,
+            CXClientData data) -> CXChildVisitResult
+        {
+            const CXCursorKind k = api().clang_getCursorKind(cursor);
+            if (k == CXCursor_OverloadedDeclRef || k == CXCursor_TemplateRef
+                || k == CXCursor_MemberRef)
+            {
+                auto* state = static_cast<FirstChildState*>(data);
+                state->child = cursor;
+                state->found = true;
+                return CXChildVisit_Break;
+            }
+            return CXChildVisit_Continue;
+        }
+
+        [[nodiscard]]
+        auto file_span_of(const CXSourceRange& range) -> FileSpan
+        {
+            FileSpan               out;
+            CXFile                 ef = nullptr;
+            CXFile                 sbf = nullptr;
+            CXFile                 sef = nullptr;
+            CXFile                 xbf = nullptr;
+            CXFile                 xef = nullptr;
+            unsigned               sb = 0;
+            unsigned               se = 0;
+            unsigned               xb = 0;
+            unsigned               xe = 0;
+            const CXSourceLocation start = api().clang_getRangeStart(range);
+            const CXSourceLocation finish = api().clang_getRangeEnd(range);
+            api().clang_getFileLocation(
+                start,
+                &out.file,
+                nullptr,
+                nullptr,
+                &out.begin);
+            api()
+                .clang_getFileLocation(finish, &ef, nullptr, nullptr, &out.end);
+            api().clang_getSpellingLocation(start, &sbf, nullptr, nullptr, &sb);
+            api()
+                .clang_getSpellingLocation(finish, &sef, nullptr, nullptr, &se);
+            api()
+                .clang_getExpansionLocation(start, &xbf, nullptr, nullptr, &xb);
+            api().clang_getExpansionLocation(
+                finish,
+                &xef,
+                nullptr,
+                nullptr,
+                &xe);
+            if (out.file == nullptr || ef != out.file || out.end < out.begin)
+            {
+                out.from_macro =
+                    out.file != nullptr
+                    && (ef != out.file || sbf != out.file || xbf != out.file);
+                out.file = nullptr;
+                return out;
+            }
+            out.from_macro = sbf != out.file || sef != out.file
+                             || sb != out.begin || se != out.end
+                             || xbf != out.file || xef != out.file
+                             || xb != out.begin || xe != out.end;
+            return out;
+        }
+
+        [[nodiscard]]
+        constexpr auto callee_ident_char(char ch) noexcept -> bool
+        {
+            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                   || (ch >= '0' && ch <= '9') || ch == '_';
+        }
+
+        [[nodiscard]]
+        constexpr auto callee_ws_char(char ch) noexcept -> bool
+        {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+        }
+
+        /** @brief 跳过缓冲中 pos 起的空白与注释，返回首个代码字节下标。 */
+        [[nodiscard]]
+        auto skip_ws_and_comments(
+            std::string_view buf,
+            std::size_t      pos,
+            std::size_t      limit) -> std::size_t
+        {
+            while (pos < limit)
+            {
+                if (callee_ws_char(buf[pos]))
+                {
+                    ++pos;
+                    continue;
+                }
+                if (pos + 1 < limit && buf[pos] == '/' && buf[pos + 1] == '/')
+                {
+                    pos += 2;
+                    while (pos < limit && buf[pos] != '\n')
+                    {
+                        ++pos;
+                    }
+                    continue;
+                }
+                if (pos + 1 < limit && buf[pos] == '/' && buf[pos + 1] == '*')
+                {
+                    pos += 2;
+                    while (pos + 1 < limit
+                           && !(buf[pos] == '*' && buf[pos + 1] == '/'))
+                    {
+                        ++pos;
+                    }
+                    pos = pos + 1 < limit ? pos + 2 : limit;
+                    continue;
+                }
+                break;
+            }
+            return pos;
+        }
+
+        /** @brief 在给定区间内找第一个尖括号深度为零的 '(' 或 '{'。 */
+        [[nodiscard]]
+        auto find_call_opener(
+            std::string_view buf,
+            std::size_t      begin,
+            std::size_t      limit) -> std::optional<std::size_t>
+        {
+            int         angle = 0;
+            std::size_t i = begin;
+            while (i < limit)
+            {
+                const std::size_t next = skip_ws_and_comments(buf, i, limit);
+                if (next != i)
+                {
+                    i = next;
+                    continue;
+                }
+                const char ch = buf[i];
+                if (ch == '"' || ch == '\'')
+                {
+                    const char q = ch;
+                    ++i;
+                    while (i < limit && buf[i] != q)
+                    {
+                        i += buf[i] == '\\' ? 2 : 1;
+                    }
+                    if (i < limit)
+                    {
+                        ++i;
+                    }
+                    continue;
+                }
+                if (ch == '<')
+                {
+                    ++angle;
+                }
+                else if (ch == '>' && angle > 0)
+                {
+                    --angle;
+                }
+                else if (angle == 0 && (ch == '(' || ch == '{'))
+                {
+                    return i;
+                }
+                ++i;
+            }
+            return std::nullopt;
+        }
+
+        /** @brief 折叠换行与连续空白为单空格并限长。 */
+        [[nodiscard]]
+        auto collapse_callee_text(std::string_view raw) -> std::string
+        {
+            std::string out;
+            out.reserve(std::min(raw.size(), max_callee_text_len));
+            bool pending_space = false;
+            for (const char ch : raw)
+            {
+                if (callee_ws_char(ch))
+                {
+                    if (!out.empty())
+                    {
+                        pending_space = true;
+                    }
+                    continue;
+                }
+                if (pending_space)
+                {
+                    if (out.size() >= max_callee_text_len)
+                    {
+                        break;
+                    }
+                    out.push_back(' ');
+                    pending_space = false;
+                }
+                if (out.size() >= max_callee_text_len)
+                {
+                    break;
+                }
+                out.push_back(ch);
+            }
+            while (!out.empty() && out.back() == ' ')
+            {
+                out.pop_back();
+            }
+            return out;
+        }
+
+        /** @brief 被调方文字是否指向运算符调用或显式转型、内建基础类型转型。
+         */
+        [[nodiscard]]
+        auto is_non_call_callee_text(std::string_view text) -> bool
+        {
+            if (text.empty())
+            {
+                return true;
+            }
+            constexpr std::string_view casts[] = {
+                "static_cast",
+                "dynamic_cast",
+                "const_cast",
+                "reinterpret_cast"};
+            for (const std::string_view kw : casts)
+            {
+                if (text.starts_with(kw)
+                    && (text.size() == kw.size()
+                        || !callee_ident_char(text[kw.size()])))
+                {
+                    return true;
+                }
+            }
+            for (std::size_t pos = text.find("operator");
+                 pos != std::string_view::npos;
+                 pos = text.find("operator", pos + 8))
+            {
+                const bool left_ok =
+                    pos == 0 || !callee_ident_char(text[pos - 1]);
+                const bool right_ok =
+                    pos + 8 == text.size() || !callee_ident_char(text[pos + 8]);
+                if (left_ok && right_ok)
+                {
+                    return true;
+                }
+            }
+            constexpr std::string_view builtins[] = {
+                "void",
+                "bool",
+                "char",
+                "wchar_t",
+                "char8_t",
+                "char16_t",
+                "char32_t",
+                "short",
+                "int",
+                "long",
+                "float",
+                "double",
+                "signed",
+                "unsigned"};
+            bool        any_word = false;
+            bool        all_builtin = true;
+            std::size_t pos = 0;
+            while (pos < text.size())
+            {
+                while (pos < text.size() && text[pos] == ' ')
+                {
+                    ++pos;
+                }
+                if (pos >= text.size())
+                {
+                    break;
+                }
+                const std::size_t start = pos;
+                while (pos < text.size() && text[pos] != ' ')
+                {
+                    ++pos;
+                }
+                any_word = true;
+                const std::string_view word = text.substr(start, pos - start);
+                bool                   hit = false;
+                for (const std::string_view b : builtins)
+                {
+                    if (word == b)
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit)
+                {
+                    all_builtin = false;
+                    break;
+                }
+            }
+            return any_word && all_builtin;
+        }
+    } // namespace detail
+
+    /**
+     * @brief 游标拼写是否为运算符名（以 "operator" 开头且后接串尾或非标识符
+     *        字符，避免误把 operator_run、operators 等普通函数名当成运算符）。
+     */
+    [[nodiscard]]
+    auto is_operator_spelling(std::string_view name) noexcept -> bool
+    {
+        return name.starts_with("operator")
+               && (name.size() == 8 || !detail::callee_ident_char(name[8]));
+    }
+
+    /**
+     * @brief 被调名字是否属于不建调用边的名字：运算符与实现内部前缀。
+     *
+     * @internal 抽取层与分析层发现模板实例时共用，两层才会跳过同一批调用。
+     */
+    [[nodiscard]]
+    auto is_ignored_callee_name(std::string_view name) noexcept -> bool
+    {
+        return is_operator_spelling(name) || name.starts_with("_M_")
+               || name.starts_with("__") || name.starts_with("_X");
+    }
+
+    /** @brief 取游标的第一个直接子游标；无子游标时返回空游标。 */
+    [[nodiscard]]
+    auto first_direct_child(const CXCursor& cur) -> CXCursor
+    {
+        detail::FirstChildState state;
+        detail::api().clang_visitChildren(
+            cur,
+            detail::take_first_child,
+            &state);
+        return state.found ? state.child : CXCursor{};
+    }
+
+    /**
+     * @brief 从文件内存缓冲直读调用表达式的被调方源文字（零分词）。
+     *
+     * @param call_expr 调用表达式游标（非 CallExpr、运算符调用或非调用语法
+     *                  表达式返回空）。
+     * @return 被调方源文字与是否经宏展开；跨度超上限或非调用形态返回空。
+     *
+     * @internal 与 specifier_prefix_text 复用同一文件缓冲直读纪律，绝不调用
+     *           clang_tokenize（同文件多次分词为平方级开销）。优先取首个非类
+     *           型前缀子游标的源范围，并校验紧随其后是 '(' 或 '{' 以排除依赖
+     *           运算符表达式；函数式构造形态（如 std::string(k)）首个子游标是
+     *           命名空间或类型引用，改为在调用起点到首个深度零 '(' 或 '{' 间
+     *           直切。宏展开无法直切时退回游标拼写。
+     */
+    [[nodiscard]]
+    auto callee_expr_text(const CXCursor& call_expr)
+        -> std::optional<CalleeExprText>
+    {
+        if (kind(call_expr) != CXCursor_CallExpr)
+        {
+            return std::nullopt;
+        }
+        const std::string call_sp = spelling(call_expr);
+        if (is_operator_spelling(call_sp))
+        {
+            return std::nullopt;
+        }
+        const CXTranslationUnit tu =
+            detail::api().clang_Cursor_getTranslationUnit(call_expr);
+        if (tu == nullptr)
+        {
+            return std::nullopt;
+        }
+
+        const CXCursor first_child = first_direct_child(call_expr);
+
+        const detail::FileSpan call_span = detail::file_span_of(
+            detail::api().clang_getCursorExtent(call_expr));
+        bool        from_macro = call_span.from_macro;
+        std::string raw_text;
+
+        if (call_span.file != nullptr && !call_span.from_macro)
+        {
+            std::size_t buf_size = 0;
+            const char* data = detail::api().clang_getFileContents(
+                tu,
+                call_span.file,
+                &buf_size);
+            if (data != nullptr && call_span.begin < buf_size
+                && call_span.end <= buf_size)
+            {
+                const std::string_view buf{data, buf_size};
+                bool                   matched_child = false;
+                if (!is_null(first_child))
+                {
+                    const CXCursorKind ck = kind(first_child);
+                    const bool type_prefix = ck == CXCursor_NamespaceRef
+                                             || ck == CXCursor_TypeRef
+                                             || ck == CXCursor_TemplateRef;
+                    const detail::FileSpan child_span = detail::file_span_of(
+                        detail::api().clang_getCursorExtent(first_child));
+                    if (child_span.from_macro)
+                    {
+                        from_macro = true;
+                    }
+                    else if (
+                        !type_prefix && child_span.file == call_span.file
+                        && child_span.begin == call_span.begin
+                        && child_span.end > child_span.begin
+                        && child_span.end <= call_span.end)
+                    {
+                        if (child_span.end - child_span.begin
+                            <= detail::max_callee_expr_span)
+                        {
+                            const std::size_t after =
+                                detail::skip_ws_and_comments(
+                                    buf,
+                                    child_span.end,
+                                    call_span.end);
+                            if (after < call_span.end
+                                && (buf[after] == '(' || buf[after] == '{'))
+                            {
+                                raw_text.assign(buf.substr(
+                                    child_span.begin,
+                                    child_span.end - child_span.begin));
+                                matched_child = true;
+                            }
+                            else
+                            {
+                                return std::nullopt;
+                            }
+                        }
+                        else
+                        {
+                            return std::nullopt;
+                        }
+                    }
+                }
+                if (!matched_child && !from_macro)
+                {
+                    const std::size_t scan_limit = std::min<std::size_t>(
+                        call_span.end,
+                        static_cast<std::size_t>(call_span.begin)
+                            + detail::max_callee_expr_span);
+                    if (const auto opener = detail::find_call_opener(
+                            buf,
+                            call_span.begin,
+                            scan_limit);
+                        opener.has_value() && *opener > call_span.begin)
+                    {
+                        raw_text.assign(buf.substr(
+                            call_span.begin,
+                            *opener - call_span.begin));
+                    }
+                    else
+                    {
+                        return std::nullopt;
+                    }
+                }
+            }
+        }
+
+        if (raw_text.empty() && from_macro)
+        {
+            raw_text = call_sp;
+            if (raw_text.empty() && !is_null(first_child))
+            {
+                raw_text = spelling(first_child);
+                if (raw_text.empty())
+                {
+                    detail::FirstChildState ref_child;
+                    detail::api().clang_visitChildren(
+                        first_child,
+                        detail::take_macro_callee_child,
+                        &ref_child);
+                    if (ref_child.found)
+                    {
+                        raw_text = spelling(ref_child.child);
+                    }
+                }
+            }
+        }
+        std::string collapsed = detail::collapse_callee_text(raw_text);
+        if (detail::is_non_call_callee_text(collapsed))
+        {
+            return std::nullopt;
+        }
+        return CalleeExprText{
+            .text = std::move(collapsed),
+            .from_macro = from_macro};
+    }
+
     [[nodiscard]]
     auto semantic_parent(const CXCursor& c) noexcept -> CXCursor
     {
@@ -710,18 +1261,57 @@ export namespace cg::clang
     }
 
     /**
-     * @brief 空游标判定：C API 的 null 与值初始化的空游标都视为空。
+     * @brief 解析游标对应的定义游标；若自身已是定义则原样返回，否则查找
+     *        definition_of；若仍为空或非定义则返回空游标。
      *
-     * @internal `clang_Cursor_isNull` 只把 `CXCursor_NoDeclFound(71)` 当作
-     * null；值初始化的 `CXCursor{}` 其 `kind == 0`（不是任何有效游标
-     * 种类），此前会被误判为非空，导致 analysis.collect 的
-     * `referenced_callable` 对 VarDecl/FieldDecl 返回的空游标被当成真实
-     * 声明。kind==0 在 libclang 中永远不是有效游标，两个约定一起接受。
+     * @param c 待解析的声明或引用游标。
+     * @return 有效的定义游标；找不到定义时返回值初始化的空游标。
      */
     [[nodiscard]]
-    auto is_null(const CXCursor& c) noexcept -> bool
+    inline auto resolve_definition(const CXCursor& c) noexcept -> CXCursor
     {
-        return c.kind == 0 || detail::api().clang_Cursor_isNull(c) != 0;
+        if (is_null(c))
+        {
+            return {};
+        }
+        const CXCursor def = is_definition(c) ? c : definition_of(c);
+        if (is_null(def) || !is_definition(def))
+        {
+            return {};
+        }
+        return def;
+    }
+
+    /**
+     * @brief 沿特化链循环折回主模板声明；若游标本身不是模板实例则返回原游标。
+     *
+     * @param c 待归约的游标（函数、成员函数或记录实例）。
+     * @return 最外层主模板声明游标；非特化游标原样返回 c。
+     *
+     * @internal 类模板的成员函数模板调用一次 specialized_template 只剥到
+     *           类实例下的成员函数模板（语义父节点仍是类实例），继续剥才能
+     *           到达主类模板里的成员函数模板本尊；循环上界 8 层防止异常环，
+     *           遇到空游标、无效区间游标或自身相等即止步。
+     */
+    [[nodiscard]]
+    auto primary_template_of(const CXCursor& c) noexcept -> CXCursor
+    {
+        CXCursor cur = c;
+        for (int depth = 0; depth < 8; ++depth)
+        {
+            const CXCursor next = specialized_template(cur);
+            if (is_null(next) || equal_cursors(next, cur))
+            {
+                break;
+            }
+            const CXCursorKind k = kind(next);
+            if (k >= CXCursor_FirstInvalid && k <= CXCursor_LastInvalid)
+            {
+                break;
+            }
+            cur = next;
+        }
+        return cur;
     }
 
     [[nodiscard]]

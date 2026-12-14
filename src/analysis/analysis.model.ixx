@@ -665,6 +665,13 @@ export namespace cg::analysis
     struct CallSiteRec
     {
         std::string caller_key;
+        /**
+         * @brief 显式被调方身份键：普通调用点为空串；模板实例体采集的依赖虚
+         *        调用点在采集与波式合并阶段暂存目标方法描述符，落库时解析为
+         *        库内目标虚方法的真实 unique_key，使同一模板虚调用点下不同虚
+         *        方法各自独立落行。
+         */
+        std::string callee_key;
         MethodRef   callee;
         bool        is_virtual = false;
         /** @brief 限定调用（`p->Base::f()` / `Base::f()`）：不是动态派发。 */
@@ -844,6 +851,12 @@ export namespace cg::analysis
         std::vector<LambdaSymRec> lambda_symbols;
         /** @brief 界外实例化 invoke 采集触顶（超限停止，如实外露）。 */
         bool ext_invoke_capped = false;
+        /** @brief
+         * 经共享模板实例走查器见到的项目模板实例唯一编号（按走查次序）。
+         */
+        std::vector<std::string> inst_seen_usrs;
+        /** @brief 因单翻译单元走查预算用尽而跳过函数体走查的实例个数。 */
+        std::int64_t inst_bodies_truncated = 0;
     };
 
     /**
@@ -1062,28 +1075,15 @@ export namespace cg::analysis
     } // namespace detail
 
     /**
-     * @brief 解析一维字符串数组。
+     * @brief 解析一维字符串数组（直接复用工具层统一封装）。
      *
-     * @internal 行集拍平语义：单行直接返回，多行（二维形态）按序拼接。
+     * @internal 行集拍平语义由 cg::util::json::parse_json_string_array 保证。
      */
     [[nodiscard]]
     inline auto parse_string_array(std::string_view s)
         -> std::vector<std::string>
     {
-        const auto rows = detail::parse_rows(s);
-        if (rows.size() == 1)
-        {
-            return rows.front();
-        }
-        std::vector<std::string> out;
-        for (const auto& row : rows)
-        {
-            for (const std::string& item : row)
-            {
-                out.push_back(item);
-            }
-        }
-        return out;
+        return cg::util::json::parse_json_string_array(s);
     }
 
     /** @brief 解析二维字符串数组。 */

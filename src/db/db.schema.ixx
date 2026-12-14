@@ -341,6 +341,68 @@ export namespace cg::db
 ) WITHOUT ROWID)",
         "CREATE INDEX symbol_contributions_entry ON symbol_contributions("
         "entry_id, sym_id)",
+
+        R"(CREATE TABLE template_call_evidence (
+    entry_id          INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id            INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id      INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line         INTEGER NOT NULL,
+    site_col          INTEGER NOT NULL,
+    dst_id            INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display      TEXT    NOT NULL DEFAULT '',
+    inst_usr          TEXT    NOT NULL DEFAULT '',
+    callee_text         TEXT    NOT NULL DEFAULT '',
+    unresolved_reason   TEXT    NOT NULL DEFAULT '',
+    is_virtual          INTEGER NOT NULL DEFAULT 0,
+    static_receiver_key TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (entry_id, src_id, site_file_id, site_line, site_col, dst_id, inst_usr)
+) WITHOUT ROWID)",
+        "CREATE INDEX template_call_evidence_site ON template_call_evidence("
+        "src_id, site_file_id, site_line, site_col)",
+        "CREATE INDEX template_call_evidence_dst ON template_call_evidence("
+        "dst_id)",
+        "CREATE INDEX template_call_evidence_file ON template_call_evidence("
+        "site_file_id)",
+
+        R"(CREATE TABLE template_seen_instances (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    truncated    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (entry_id, src_id, inst_usr)
+) WITHOUT ROWID)",
+        "CREATE INDEX template_seen_instances_src ON template_seen_instances("
+        "src_id)",
+
+        R"(CREATE TABLE template_inst_calls (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    caller_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    callee_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    PRIMARY KEY (entry_id, caller_id, callee_id, site_file_id, site_line, site_col, inst_usr)
+) WITHOUT ROWID)",
+        "CREATE INDEX template_inst_calls_callee ON template_inst_calls("
+        "callee_id)",
+
+        R"(CREATE TABLE unresolved_calls (
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    callee_text  TEXT    NOT NULL,
+    reason       TEXT    NOT NULL,
+    is_dependent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (src_id, site_file_id, site_line, site_col, callee_text)
+) WITHOUT ROWID)",
+        "CREATE INDEX unresolved_calls_file ON unresolved_calls(site_file_id)",
     };
 
     /**
@@ -836,6 +898,12 @@ export namespace cg::db
             0x07; // calls：0 直接，1 成员，2 虚派发
         inline constexpr std::uint32_t dispatch_member = 0x01;
         inline constexpr std::uint32_t dispatch_virtual = 0x02;
+        /** @brief
+         * calls：包含普通非依赖调用来源（增量删边保留，单实例查询放行）。
+         */
+        inline constexpr std::uint32_t call_source_direct = 0x08;
+        /** @brief calls：包含模板实例证据来源。 */
+        inline constexpr std::uint32_t call_source_template_evidence = 0x10;
         inline constexpr std::uint32_t template_arg_shift =
             0; // specializes：实参数量在 0-3 位
         /** @internal uses：0-2
@@ -864,6 +932,36 @@ export namespace cg::db
          * 子边同构）。 */
         inline constexpr std::uint32_t indirect_candidate = 0x20;
     } // namespace edge_attrs
+
+    /**
+     * @brief 同一站点行的属性位再次写入时的合并规则：调用边只把“普通调用
+     *        来源”与“模板证据来源”两个来源位按位或进旧值，调用边的其余位
+     *        与其他边类型一律保持先写者胜。
+     *
+     * @internal 站点内去重账本、边行冲突更新与定点插边三处共用本函数，
+     *           关波与开波两种建库方式才落出同一行值。类型使用边的低三位
+     *           是产出该边的声明点类别：返回类型与形参引用同一个记录时两条
+     *           观察各带自己的类别，按位或会拼出不存在的类别。
+     *
+     * @param type     边类型。
+     * @param existing 该行已有的属性位。
+     * @param incoming 新到的属性位。
+     */
+    [[nodiscard]]
+    constexpr auto merge_edge_attrs(
+        EdgeType      type,
+        std::uint32_t existing,
+        std::uint32_t incoming) noexcept -> std::uint32_t
+    {
+        if (type != EdgeType::Calls)
+        {
+            return existing;
+        }
+        constexpr std::uint32_t call_source_bits =
+            edge_attrs::call_source_direct
+            | edge_attrs::call_source_template_evidence;
+        return existing | (incoming & call_source_bits);
+    }
 
     using StrId = std::int64_t;
     using FileId = std::int64_t;

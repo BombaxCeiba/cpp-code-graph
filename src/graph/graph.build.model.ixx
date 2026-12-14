@@ -10,6 +10,7 @@
 export module cg.graph.build.model;
 
 import std;
+import cg.util;
 import cg.db;
 import cg.extract;
 
@@ -215,6 +216,13 @@ export namespace cg::graph
          */
         std::string  system_includes;
         std::int64_t unresolved = 0; // 本运行阶段 B 的丢弃数
+        /** @brief 本运行记入 unresolved_calls 表的未解析调用点数（与 unresolved
+         * 分账）。 */
+        std::int64_t unresolved_calls = 0;
+        /** @brief 本运行见到的项目模板实例总数（含被走查预算截断的）。 */
+        std::int64_t inst_bodies_seen = 0;
+        /** @brief 本运行因单翻译单元走查预算耗尽而未进入函数体的实例数。 */
+        std::int64_t inst_bodies_truncated = 0;
         /** @brief schema v10 动态派发分析计数。 */
         std::int64_t type_hints = 0;
         std::int64_t call_sites = 0;
@@ -392,6 +400,9 @@ export namespace cg::graph
                 round.benign_error_notes.begin(),
                 round.benign_error_notes.end());
             unresolved += round.unresolved;
+            unresolved_calls += round.unresolved_calls;
+            inst_bodies_seen += round.inst_bodies_seen;
+            inst_bodies_truncated += round.inst_bodies_truncated;
             type_hints = round.type_hints;
             call_sites = round.call_sites;
             dispatch_edges = round.dispatch_edges;
@@ -456,5 +467,100 @@ export namespace cg::graph
         {
             return std::chrono::duration<double, std::micro>(b - a).count();
         }
+
+        /**
+         * @brief 阶段 B 模板实例证据刷新、未解析调用缓冲与增量定点同步的共享
+         *        视图。
+         *
+         * @internal feed_edge_slots_ 开头填充，随后的
+         * insert_edges_and_includes_ 消费
+         * pending_unresolved、erase_files、before_targets、
+         *           before_virt_receivers、before_fallbacks 与
+         *           affected_non_writable 完成落表和双向定点同步后清空。
+         */
+        struct TemplateEvidenceSync
+        {
+            using TargetMap = std::unordered_map<
+                cg::db::TemplateCallSite,
+                std::vector<cg::db::SymId>,
+                cg::db::TemplateCallSiteHash>;
+            using FallbackMap = std::unordered_map<
+                cg::db::TemplateCallSite,
+                cg::db::TemplateSiteFallback,
+                cg::db::TemplateCallSiteHash>;
+            using VirtMap = std::unordered_map<
+                cg::db::TemplateCallSite,
+                cg::db::VirtualTargetReceivers,
+                cg::db::TemplateCallSiteHash>;
+            using SiteSet = std::unordered_set<
+                cg::db::TemplateCallSite,
+                cg::db::TemplateCallSiteHash>;
+
+            std::vector<TargetMap>                 entry_targets;
+            TargetMap                              global_targets;
+            TargetMap                              before_targets;
+            VirtMap                                before_virt_receivers;
+            VirtMap                                global_virt_receivers;
+            SiteSet                                before_present;
+            SiteSet                                global_present;
+            FallbackMap                            before_fallbacks;
+            FallbackMap                            pre_cascade_fallbacks;
+            VirtMap                                pre_cascade_virt_receivers;
+            std::vector<cg::db::TemplateCallSite>  affected_non_writable;
+            std::vector<cg::db::FileId>            erase_files;
+            std::vector<cg::db::SymId>             seen_affected_srcs;
+            std::unordered_set<cg::db::FileId>     dirty_dispatch_files;
+            std::vector<cg::db::UnresolvedCallRow> pending_unresolved;
+            cg::util::StringSet                    pending_unresolved_keys;
+
+            void feed_unresolved(
+                cg::db::SymId    src_id,
+                cg::db::FileId   site_file_id,
+                int              site_line,
+                int              site_col,
+                std::string      callee_text,
+                std::string_view reason,
+                bool             is_dependent = false)
+            {
+                const std::string key = std::format(
+                    "{}|{}|{}|{}|{}",
+                    src_id,
+                    site_file_id,
+                    site_line,
+                    site_col,
+                    callee_text);
+                if (pending_unresolved_keys.insert(key).second)
+                {
+                    pending_unresolved.push_back(
+                        cg::db::UnresolvedCallRow{
+                            .src_id = src_id,
+                            .site_file_id = site_file_id,
+                            .site_line = site_line,
+                            .site_col = site_col,
+                            .callee_text = std::move(callee_text),
+                            .reason = std::string{reason},
+                            .is_dependent = is_dependent});
+                }
+            }
+
+            void clear()
+            {
+                entry_targets.clear();
+                global_targets.clear();
+                before_targets.clear();
+                before_virt_receivers.clear();
+                global_virt_receivers.clear();
+                before_present.clear();
+                global_present.clear();
+                before_fallbacks.clear();
+                pre_cascade_fallbacks.clear();
+                pre_cascade_virt_receivers.clear();
+                affected_non_writable.clear();
+                erase_files.clear();
+                seen_affected_srcs.clear();
+                pending_unresolved.clear();
+                pending_unresolved_keys.clear();
+            }
+        };
     } // namespace detail
 } // namespace cg::graph

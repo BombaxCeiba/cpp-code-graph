@@ -101,13 +101,16 @@ export namespace cg::analysis
         std::vector<std::string>              arg_call_keys;
         std::optional<std::int64_t>           callee_id;
         std::string                           callee_key;
-        MethodRef                             callee;
-        bool                                  callee_resolved = false;
-        std::optional<std::int64_t>           method_id;
-        std::string                           method_key;
-        Confidence                            resolution = Confidence::Fallback;
-        Confidence                            evidence = Confidence::Fallback;
-        std::string                           reason;
+        /** @brief 是否来自模板实例体采集的依赖虚调用点（入库 callee_key
+         * 非空）。 */
+        bool                        from_template_instance = false;
+        MethodRef                   callee;
+        bool                        callee_resolved = false;
+        std::optional<std::int64_t> method_id;
+        std::string                 method_key;
+        Confidence                  resolution = Confidence::Fallback;
+        Confidence                  evidence = Confidence::Fallback;
+        std::string                 reason;
         /**
          * @brief 接收者槽的截断观测透出（HintSlot::truncated_here）：
          *        本站点的动态类型证据可能不完整（截断或传染）。

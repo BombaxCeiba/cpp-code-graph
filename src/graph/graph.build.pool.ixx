@@ -77,6 +77,10 @@ export namespace cg::graph
                 lt.analysis = std::move(results[t].analysis);
                 lt.includes = std::move(ex.includes);
                 lt.imports = std::move(ex.imports);
+                lt.unresolved_calls = std::move(ex.unresolved_calls);
+                lt.inst_evidence = std::move(ex.inst_evidence);
+                lt.inst_seen = std::move(ex.inst_seen);
+                lt.inst_call_sites = std::move(ex.inst_call_sites);
                 lt.keep_keys.reserve(ex.symbols.size());
                 decompose_symbols_(ex, lt, fid_of);
                 const std::uint32_t tu_idx =
@@ -365,6 +369,12 @@ export namespace cg::graph
                 timing_.t_parse_us_ += results[i].parse_us;
                 timing_.t_visit_us_ += results[i].visit_us;
                 timing_.t_collect_us_ += results[i].analysis_us;
+                if (results[i].failure.empty())
+                {
+                    sum.inst_bodies_seen += results[i].ex.inst_bodies_seen;
+                    sum.inst_bodies_truncated +=
+                        results[i].ex.inst_bodies_truncated;
+                }
             }
             aggregate_run_notes_(jobs, results, first, counters, sum);
             invalidate_bad_caches_(jobs, results, first);

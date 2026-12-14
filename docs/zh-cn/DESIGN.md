@@ -65,18 +65,18 @@ hook.lookup.journal 五个测试单元、纯 C 冒烟测试 `sqlite_smoke.c` 也
 
 | 模块 | 文件 | 导入（项目内） | GMF 第三方 include | 职责 |
 |---|---|---|---|---|
-| `cg.util` | `src/util/util.ixx`（+ `cg.util.json` = `src/util/util.json.ixx`、`cg.util.platform` = `src/util/util.platform.ixx`（聚合壳，再导出 `cg.util.platform.process`、`.environment`、`.cpu`、`.file`、`.exec`、`.childrun` 六个子模块，文件 `src/util/util.platform.<后缀>.ixx`）、`cg.util.handle` = `src/util/util.handle.ixx`、`cg.util.ownedptr` = `src/util/util.ownedptr.ixx`、`cg.util.xxhash` = `src/util/util.xxhash.ixx`，均由总接口模块再导出） | `cg.util.xxhash` | `cpp_yyjson.hpp`（仅在 `cg.util.json` 中，带 §10.2 的 assert 垫片）；平台头（`io.h`/`windows.h`/`objbase.h` 或 `unistd.h`/`dirent.h`/`dlfcn.h`/`sys/mman.h`；封装单元清单里的单元，另有少数单元为了不涉及资源的系统调用而包含） | 版本串；签名哈希 `sig_hash_of`（xxh3，经 `cg.util.xxhash`）；限定名拆分/拼接；路径规范化（正斜杠、小写盘符）；`PathCaseCache` + 磁盘大小写重拼写；内存 `Interner` 缓存；基于 yyjson-cpp 的最小 JSON 读/写门面；字符串键哈希表的容器别名与哈希器 `string_hash`（xxh3）；`cg.util.handle` 的拥有型句柄与删除器、`cg.util.ownedptr` 的带删除器拥有型指针、`cg.util.platform` 的控制台与管道 stdin 探测（直接取用或释放操作系统资源的单元清单见下文“C 接口资源的持有规则与封装单元”） |
+| `cg.util` | `src/util/util.ixx`（+ `cg.util.json` = `src/util/util.json.ixx`、`cg.util.platform` = `src/util/util.platform.ixx`（聚合壳，再导出 `cg.util.platform.process`、`.environment`、`.cpu`、`.file`、`.exec`、`.childrun` 六个子模块，文件 `src/util/util.platform.<后缀>.ixx`）、`cg.util.handle` = `src/util/util.handle.ixx`、`cg.util.ownedptr` = `src/util/util.ownedptr.ixx`、`cg.util.xxhash` = `src/util/util.xxhash.ixx`，均由总接口模块再导出；另有 `cg.util.cpplex` = `src/util/util.cpplex.ixx`，不经总接口再导出） | `cg.util.xxhash` | `cpp_yyjson.hpp`（仅在 `cg.util.json` 中，带 §10.2 的 assert 垫片）；平台头（`io.h`/`windows.h`/`objbase.h` 或 `unistd.h`/`dirent.h`/`dlfcn.h`/`sys/mman.h`；封装单元清单里的单元，另有少数单元为了不涉及资源的系统调用而包含） | 版本串；签名哈希 `sig_hash_of`（xxh3，经 `cg.util.xxhash`）；限定名拆分/拼接；路径规范化（正斜杠、小写盘符）；`PathCaseCache` + 磁盘大小写重拼写；内存 `Interner` 缓存；基于 yyjson-cpp 的最小 JSON 读/写门面；字符串键哈希表的容器别名与哈希器 `string_hash`（xxh3）；`cg.util.cpplex`：轻量的 C++ 词法记号切分与规范化——把类型或模板实参的文字切成预处理记号序列并以单个空格连接，字面量（含编码前缀与原始字符串）、预处理数字与多字符运算符的边界完整保留，签名身份里依赖类型的回退文字与查询面的实例写法比对共用；`cg.util.handle` 的拥有型句柄与删除器、`cg.util.ownedptr` 的带删除器拥有型指针、`cg.util.platform` 的控制台与管道 stdin 探测（直接取用或释放操作系统资源的单元清单见下文“C 接口资源的持有规则与封装单元”） |
 | `cg.util.xxhash` | `src/util/util.xxhash.ixx`（经总接口 `cg.util` 再导出） | — | `xxhash.h`（仅在 `cg.util.xxhash` 中） | xxHash 正式版之上的唯一门面：xxh3 一次算完的 64 位与 128 位两个函数（种子恒为零；64 位函数有一个直接收文本的重载，结果就是哈希值类型），外加一个带种子的 64 位一次算完函数，只给分析快照的文件整体摘要用，种子取自程序身份串。签名哈希、字符串键哈希表的哈希器、类型集区段与组合键里的字符串字段都走种子为零的那两个 |
 | `cg.util.pcre2`、`cg.util.regex` | `src/util/util.pcre2.ixx`、`src/util/util.regex.ixx`（不经总接口 `cg.util` 再导出） | `cg.util.regex` 导入 `cg.util.pcre2` | `pcre2.h`（仅在 `cg.util.pcre2` 中，8 位码元宽度） | `cg.util.pcre2` 是 PCRE2 C 接口的纯再导出（函数、不透明类型、选项与返回值常量；不设包装类、不含实现）；`cg.util.regex` 是钩子受限正则路径的匹配层：一个编译好的模式对象拥有匹配数据块与匹配上下文，给出全名字匹配（首尾两个锚定选项）、部分匹配（不带选项位）与能否匹配空串（按部分匹配语义用空串试一次）三个查询，每次匹配带显式的步数上限，结局三分（命中、不命中、触限等错误；扫描层把第三类按不命中处理并累计其数目，交出口披露） |
 | `cg.cli.scan.names` | `src/cli/cli.scan.names.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util.regex`、`cg.db.schema`、`cg.db.store`、`cg.db.query.dumpkeys`；`cg.cli.hook.pretooluse` 导入它 | — | 钩子受限正则路径的符号名表扫描：按段物化符号名、逐名匹配，先按全匹配扫一遍，零命中且模式不能匹配空串时再按部分匹配重扫一遍，返回命中名与步数触限的名字数（属于产出最终命中名的那一遍）；段间与段内截止探针由调用方以可调用对象注入，触线即整体放弃。不读环境变量、不读时钟、不决定命中之后的出口 |
 | `cg.cli.lookup.name` | `src/cli/cli.lookup.name.ixx`（不经总接口 `cg.cli` 再导出） | 只导入标准库；`cg.cli.hook.pretooluse` 导入它 | — | 钩子查找路径对符号名的两处形态判定：限定链在尖括号之外最后一个双冒号处切开（模板实参里的双冒号不是分隔符）；名字能否原样当作查找模式重查回来（裸标识符不受长度护栏约束，其余形态不超过模式长度上限、不含正则特殊字符与控制字符、尖括号之外没有双冒号；噪声词由调用方结合词表排除）。纯字符串判定，不碰库 |
 | `cg.cli.render.disclose` | `src/cli/cli.render.disclose.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util`；`cg.cli.hook.inject`、`cg.cli.hook.digest`、`cg.cli.hook.pretooluse` 导入它 | — | 钩子注入文本的纯字符串组装：字节上限的 UTF-8 序列安全前缀、显示截断、预算保险丝、超限分级信封（命中总数、能原样重查的名字里字典序最小的前几名、一行收窄建议，未判定数不为零时首行注明）、步数上限披露行与把它接在正文之后的预算内拼接。不碰库、不碰截止探针 |
 | `cg.cli.hook.lookup` | `src/cli/cli.hook.lookup.ixx`（不经总接口 `cg.cli` 再导出） | `cg.util`、`cg.util.cstd`、`cg.db.hookjournal`、`cg.cli.layout`；`cg.cli.hook.childproc`、`cg.cli.hook.inject`、`cg.cli.hook.commands`、`cg.cli.hook.posttooluse`、`cg.cli.hook.pretooluse` 导入它 | — | 搜索前钩子受限正则查询的"启动器加工进程"协议：启动器（写票、派生、限时等待、认领或脱离）、工作进程的协议（读票、算文本、写记录或删票）、搜索后钩子的记录分支（认领、注入、限量轮询）、假工作进程的测试注入缝，以及开关与时限的环境变量读法。算文本与发送两件事经回调交给它；不导入 `cg.cli.hook` |
-| `cg.db` | `src/db/db.ixx` + `cg.db.schema`（`db.schema.ixx`）、`cg.db.store`（`db.store.ixx`，聚合壳：门面 `GraphStore` 是一条公有继承链的最上层，自己只剩裸 SQL 执行与连接接缝两个成员，经 `export import` 租约层把整条链再导出；下分 `cg.db.store.statements`、`.core`、`.base`、`.files`、`.symbols`、`.typehints`、`.payload`、`.contrib`、`.sidecaches`、`.lease` 十个子单元，文件 `src/db/db.store.<后缀>.ixx`；链头 `GraphStoreBase` 持有数据成员与事务守卫 `Tx`，每层一个单元、只放成员函数并继承下一层，对外只有 `GraphStore` 这一个类名）、`cg.db.query`（`db.query.ixx`）；另有 `cg.db.native`（`db.native.ixx`）、`cg.db.hookjournal`（`db.hookjournal.ixx`）与它的连接层 `cg.db.hookjournal.connection`（`db.hookjournal.connection.ixx`），均不经总接口 `cg.db` 再导出 | — | `sqlite3.h` | 经 sqlpp23 使用 SQLite：打开/PRAGMA/DDL、字符串驻留表、upsert（files/symbols/edges/includes/imports）、按文件清除、全部查找与遍历形态的查询、stats。`cg.db.native` 是 SQLite 原生接口的拥有型封装（`NativeStatement`、`NativeText`、`exec_native`）：采集库的引导步骤经它的语句对象与执行助手；图存储的三张旁路表由图存储单元自己的拥有型指针持有，只从这里取库分配文本的拥有者。`cg.db.hookjournal` 是钩子摘要积压的存放库，一个主库旁边可以随时丢弃的旁路库（坏了、丢了只丢一轮结论，不碰索引）：记录、认领（至多一次、只看入口时刻的上限之内）、放回、老化、投递计数的各个动作；`cg.db.hookjournal.connection` 管它的连接：三档打开方式（读写不建，给不该建库的路径——冲刷入口与发完删行、状态命令、工作进程读票、搜索后钩子的记录分支；读写带建、坏库删掉重建，给写记录与记投递；读写带建、坏库原样报错，给启动器写票）、结构版本号的核对与重建、事务守卫、语句的惰性预编译与公共跑法。两者与图存储单元互不依赖。对 libclang 一无所知 |
+| `cg.db` | `src/db/db.ixx` + `cg.db.schema`（`db.schema.ixx`）、`cg.db.store`（`db.store.ixx`，聚合壳：门面 `GraphStore` 是一条公有继承链的最上层，自己只剩裸 SQL 执行与连接接缝两个成员，经 `export import` 租约层把整条链再导出；下分 `cg.db.store.statements`、`.core`、`.base`、`.files`、`.symbols`、`.typehints`、`.unresolved`、`.payload`、`.contrib`、`.sidecaches`、`.lease` 十一个子单元，文件 `src/db/db.store.<后缀>.ixx`；另有 `cg.db.schema.side`（`db.schema.side.ixx`，模板实例三张旁路表与未解析调用表的行类型，经存储层的未解析调用表层再导出）；链头 `GraphStoreBase` 持有数据成员与事务守卫 `Tx`，每层一个单元、只放成员函数并继承下一层，对外只有 `GraphStore` 这一个类名）、`cg.db.query`（`db.query.ixx`）；另有 `cg.db.native`（`db.native.ixx`）、`cg.db.hookjournal`（`db.hookjournal.ixx`）与它的连接层 `cg.db.hookjournal.connection`（`db.hookjournal.connection.ixx`），均不经总接口 `cg.db` 再导出 | — | `sqlite3.h` | 经 sqlpp23 使用 SQLite：打开/PRAGMA/DDL、字符串驻留表、upsert（files/symbols/edges/includes/imports）、按文件清除、全部查找与遍历形态的查询、stats。`cg.db.native` 是 SQLite 原生接口的拥有型封装（`NativeStatement`、`NativeText`、`exec_native`）：采集库的引导步骤经它的语句对象与执行助手；图存储的三张旁路表由图存储单元自己的拥有型指针持有，只从这里取库分配文本的拥有者。`cg.db.hookjournal` 是钩子摘要积压的存放库，一个主库旁边可以随时丢弃的旁路库（坏了、丢了只丢一轮结论，不碰索引）：记录、认领（至多一次、只看入口时刻的上限之内）、放回、老化、投递计数的各个动作；`cg.db.hookjournal.connection` 管它的连接：三档打开方式（读写不建，给不该建库的路径——冲刷入口与发完删行、状态命令、工作进程读票、搜索后钩子的记录分支；读写带建、坏库删掉重建，给写记录与记投递；读写带建、坏库原样报错，给启动器写票）、结构版本号的核对与重建、事务守卫、语句的惰性预编译与公共跑法。两者与图存储单元互不依赖。对 libclang 一无所知 |
 | `cg.db.tables` | `src/db/db.tables.ixx`（入口，自身不声明任何内容，只再导出下面四个子模块；不经总接口 `cg.db` 再导出）+ `cg.db.tables.core`（`db.tables.core.ixx`）、`cg.db.tables.graph`（`db.tables.graph.ixx`）、`cg.db.tables.sites`（`db.tables.sites.ixx`）、`cg.db.tables.analysis`（`db.tables.analysis.ixx`） | — | `sqlpp23/core/name/create_name_tag.h`（仅宏） | sqlpp23 表模型（命名空间 `cg::db::tab`），手写形状，表与表互不引用：`core` 是元数据与字符串表、kind/边类型字典、sqlite 目录表的只读模型、文件登记、指纹、失败条目、实时变更协调各表，加聚合与连接用的全部别名标签；`graph` 是符号、边、包含、导入四张表；`sites` 是类型线索与调用点两张表；`analysis` 是传播槽、透传包装、实例桥传入侧与体内调用侧、符号贡献登记五张表。用到表模型名字的单元自己 `import cg.db.tables;` |
 | `cg.clang` | `src/clang/clang.ixx` + `cg.clang.loader`、`cg.clang.capi`（`clang.capi.ixx`）、`cg.clang.driver`、`cg.clang.tu`（`clang.tu.ixx`）、`cg.clang.compile_db`（`clang.compile_db.ixx`）、`cg.clang.bmi`（`clang.bmi.ixx`，聚合壳，只再导出：数据模型、清单与产物校验、工具链与标准库源发现、开关处理、依赖扫描、接口 BMI 构建六个纯搬移单元 `cg.clang.bmi.model`、`.manifest`、`.toolchain`、`.switches`、`.scan`、`.build`，以及自建流水线 `self_build_modules` 按阶段拆成的五个类单元 `.route`、`.plan`、`.cache`、`.graph`、`.compose`（路由、扫描、缓存、依赖图、合成；总编排与守卫、汇总在合成单元里），文件 `src/clang/clang.bmi.<后缀>.ixx`） | `cg.util` | `clang-c/Index.h`（仅在 `cg.clang.capi` 中） | `cg.clang.capi` 再导出 CX 类型 + RAII（`Str`、`Index`、`Tu`）+ 薄游标门面（kind/spelling/location/children/…）；`cg.clang.tu` 解析 + 诊断；`cg.clang.compile_db` 读取 compile_commands.json、对命令串分词、构建每 TU 的 argv |
 | `cg.extract` | `src/extract/extract.ixx` + `cg.extract.model`（`extract.model.ixx`）、`cg.extract.visitor`（`extract.visitor.ixx`，家族顶层单元：放入口 `extract` 与走查器 `Walker` 的走查编排层，再导出公共辅助单元 `cg.extract.visitor.common`（选项、自由函数、`Ctx`）、链头 `cg.extract.visitor.base`（`WalkerBase`：数据成员、嵌套类型与被多层共用的小函数）与发射层 `cg.extract.visitor.emit`（`WalkerEmit`：按游标种类发射记录与边、不下潜子树）；`Walker` 是公有继承链的最上层，每层一个单元、继承下一层，文件 `src/extract/extract.visitor.<后缀>.ixx`） | `cg.clang`、`cg.util` | — | `cg.extract.model` 的纯记录类型（`SymbolRec`、`EdgeRec`、`IncludeRec`、`ImportRec`、`TuExtract`）+ 那个唯一的 `unique_key` 构建器（单一事实来源，§4）；`cg.extract.visitor` 遍历一个 TU 的游标树并产出记录（具名模块 import 来自 `CXCursor_ModuleImportDecl`、主文件过滤）。纯函数：无 DB、无 I/O |
-| `cg.analysis` | `src/analysis/analysis.ixx` + `cg.analysis.model`（`analysis.model.ixx`）、`cg.analysis.collect`（`analysis.collect.ixx`，家族顶层单元：放入口 `collect` 与走查器 `Walker` 的走查编排层，再导出公共辅助单元 `cg.analysis.collect.common` 与走查器的继承链——链头 `cg.analysis.collect.base`（`WalkerBase`：数据成员、嵌套类型与被多层共用的小函数）及其上的 `.cursor`、`.shape`、`.resolve`、`.types`、`.decls`、`.receiver`、`.hint`、`.callsite` 八层；`Walker` 是公有继承链的最上层，每层一个单元、继承下一层；各单元清点见下文"大家族的单元划分"）、`cg.analysis.points_to`（`analysis.points_to.ixx`）、`cg.analysis.propagate`（`analysis.propagate.ixx`，外壳：最上层的 `RunCtx` 与入口 `run` 留在这里，再导出四个叶子单元 `cg.analysis.propagate.model`、`.symbits`、`.slots`、`.symbollookup` 与上下文继承链——链头 `cg.analysis.propagate.base`（`RunCtxBase`：数据成员、嵌套类型与共用小函数）及其上的 `.family`、`.sites`、`.types`、`.load`、`.snapshot`、`.edges`、`.closure`、`.fixedpoint`、`.finalize` 九层，每层一个接口单元、继承下一层；闭包与不动点两个长函数各在自己的层里拆成编排加若干段函数）、`cg.analysis.snapshot`（`analysis.snapshot.ixx`）、`cg.analysis.typeorder`（`analysis.typeorder.ixx`）、`cg.analysis.dispatch`（`analysis.dispatch.ixx`） | `cg.clang`、`cg.db`、`cg.util` | — | 动态派发分析（schema v11）。`model`：纯数据 + 置信度阶梯 + 字节一致的 `unique_key` 构建器（analysis 不能导入 `cg.extract`）；`collect`：第二次定向 AST 遍历，产出 `TuAnalysis`（L0 线索：声明、`new T`、聚合、`make_unique/shared`、转型、`&obj`、实参；纯数据，无游标离开工作线程）；`points_to`：`TypeOracle` 接缝（今天是桩，全程序指针/别名分析将来只替换该模块）；`propagate`：L1 函数内别名/返回值流 + L2 对已持久化提示/调用点的全局工作列表不动点（有界、确定）；`snapshot`（`analysis.snapshot.ixx`）与 `typeorder`（`analysis.typeorder.ixx`）：传播槽侧状态的紧凑完整转储——144 字节的槽记录就是内存里的记录原样（身份用字符串表的稳定编号，初始集与上一轮结果共用一个去重的类型集区段数组，静态类型与源文件编号是扁平数组，少数没有编号的文本留一段原样字节），读回时映射文件、用带种子的 xxh3 对整个文件算一遍与元数据表里的哈希比对（种子是程序身份串：应用版本、格式版本、槽行版本、库结构版本与布局自述），然后整块拷贝加少量指针修正；上一轮结果只读地留在每条记录里，本轮值放在另外的成员里，新快照在写出时合成（快照只是加速器，删掉结果不变）；`typeorder`：本轮类型表与按名次截断；`dispatch`：重写家族 ∩ 动态类型集合 → `virtual_dispatch` 边 + 候选集 + 如实回退。**依赖栅栏（既定设计）：analysis → 仅 db/clang；graph/cli → analysis；extract/db/clang 绝不导入 analysis**（由 `tests/portability_scan.cmake` 强制） |
+| `cg.analysis` | `src/analysis/analysis.ixx` + `cg.analysis.model`（`analysis.model.ixx`）、`cg.analysis.collect`（`analysis.collect.ixx`，家族顶层单元：放入口 `collect` 与走查器 `Walker` 的走查编排层，再导出公共辅助单元 `cg.analysis.collect.common` 与走查器的继承链——链头 `cg.analysis.collect.base`（`WalkerBase`：数据成员、嵌套类型与被多层共用的小函数）及其上的 `.cursor`、`.shape`、`.resolve`、`.types`、`.decls`、`.receiver`、`.hint`、`.callsite` 八层；`Walker` 是公有继承链的最上层，每层一个单元、继承下一层；各单元清点见下文"大家族的单元划分"）、`cg.analysis.points_to`（`analysis.points_to.ixx`）、`cg.analysis.propagate`（`analysis.propagate.ixx`，外壳：最上层的 `RunCtx` 与入口 `run` 留在这里，再导出四个叶子单元 `cg.analysis.propagate.model`、`.symbits`、`.slots`、`.symbollookup` 与上下文继承链——链头 `cg.analysis.propagate.base`（`RunCtxBase`：数据成员、嵌套类型与共用小函数）及其上的 `.family`、`.sites`、`.types`、`.load`、`.snapshot`、`.edges`、`.closure`、`.fixedpoint`、`.finalize` 九层，每层一个接口单元、继承下一层；闭包与不动点两个长函数各在自己的层里拆成编排加若干段函数）、`cg.analysis.snapshot`（`analysis.snapshot.ixx`）、`cg.analysis.typeorder`（`analysis.typeorder.ixx`）、`cg.analysis.dispatch`（`analysis.dispatch.ixx`） | `cg.clang`、`cg.db`、`cg.util` | — | 动态派发分析（schema v11）。`model`：纯数据 + 置信度阶梯 + 字节一致的 `unique_key` 构建器（analysis 不能导入 `cg.extract`）；`collect`：第二次定向 AST 遍历，产出 `TuAnalysis`（L0 线索：声明、`new T`、聚合、`make_unique/shared`、转型、`&obj`、实参；纯数据，无游标离开工作线程）；`points_to`：`TypeOracle` 接缝（今天是桩，全程序指针/别名分析将来只替换该模块）；`propagate`：L1 函数内别名/返回值流 + L2 对已持久化提示/调用点的全局工作列表不动点（有界、确定）；`snapshot`（`analysis.snapshot.ixx`）与 `typeorder`（`analysis.typeorder.ixx`）：传播槽侧状态的紧凑完整转储——144 字节的槽记录就是内存里的记录原样（身份用字符串表的稳定编号，初始集与上一轮结果共用一个去重的类型集区段数组，静态类型与源文件编号是扁平数组，少数没有编号的文本留一段原样字节），读回时映射文件、用带种子的 xxh3 对整个文件算一遍与元数据表里的哈希比对（种子是程序身份串：应用版本、格式版本、槽行版本、库结构版本与布局自述），然后整块拷贝加少量指针修正；快照里的指纹记录只有文件编号、命令摘要偏移与长度三个字段（16 字节、没有填充），读回时只比键（文件编号加命令摘要）在不在：新增文件、抹除文件与命令摘要变更由键的对称差报脏，既有文件的内容改动由调用方经脏文件集传入，只改修改时间不报脏（格式版本第四版）；上一轮结果只读地留在每条记录里，本轮值放在另外的成员里，新快照在写出时合成（快照只是加速器，删掉结果不变）；`typeorder`：本轮类型表与按名次截断；`dispatch`：重写家族 ∩ 动态类型集合 → `virtual_dispatch` 边 + 候选集 + 如实回退。**依赖栅栏（既定设计）：analysis → 仅 db/clang；graph/cli → analysis；extract/db/clang 绝不导入 analysis**（由 `tests/portability_scan.cmake` 强制） |
 | `cg.graph` | `src/graph/graph.ixx` + `cg.graph.build`（`graph.build.ixx`，家族顶层单元：细节命名空间里的公共类型与自由函数分在 `cg.graph.build.model`、`.files`、`.digest`、`.diagnostics`、`.keepalive`、`.indirect`、`.dispatchcommit` 七个单元并由它再导出；索引器 `Indexer` 是一条公有继承链的最上层，链头 `IndexerBase`（`cg.graph.build.base`）持有数据成员、嵌套类型与被多层共用的小函数，各阶段的成员函数在 `cg.graph.build.plan`、`.pool`、`.closure`、`.survivors`、`.summary`、`.commitlease`、`.commitsymbols`、`.commitanalysis`、`.commitedges`、`.commitdispatch` 十个阶段单元，每层一个单元、继承下一层；继承链上的类名对导入方不可见，本单元只留最上层的 `Indexer` 与收敛函数；文件 `src/graph/graph.build.<后缀>.ixx`）、`cg.graph.traverse`（`graph.traverse.ixx`） | `cg.extract`、`cg.analysis`、`cg.db`、`cg.util` | — | `cg.graph.build` 批量导入（两阶段：先符号，后边解析级联）、真增量索引（指纹陈旧检查、include 闭包脏扩展、悬空边重解析、覆盖完备的按文件替换、带具名失败类别的模块 BMI 输入校验——SCHEMA.md §7）；`cg.graph.traverse` 面向 callers/callees/impact/trace 的 BFS/最短路径算法、变更集传播（changes）、include 环检查（在已解析 include 图上求 SCC；IncludeResolver 位于此模块，`cg.graph.build` 导入它，双方共享同一套解析规则） |
 | `cg.cli.hook` | `src/cli/cli.hook.ixx`（聚合壳：自己不声明任何东西，只再导出下面 18 个子单元，名字都留在 `cg::cli::detail`；文件 `src/cli/cli.hook.<后缀>.ixx`）+ `cg.cli.hook.settings`、`.text`、`.childproc`、`.inject`、`.edit`、`.brief`、`.symbol`、`.digest`、`.locate`、`.impact`、`.changes`、`.inject.facts`、`.refs`、`.posttool.fast`、`.sessionstart`、`.pretooluse`、`.posttooluse`、`.commands` | `cg.util`、`cg.util.cstd`、`cg.util.regex`、`cg.db`（`schema`、`store`、`query` 的子模块、`hookjournal`）、`cg.graph.traverse`、`cg.cli.layout`、`cg.cli.parse`、`cg.cli.render`（`disclose`、`base`）；另导入不经总接口再导出的 `cg.cli.scan.names`、`cg.cli.lookup.name`、`cg.cli.render.disclose`、`cg.cli.hook.lookup`（各自的导入方见上面四行） | — | `ccg hook` 家族：安装、卸载、状态三个管理动作（编辑 settings.json 的 hooks 节，保区间的 JSONC 重写），搜索前、搜索后、会话开始、用户提示提交四个处理器动作（从标准输入读一份钩子事件 JSON，以文档化的形状应答于标准输出，其余一切静默、退出恒 0），以及启动器派生的工作进程动作。子单元大致三层：底层是互不依赖的工具件（`settings` 设置文件解析与保区间编辑、`text` 文本原语、`childproc` 子进程派生与预算、`inject` 注入文本渲染），中层是查询与分析件（`edit` 编辑落点、`brief` 查询意图简报、`symbol` 查询会话、`digest` 摘要积压、`locate` 符号定位、`impact` 影响面、`changes` 变更集合、`inject.facts` 注入事实、`refs` 引用行），上层是处理器与入口（`posttool.fast`、`sessionstart`、`pretooluse`、`posttooluse`、`commands`）；正则查询的启动器与工作进程协议在 `cg.cli.hook.lookup` |
 | `cg.cli` | `src/cli/cli.ixx`（总接口：run_main，再导出整个家族）+ `cg.cli.parse`（`cli.parse.ixx`）、`cg.cli.render`（`cli.render.ixx`）、`cg.cli.runners`（`cli.runners.ixx`，共享主干：引擎准备、命令列表解析、索引收尾、store 打开与模块单元扫描管道）、`cg.cli.commands`（`cli.commands.ixx`：查询执行器 + 分发，它导入四个 runner 模块——即汇聚点）以及 runner 模块 `cg.cli.index`/`cg.cli.update`/`cg.cli.msbuild`/`cg.cli.config`（`index`、`update`、`config` 各自内联持有入口函数与私有辅助函数；`cg.cli.msbuild` 是聚合壳，再导出 `cg.cli.msbuild.setup`（准备：输入与列表、配置清单、工作区路径与工具链发现）、`cg.cli.msbuild.channel`（通道：求值与构建两条通道的产物、沙箱泄漏扫描）、`cg.cli.msbuild.run`（运行：入口 `run_msbuild`、翻译落盘、逐配置编排与注册表写回）三个子单元，文件 `src/cli/cli.msbuild.<后缀>.ixx`；入口不再内联，整条流程拆成六个按值持有数据的类，各阶段是这些类的成员函数） | `cg.graph`、`cg.db`、`cg.util`、（`cg.clang`、`cg.msbuild` 仅在 runner/主干模块中） | — | `cg.cli.parse`：argv → `Command` 变体 + 用法错误/exit 2；`cg.cli.render`：文本与 JSON 输出形态（JSON 经 `cg.util.json`）；`cg.cli.runners`：共享主干；`cg.cli.commands`：查询执行器 + 分发；runner 模块持有各自入口：`index`、`update`、`config` 三个内联持有，`msbuild` 与 `hook` 是聚合壳、再导出各自的子单元（它们曾是实现单元——点分名模块重构废除了这种无 BMI 的拆分后，现在全部是接口）。分层无环：commands → runner 模块 → runners → parse/render；总接口再导出一切，故 `import cg.cli;` 不变 |
@@ -299,23 +299,49 @@ compile_commands.json
   `kind|namespace|name|defining_file_path[|p<sig_hash>][|c]`
   （`|c` 标记 const 方法；参数后缀仅用于函数类 kind）。它驻留进 `str`
   表；`symbols.unique_key_id` 为 UNIQUE，因此 sym_id 跨重索引稳定——按文件
-  替换依赖这一点。`sig_hash` 是规范参数类型列表（拼写以逗号连接）的 xxh3
+  替换依赖这一点。`sig_hash` 是各形参类型骨架写法（以逗号连接）的 xxh3
   值（64 位、种子为零，经 `cg.util.xxhash`）按有符号 64 位的重解释，全仓
   唯一实现是 `cg::util::sig_hash_of`；换了哈希算法，重载符号的唯一键会变，
   已有库要重建。
+- 签名身份按类型的骨架写法算（`cg::clang::arg_type_skeletons`）：骨架按
+  类型的规范结构递归编码——指针、引用、数组与函数类型取下层，记录与
+  枚举取声明的唯一编号，内建类型取种类编号（C 的 `_Bool` 与 C++ 的
+  `bool` 是同一个编号），限定词单独记；函数形参最外层的 `const`、
+  `volatile` 先剥掉再编码（声明写 `std::string_view`、定义写
+  `const std::string_view` 是同一个函数）。依赖类型（模板参数等）取不到
+  结构，落回引擎印出的文字并按词法记号序列规范化（空白不是记号，
+  `decltype(&C::X)` 与 `decltype(& C::X)` 是同一个类型；字符串字面量里
+  的空白原样保留）。于是同一个声明在 C 与 C++ 翻译单元、命名空间写法或
+  类型别名写法不同、声明与定义形参顶层限定词不同的场合都落到同一个
+  唯一键。仍然分两行的情况：`wchar_t`、`char16_t`、`char32_t`（C 与
+  C++ 的种类编号不同）与无原型的函数指针形参（两种语言的语义本就不同）。
+- 显示拼写（`symbols.param_types`）只用于展示，不参与解析：拼写取 C++
+  翻译单元的那一种（符号标志位 `from_cxx`），一个声明只要被任何 C++
+  翻译单元观察到，增量批里只有 C 发射者时就不覆写库里的拼写与标志位。
+  已知边界：把全部 C++ 观察者从编译数据库里拿掉之后，头文件与 C 文件都
+  没改动时，库里留着旧的 C++ 拼写，直到下一次全量索引或头文件改动。
 - 两阶段导入（§2）之所以存在，是因为 TU A 的调用目标位于 TU B；对着完整
   的符号索引解析消除了 TU 顺序敏感性。
-- CALLS 解析级联（3 级，在参考语料库上实测；边上的 `confidence` 记录哪一
-  级胜出：1.0 / 0.7 / 0.4）：
-  1. 名字 + 父类 + `sig_hash` 精确匹配（重载正确）；
-  2. 名字 + 父类，命名空间尾部精确匹配（绝不做子串匹配——`Base` 不得
-     匹配 `Database`）；
-  3. 项目允许清单中的裸唯一名。
-  第 3 级后仍未解析 → 丢弃边，计入索引摘要（`unresolved edges: N`）。
-  v1 不存储任何未解析的东西。
-- 调用边卫生规则（在参考项目上实测）：跳过 `operator` 重载调用、编译器
-  内部前缀（`_M_`、`__`、`_X`）、标准库容器方法；按项目路径允许
-  清单对被调方做门控（定义文件位于已索引根之下的符号）。
+- CALLS 解析规则：
+  - 静态调用边（`calls`）只认精确匹配，不再按名字猜测，其 `confidence`
+    恒为 `1.0`：常规调用要求名字、父类、命名空间、签名哈希与 `const` 属性
+    全部精确匹配；模板体内的依赖调用按模板实例函数体中采集到的精确证据
+    连边（`1.0`）。
+  - 认不出精确目标的调用点不再按名猜边、不连符号行、不参与贡献记账，
+    而是将源码中书写的被调表达式文字与原因（`dependent_uninstantiated`、
+    `generic_lambda`、`target_not_indexed`、`macro_or_unrecognized` 四类
+    之一）写入旁路表 `unresolved_calls`，并在索引摘要中单列计数
+    （`unresolved calls recorded: N`），不混入 `unresolved edges dropped`。
+    查询侧由 `callees` 与 `context` 在已解析调用之后单列一段展示（JSON
+    提供 `unresolvedCalls` 字段，仅有未解析调用时 `callees` 正常返回退出
+    码 0）；`callers` 与钩子注入不展示该段。
+  - 其余延迟边（如 `type_alias`）仍保留三级级联（精确 `1.0` / 命名空间尾
+    部精确 `0.7` / 裸名唯一 `0.4`），虚派发边（`virtual_dispatch`）仍使
+    用 `1.0` / `0.7` / `0.4` / `0.0` 四档置信度。
+- 调用边卫生规则（在参考项目上实测）：跳过 `operator` 重载调用、非调用
+  语法表达式（如依赖成员字段访问）、显式转型关键字、编译器内部前缀
+  （`_M_`、`__`、`_X`）、标准库容器方法；按项目路径允许清单对被调方做
+  门控（定义文件位于已索引根之下的符号）。
 - 调用方解析：先经 `semantic_parent` 链找外围函数，其次用最小外围行范围
   映射（MEMBER_REF_EXPR 的链可能跳过方法本身——在参考项目上实测）。行
   范围映射在同一次遍历中按 TU 构建。
@@ -361,6 +387,37 @@ include 关系放在自己独立的小表 `includes` 中（一个在参考语料
   解析，则以实参数量为边属性产出 `specializes` 边——仍是零合成节点。若
   噪声大或慢：放弃并记录偏差。理由：当下零风险的声明保真，外加一次廉价
   的 C API 调用换来 libclang 真正能看到的唯一实例化关系。
+- 实例级依赖调用证据与查询面：不合成实例符号节点，而是在主走查结束后统一
+  从翻译单元语法树收集全部项目内模板实例使用点（涵盖函数体、全局变量与静态
+  成员初始化、类成员默认初始化器与形参默认实参等），再按先进先出的广度优先
+  次序逐层排空队列去走查实例函数体（单翻译单元默认预算 2,000 个实例体），
+  把依赖调用点的真实目标按实例写入旁路证据表 `template_call_evidence`，把
+  见到的实例与预算截断标记写入 `template_seen_instances`，把调用者命中具体
+  实例的使用点写入 `template_inst_calls`。查询侧（`callees`、`callers`、
+  `context`）支持主模板名（默认返回全部实例的并集且不截断，首行输出模板
+  提示并在 JSON 中附带 `template` 字段）与 `名字<实参>` 写法（在深度为零的
+  尖括号处切开，按词法记号规范化比对实例，仅返回该实例的调用目标或调用者；
+  未命中时列出已知实例）；`callers` 的深度 1 调用点同时标注所调实例。实例
+  写法每个实例一个样子：函数模板与成员函数模板的实例都带自己的模板实参
+  （`blend<int>`、`Plain::tmpl_member<double>`、`Box<int>::tmpl_member<int>`，
+  实参取自引擎对实例声明的精简打印并经词法切分定位平衡尖括号），首行提示
+  给出的是已知实例的真实写法，照着它查一定对得上。
+- 走查实现与预算只有一份：抽取层与分析层共用 `cg.clang.capi.instwalk` 里
+  同一套两阶段广度优先走查器（同源种子扫描、折回主模板、去重、逐层排空次序
+  与单翻译单元预算都在此唯一实现里），两层各自只提供遇到实例与体内调用点时
+  的处理回调，因此发现的实例集合、次序与截断点完全一致。无函数体定义的仅
+  声明实例不入队、不参与实例记账。被预算截断的实例两层都不走函数体——既不
+  产出证据，也不在分析层落下虚调用点与派发边，按“本源文件没有实例”处理。
+  已知边界：头缓存开启时抽取层对命中缓存的头文件只回放分区、跳过对应头文件
+  的种子扫描，分析层照常走查，两层的发现面在这些头文件里不相同（头缓存默认
+  关闭）。
+- 一个模板调用点被多个实参类型实例化成不同虚方法时，在 `call_sites`
+  表里按 `(caller_id, file_id, line, col, callee_key)` 各自独立成行，
+  不再把不同虚方法合并成单行（每行保留各自目标虚方法的被调方各列，与
+  实例入库的先后次序无关，编译数据库的两种顺序、增量与全量落出同一组
+  行）；只有命中同一目标虚方法的多个实例会在对应行上合并静态接收者类型
+  集合（`receiver_static`）。实例新增、缩减或归零时，按目标虚方法分别
+  重算存活行的静态接收者类型集合或删除失去全部实例支撑的对应行。
 
 ## 7. 线程策略
 

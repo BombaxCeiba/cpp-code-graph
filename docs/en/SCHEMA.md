@@ -41,7 +41,7 @@ CREATE TABLE meta (
     value TEXT NOT NULL
 ) WITHOUT ROWID;
 -- Seeded rows:
---   schema_version = <current schema version (21)>  (bumped on incompatible
+--   schema_version = <current schema version (22)>  (bumped on incompatible
 --                                 DDL change OR an extraction change that
 --                                 alters rows for unchanged sources; see
 --                                 section 4)
@@ -180,10 +180,16 @@ CREATE TABLE symbols (
     name_id       INTEGER NOT NULL REFERENCES str(id),   -- unqualified name
     ns_id         INTEGER NOT NULL REFERENCES str(id),   -- full namespace path ''
     sig_hash      INTEGER,          -- signed-64 reinterpretation of xxh3 (64-bit,
-                                    -- seed 0) over the canonical parameter-type
-                                    -- list. NULL for non-function-like kinds.
-                                    -- Overload identity without storing signature
-                                    -- text.
+                                    -- seed 0) over the comma-joined type-skeleton
+                                    -- spellings of the parameters (canonical
+                                    -- structural encoding by
+                                    -- cg::clang::arg_type_skeletons; top-level
+                                    -- const/volatile of function parameters
+                                    -- stripped, so _Bool/bool, an alias and its
+                                    -- underlying type, a declaration and its
+                                    -- definition agree). NULL for non-function-
+                                    -- like kinds. Overload identity without
+                                    -- storing signature text.
     file_id       INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     line          INTEGER NOT NULL, -- 1-based definition location
     col           INTEGER NOT NULL, -- 1-based
@@ -191,8 +197,12 @@ CREATE TABLE symbols (
                                     -- enclosing record for methods/fields/ctors/
                                     -- dtors/nested types; NULL otherwise
     flags         INTEGER NOT NULL DEFAULT 0,  -- bitfield, see §3
-    param_types   TEXT,             -- JSON array of canonical type spellings;
-                                    -- function-like kinds ONLY (resolution tier 1)
+    param_types   TEXT,             -- JSON array of display spellings;
+                                    -- function-like kinds ONLY. Display only:
+                                    -- resolution reads sig_hash, never this
+                                    -- column. Spelling as written in a C++ TU
+                                    -- whenever any C++ TU observes the
+                                    -- declaration (flags 0x800, from_cxx).
     template_params TEXT            -- JSON array; templates ONLY (sparse)
 );
 CREATE INDEX symbols_name   ON symbols(name_id);              -- query tier 1/2
@@ -216,8 +226,9 @@ CREATE TABLE edges (
                  -- line...). Edges are purged/re-extracted by this column.
     site_line    INTEGER NOT NULL,  -- 1-based line of the reference
     attrs        INTEGER NOT NULL DEFAULT 0,   -- bitfield, see §3
-    confidence   REAL NOT NULL DEFAULT 1.0,    -- resolution tier that created
-                 -- the edge: 1.0 exact / 0.7 ns-tail / 0.4 bare-name
+    confidence   REAL NOT NULL DEFAULT 1.0,    -- static calls are always 1.0;
+                 -- virtual_dispatch edges use 1.0 / 0.7 / 0.4 / 0.0;
+                 -- other deferred edges (e.g. type_alias) use 1.0 / 0.7 / 0.4
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -510,8 +521,99 @@ CREATE TABLE symbol_contributions (
 CREATE INDEX symbol_contributions_entry ON symbol_contributions(
     entry_id, sym_id);
 
--- v1 adds nothing else. (No FTS table: search tiers run over str/symbols —
--- measured fine at our scale; FTS5 is a documented LATER addition.)
+-- ---------------------------------------------------- unresolved calls ----
+-- Side table (schema v22): call sites whose target cannot be resolved to an
+-- exact symbol. Stores caller symbol, site location, source callee expression
+-- text, one of four reasons (dependent_uninstantiated, generic_lambda,
+-- target_not_indexed, macro_or_unrecognized), and whether the site originated
+-- from a dependent call inside a template body (is_dependent). Does not link to
+-- a target symbol and does not vote in symbol_contributions. Purged and
+-- rewritten per site_file_id with the rewrite set, and synchronized with the
+-- template side tables: sites with instantiation evidence are omitted,
+-- incremental transitions between evidenced and unevidenced delete or restore
+-- the row, and for is_dependent = 1 rows the reason is target_not_indexed when
+-- the primary template has at least one walked (truncated = 0) row in
+-- template_seen_instances and dependent_uninstantiated otherwise, refreshed on
+-- incremental transitions.
+CREATE TABLE unresolved_calls (
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    callee_text  TEXT    NOT NULL,
+    reason       TEXT    NOT NULL,
+    is_dependent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (src_id, site_file_id, site_line, site_col, callee_text)
+) WITHOUT ROWID;
+CREATE INDEX unresolved_calls_file ON unresolved_calls(site_file_id);
+
+-- ------------------------------------------- template instantiation evidence --
+-- Three side tables for template instantiations (schema v22): dependent
+-- calls inside a template body are resolved per instantiation. All three are
+-- owned by contribution entries (entry_id FK cascade): the commit stage
+-- replaces them entry by entry (old rows of the entry are deleted before the
+-- new ones are inserted), and they vanish with entry retirement or file erasure.
+-- template_call_evidence: for every instantiation body an entry walked, the
+-- exact target resolved at each dependent call site of the primary template;
+-- is_virtual separates static calls from virtual calls handed to dispatch
+-- analysis; static_receiver_key records the instantiation's true static
+-- receiver record key on virtual calls; callee_text / unresolved_reason keep
+-- the site's source text so the unresolved_calls row can be restored when the
+-- evidence is gone. The edge stage reads it: static targets become exact call
+-- edges and vote, while virtual targets synchronize per-callee virtual call
+-- site rows and their static receiver sets.
+CREATE TABLE template_call_evidence (
+    entry_id            INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id              INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id        INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line           INTEGER NOT NULL,
+    site_col            INTEGER NOT NULL,
+    dst_id              INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display        TEXT    NOT NULL DEFAULT '',   -- instantiation display, unique per instantiation
+    inst_usr            TEXT    NOT NULL DEFAULT '',   -- instantiation USR
+    callee_text         TEXT    NOT NULL DEFAULT '',
+    unresolved_reason   TEXT    NOT NULL DEFAULT '',
+    is_virtual          INTEGER NOT NULL DEFAULT 0,
+    static_receiver_key TEXT    NOT NULL DEFAULT '',   -- static receiver record key for virtual calls
+    PRIMARY KEY (entry_id, src_id, site_file_id, site_line, site_col, dst_id, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_call_evidence_site ON template_call_evidence(
+    src_id, site_file_id, site_line, site_col);
+CREATE INDEX template_call_evidence_dst ON template_call_evidence(dst_id);
+CREATE INDEX template_call_evidence_file ON template_call_evidence(
+    site_file_id);
+-- template_seen_instances: the instantiations an entry saw. truncated marks
+-- instantiations whose body was not walked because the per-TU walk budget ran
+-- out (read by the first-line query note and single-instantiation filtering; a
+-- truncated instantiation yields no evidence and leaves no virtual call site
+-- in the analysis stage either).
+CREATE TABLE template_seen_instances (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    truncated    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (entry_id, src_id, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_seen_instances_src ON template_seen_instances(src_id);
+-- template_inst_calls: call sites where a caller uses a project template
+-- instantiation. Read by the callers instantiation annotation and by
+-- per-instantiation filtering.
+CREATE TABLE template_inst_calls (
+    entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    caller_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    callee_id    INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line    INTEGER NOT NULL,
+    site_col     INTEGER NOT NULL,
+    inst_display TEXT    NOT NULL,
+    inst_usr     TEXT    NOT NULL,
+    PRIMARY KEY (entry_id, caller_id, callee_id, site_file_id, site_line, site_col, inst_usr)
+) WITHOUT ROWID;
+CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
 ```
 
 ## 3. Bitfield dictionaries (documented contract, not tables)
@@ -531,20 +633,45 @@ CREATE INDEX symbol_contributions_entry ON symbol_contributions(
 | 0x100 | is_const (methods — also the `\|c` unique_key suffix) |
 | 0x200 | external_body (symbol body lives outside the indexed roots) |
 | 0x400 | is_final (records — C++ final, evidence is the CXXFinalAttr child cursor) |
+| 0x800 | from_cxx (the stored display spelling of this row comes from a C++ TU; an incremental batch with C emitters only does not overwrite `param_types` or this bit) |
 
 `edges.attrs` for `extends`: bits 0-1 access (0 public, 1 protected, 2
 private), bit 2 is_virtual. For `calls`: bits 0-2 dispatch (0 direct, 1
-member, 2 virtual-dispatch suspected), bit 3 operator-filtered-out never
-reaches storage. For `specializes` (if the probe lands): bits 0-3 hold the
+member, 2 virtual-dispatch suspected), bit 3 (`0x08`) marks direct
+non-dependent call provenance, and bit 4 (`0x10`) marks template
+instantiation evidence provenance; when a direct call and a dependent call on
+the same line target the same symbol both bits are preserved via bitwise OR
+so targeted incremental pruning and single-instantiation query filtering
+never drop direct call edges. For `specializes` (if the probe lands): bits 0-3 hold the
 template argument count. For `uses`: bits 0-2 hold the declaration-site
 flavor that produced the edge (0 field, 1 param, 2 return, 3 local,
 4 variable); when a parameter and the return type reference the same record
 on one line the site folds (occurrences counts the repeats) and attrs keeps
 the first flavor in walk order (return, then params, then locals).
 
+Merge rule for attribute bits when the same site row is observed more than
+once (`cg::db::merge_edge_attrs`): only call edges OR the direct-call
+provenance bit (`0x08`) and the template-evidence provenance bit (`0x10`)
+into the stored value; every other bit of a call edge and every other edge
+type stays first-writer-wins. The in-batch site ledger, the edge-row
+conflict update and the targeted edge insert all apply the same rule, so
+building with waves off and with waves on yields the same row.
+
+Virtual call sites produced from template instantiations in `call_sites`:
+when one template call site is instantiated with several argument types into
+different virtual methods, each target virtual method gets its own row keyed
+by `(caller_id, file_id, line, col, callee_key)` (each row keeps its own
+`callee_id`, `callee_name`, `callee_ns`, `callee_parent`, `callee_sig`,
+`callee_const`, `method_id` and `method_key`, independent of the order in
+which instantiations were stored). Only instantiations that resolve to the
+same target virtual method merge their static receiver types into that row's
+`receiver_static` set; when instances are added, shrink, or vanish, each
+target virtual method's row has its static receiver set recomputed or is
+deleted independently.
+
 ## 4. Versioning and migration
 
-Current version: **21**. `meta.schema_version` is checked on every open.
+Current version: **22**. `meta.schema_version` is checked on every open.
 
 - **No cross-version migration is maintained while the project is
   unreleased.** A fresh db is created at the current version in one step;
@@ -618,9 +745,10 @@ constant factor of identical rows. Stage A folds the batch by `unique_key`
 in memory: insert order = first appearance (so `sym_id`s match a serial
 run), column payload = last emission (identical to the prepared upsert's
 last refresh). Stage B folds by `(src,dst,type,site_file,site_line)`:
-`occurrences` sum, `attrs`/`confidence` first-writer-wins (identical to the
-INSERT-DO-NOTHING + `occurrences = occurrences + ?` shape above). Only the
-folded rows touch SQLite; measured on the reference corpus this is ~17.6x fewer
+`occurrences` sum, `attrs` OR-ing only the two provenance bits of call
+edges and otherwise first-writer-wins, `confidence` first-writer-wins
+(identical to the INSERT-DO-NOTHING + `occurrences = occurrences + ?` shape
+above). Only the folded rows touch SQLite; measured on the reference corpus this is ~17.6x fewer
 symbol statements and ~7.2x fewer edge statements.
 
 **Failure records (v7).** A failed (file, digest) entry writes one

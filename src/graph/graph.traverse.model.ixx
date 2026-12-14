@@ -73,6 +73,17 @@ export namespace cg::graph
         FamilyEstimate
     };
 
+    /** @brief 模板查询的实例化上下文信息（供首行提示与 JSON 字段渲染共用）。 */
+    struct TemplateQueryInfo
+    {
+        bool                                     is_template = false;
+        std::string                              selected_inst_display;
+        std::string                              selected_inst_usr;
+        std::vector<cg::db::TemplateSeenInstRow> instances;
+        std::size_t                              truncated_instances = 0;
+        bool                                     selected_truncated = false;
+    };
+
     /** @brief 邻域走查到达的一个符号，处于其最短深度。 */
     struct NeighborEntry
     {
@@ -101,6 +112,13 @@ export namespace cg::graph
         std::uint32_t dispatch_attrs = 0;
         /** @brief 派发证据状态（Off 模式恒为 None）。 */
         DispatchStatus dispatch_status = DispatchStatus::None;
+        /** @brief 该调用点命中的模板实例写法列表（仅 callers 深度 1 填充）。 */
+        std::vector<std::string> template_instances;
+        /** @brief 按模板实例过滤时保留的精确站点文件（空表示走默认站点查找）。
+         */
+        std::optional<cg::db::FileId> inst_site_file;
+        /** @brief 按模板实例过滤时保留的精确站点行号。 */
+        int inst_site_line = 0;
     };
 
     /** @brief 邻域走查结果。 */
@@ -119,6 +137,10 @@ export namespace cg::graph
          *        必须显式标注，绝不静默）。
          */
         std::int64_t dispatch_stale_files = 0;
+        /** @brief 模板查询上下文（非模板符号 is_template 为假）。 */
+        TemplateQueryInfo template_info;
+        /** @brief 被查符号的未解析调用点（仅 callees 填充，callers 为空）。 */
+        std::vector<cg::db::UnresolvedCallRow> unresolved_calls;
     };
 
     /** @brief 影响面的一个深度层（第 1 层 = 直接）。 */
@@ -236,6 +258,7 @@ export namespace cg::graph
         cg::db::EdgeRow   edge;
         cg::db::SymId     family_origin = 0; // 贡献此边的家族成员（0 = 自身）
         DispatchStatus    dispatch_status = DispatchStatus::None;
+        std::vector<std::string> template_instances;
     };
 
     /** @brief 360 度视图：符号本身加全部出入边。 */
@@ -246,8 +269,13 @@ export namespace cg::graph
         std::vector<ContextEdge>   outgoing;
         std::vector<cg::db::SymId> family; // 覆盖族（合并视图）
         DispatchMode               dispatch_mode = DispatchMode::Off;
-        /** @brief 派发数据滞后于索引的文件数（延迟收敛；渲染层须标注）。 */
+        /** @brief 派发数据滞后于索引的文件数（延迟收敛；>0 时渲染层须标注）。
+         */
         std::int64_t dispatch_stale_files = 0;
+        /** @brief 模板查询上下文（非模板符号 is_template 为假）。 */
+        TemplateQueryInfo template_info;
+        /** @brief 本符号体内的未解析调用点列表。 */
+        std::vector<cg::db::UnresolvedCallRow> unresolved_calls;
     };
 
     /**

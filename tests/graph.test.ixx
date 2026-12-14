@@ -3257,15 +3257,49 @@ namespace
     /** @brief 按指定编译器与标准开关拼装 compile_commands 条目 JSON 文本。 */
     [[nodiscard]]
     auto lang_cdb_item(
-        const std::string& root,
-        const std::string& file,
-        std::string_view   compiler,
-        std::string_view   std_flag) -> std::string
+        const std::string&                root,
+        const std::string&                file,
+        std::string_view                  compiler,
+        std::string_view                  std_flag,
+        std::span<const std::string_view> extra_args = {}) -> std::string
     {
-        return "{\"directory\":" + q(root) + ",\"file\":" + q(file)
-               + ",\"arguments\":[\"" + std::string{compiler} + "\",\"-I\","
-               + q(root) + ",\"" + std::string{std_flag} + "\",\"-c\","
-               + q(file) + "]}";
+        std::string out = "{\"directory\":" + q(root) + ",\"file\":" + q(file)
+                          + ",\"arguments\":[\"" + std::string{compiler}
+                          + "\",\"-I\"," + q(root) + ",\""
+                          + std::string{std_flag} + "\"";
+        for (const std::string_view arg : extra_args)
+        {
+            out += "," + q(std::string{arg});
+        }
+        out += ",\"-c\"," + q(file) + "]}";
+        return out;
+    }
+
+    /** @brief 基于 lang_cdb_item 拼装带额外外部头目录的多文件
+     * compile_commands。 */
+    [[nodiscard]]
+    auto ext_inc_cdb_json(
+        const std::string&                proj_root,
+        const std::string&                ext_inc,
+        std::span<const std::string_view> rel_files) -> std::string
+    {
+        const std::array<std::string_view, 2> extra{"-I", ext_inc};
+        std::string                           out = "[";
+        for (std::size_t i = 0; i < rel_files.size(); ++i)
+        {
+            if (i > 0)
+            {
+                out += ",";
+            }
+            out += lang_cdb_item(
+                proj_root,
+                proj_root + "/" + std::string{rel_files[i]},
+                "c++",
+                "-std=c++23",
+                extra);
+        }
+        out += "]";
+        return out;
     }
 
     /// compile_commands 条目的 JSON 文本（clang++ 直调形态，无附加旗标）。
@@ -4065,13 +4099,54 @@ namespace
         e1.dst.meta.sig_hash = static_cast<std::int64_t>(0x778899AABBCCDDEEULL);
         e1.dst.meta.const_method = true;
         e1.dst.meta.kind = cg::extract::SymKind::Method;
-        e1.dst.meta.arg_dep = true;
         e1.kind = cg::extract::EdgeKind::Calls;
         e1.site_file = "e:/proj/inc/header.hpp";
         e1.site_line = 45;
+        e1.site_col = 17;
         e1.attrs = cg::extract::edge_attrs::dispatch_member;
         e1.occurrences = 3;
         p.edges.push_back(e1);
+
+        cg::extract::UnresolvedCallRec uc;
+        uc.src_key = fn.unique_key;
+        uc.site_file = "e:/proj/inc/header.hpp";
+        uc.site_line = 48;
+        uc.site_col = 9;
+        uc.callee_text = "std::string";
+        uc.reason = cg::extract::UnresolvedCallReason::DependentUninstantiated;
+        p.unresolved_calls.push_back(uc);
+
+        cg::extract::InstCallEvidence ev;
+        ev.src_key = fn.unique_key;
+        ev.site_file = "e:/proj/inc/header.hpp";
+        ev.site_line = 45;
+        ev.site_col = 17;
+        ev.dst_meta = e1.dst.meta;
+        ev.is_virtual = false;
+        ev.inst_display = "demo::Engine::work<int>";
+        ev.inst_usr = "c:@S@Engine@F@work<#I>#";
+        ev.callee_text = "self.helper";
+        ev.unresolved_reason =
+            cg::extract::UnresolvedCallReason::DependentUninstantiated;
+        ev.static_receiver_key = "record|demo|Engine|e:/proj/inc/header.hpp";
+        p.inst_evidence.push_back(ev);
+
+        cg::extract::InstSeenRec seen;
+        seen.primary_key = fn.unique_key;
+        seen.inst_display = ev.inst_display;
+        seen.inst_usr = ev.inst_usr;
+        seen.truncated = true;
+        p.inst_seen.push_back(seen);
+
+        cg::extract::InstCallSiteRec cs;
+        cs.caller_key = "fn:main:e:/proj/src/main.cpp:0";
+        cs.primary_key = fn.unique_key;
+        cs.site_file = "e:/proj/src/main.cpp";
+        cs.site_line = 12;
+        cs.site_col = 5;
+        cs.inst_display = ev.inst_display;
+        cs.inst_usr = ev.inst_usr;
+        p.inst_call_sites.push_back(cs);
 
         cg::extract::IncludeRec inc;
         inc.file = "e:/proj/inc/header.hpp";
@@ -4143,11 +4218,78 @@ namespace
                         && ge.dst.meta.sig_hash == e1.dst.meta.sig_hash
                         && ge.dst.meta.const_method == e1.dst.meta.const_method
                         && ge.dst.meta.kind == e1.dst.meta.kind
-                        && ge.dst.meta.arg_dep == e1.dst.meta.arg_dep
                         && ge.kind == e1.kind && ge.site_file == e1.site_file
-                        && ge.site_line == e1.site_line && ge.attrs == e1.attrs
+                        && ge.site_line == e1.site_line
+                        && ge.site_col == e1.site_col && ge.attrs == e1.attrs
                         && ge.occurrences == e1.occurrences,
                     "headcache edge roundtrips field-for-field");
+            }
+            cg::test::check(
+                r,
+                got.unresolved_calls.size() == 1,
+                "headcache unresolved_calls count roundtrips");
+            if (got.unresolved_calls.size() == 1)
+            {
+                const cg::extract::UnresolvedCallRec& gu =
+                    got.unresolved_calls[0];
+                cg::test::check(
+                    r,
+                    gu.src_key == uc.src_key && gu.site_file == uc.site_file
+                        && gu.site_line == uc.site_line
+                        && gu.site_col == uc.site_col
+                        && gu.callee_text == uc.callee_text
+                        && gu.reason == uc.reason,
+                    "headcache unresolved_call roundtrips field-for-field");
+            }
+            cg::test::check(
+                r,
+                got.inst_evidence.size() == 1 && got.inst_seen.size() == 1
+                    && got.inst_call_sites.size() == 1,
+                "headcache inst_evidence, inst_seen, and inst_call_sites "
+                "counts roundtrip");
+            if (got.inst_evidence.size() == 1)
+            {
+                const cg::extract::InstCallEvidence& gev = got.inst_evidence[0];
+                cg::test::check(
+                    r,
+                    gev.src_key == ev.src_key && gev.site_file == ev.site_file
+                        && gev.site_line == ev.site_line
+                        && gev.site_col == ev.site_col
+                        && gev.dst_meta.name == ev.dst_meta.name
+                        && gev.dst_meta.sig_hash == ev.dst_meta.sig_hash
+                        && gev.is_virtual == ev.is_virtual
+                        && gev.inst_display == ev.inst_display
+                        && gev.inst_usr == ev.inst_usr
+                        && gev.callee_text == ev.callee_text
+                        && gev.unresolved_reason == ev.unresolved_reason
+                        && gev.static_receiver_key == ev.static_receiver_key,
+                    "headcache inst_evidence roundtrips field-for-field");
+            }
+            if (got.inst_seen.size() == 1)
+            {
+                const cg::extract::InstSeenRec& gs = got.inst_seen[0];
+                cg::test::check(
+                    r,
+                    gs.primary_key == seen.primary_key
+                        && gs.inst_display == seen.inst_display
+                        && gs.inst_usr == seen.inst_usr
+                        && gs.truncated == seen.truncated,
+                    "headcache inst_seen roundtrips field-for-field");
+            }
+            if (got.inst_call_sites.size() == 1)
+            {
+                const cg::extract::InstCallSiteRec& gcs =
+                    got.inst_call_sites[0];
+                cg::test::check(
+                    r,
+                    gcs.caller_key == cs.caller_key
+                        && gcs.primary_key == cs.primary_key
+                        && gcs.site_file == cs.site_file
+                        && gcs.site_line == cs.site_line
+                        && gcs.site_col == cs.site_col
+                        && gcs.inst_display == cs.inst_display
+                        && gcs.inst_usr == cs.inst_usr,
+                    "headcache inst_call_sites roundtrips field-for-field");
             }
             if (got.includes.size() == 1)
             {
@@ -4160,13 +4302,13 @@ namespace
             }
         }
 
-        // 旧格式版本号（3）必须被拒绝。
+        // 旧格式版本号（4）必须被拒绝。
         std::string stale = blob;
-        stale[0] = static_cast<char>(3);
+        stale[0] = static_cast<char>(4);
         cg::test::check(
             r,
             !cg::graph::headcache::detail::decode_partition(stale).has_value(),
-            "headcache rejects stale payload format version 3");
+            "headcache rejects stale payload format version 4");
     }
 
     /**
@@ -4438,9 +4580,2284 @@ namespace
         }
     }
 
+    /**
+     * @brief 按参数类型文本子串从同名重载候选里挑出目标符号编号。
+     */
+    [[nodiscard]]
+    auto find_overload_with_param(
+        db::GraphStore&  store,
+        std::string_view name,
+        std::string_view param_substr) -> db::SymId
+    {
+        for (const db::SymbolRow& m :
+             db::find_symbols(store, name, db::SymbolFilter{}).matches)
+        {
+            if (m.name == name && m.param_types.has_value()
+                && m.param_types->find(param_substr) != std::string::npos)
+            {
+                return m.id;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * @brief 收集指定符号的投票条目所对应的文件名集合（用于验证记账归属）。
+     */
+    [[nodiscard]]
+    auto voter_file_names(db::GraphStore& store, db::SymId sym)
+        -> std::set<std::string>
+    {
+        std::unordered_map<db::FileId, std::string> name_by_id;
+        for (const db::FileRow& f : db::all_files(store))
+        {
+            name_by_id.emplace(
+                f.id,
+                fs::path{f.path}.filename().generic_string());
+        }
+        std::set<std::string> out;
+        for (const auto& [fid, digest] : store.voters_of_symbol(sym))
+        {
+            static_cast<void>(digest);
+            if (const auto it = name_by_id.find(fid); it != name_by_id.end())
+            {
+                out.insert(it->second);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief 提取全库边表的归一化文本集合（用于跨顺序与开波/关波逐行比对）。
+     */
+    [[nodiscard]]
+    auto normalized_edge_bag(db::GraphStore& store)
+        -> std::multiset<std::string>
+    {
+        std::unordered_map<db::SymId, std::string>  sym_key;
+        std::unordered_map<db::FileId, std::string> file_name;
+        for (const db::FullSymbolRow& s : db::all_symbol_rows(store))
+        {
+            sym_key.emplace(s.id, s.unique_key);
+        }
+        for (const db::FileRow& f : db::all_files(store))
+        {
+            file_name.emplace(
+                f.id,
+                fs::path{f.path}.filename().generic_string());
+        }
+        std::multiset<std::string> out;
+        for (const db::EdgeRow& e : db::all_edges(store))
+        {
+            out.insert(
+                std::format(
+                    "{} -> {} | {} | {}:{} | {} | {} | {}",
+                    sym_key[e.src],
+                    sym_key[e.dst],
+                    static_cast<int>(e.type),
+                    file_name[e.site_file],
+                    e.site_line,
+                    e.attrs,
+                    e.confidence,
+                    e.occurrences));
+        }
+        return out;
+    }
+
+    /**
+     * @brief 行为级用例：有实例的模板函数体内依赖调用精确连到真正被调用的
+     *        重载、把握 1.0，不再按名字猜到桶首的另一个重载。
+     */
+    void template_dependent_call_exact_by_instantiation(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-tpl-dep-exact-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "main.cpp",
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x * 2.0); }\n"
+            "template <class T>\n"
+            "int wrap(T v) { return pick(v); }\n"
+            "int entry() { return wrap(2.5); }\n");
+        const std::string cdb =
+            "[" + plain_cdb_item(root_dir, root_dir + "/main.cpp") + "]";
+        scratch.put(base / "compile_commands.json", cdb);
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, root_dir, cdb_path);
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "template dependent call fixture indexes cleanly");
+
+        const db::SymId wrap_id = find_one(store, "wrap", r, "wrap");
+        const db::SymId pick_int =
+            find_overload_with_param(store, "pick", "int");
+        const db::SymId pick_dbl =
+            find_overload_with_param(store, "pick", "double");
+        cg::test::check(
+            r,
+            wrap_id != 0 && pick_int != 0 && pick_dbl != 0,
+            "wrap and both pick overloads exist");
+        if (wrap_id == 0 || pick_int == 0 || pick_dbl == 0)
+        {
+            return;
+        }
+        const std::vector<db::EdgeRow> edges =
+            db::edges_of(store, wrap_id, true, db::EdgeType::Calls);
+        bool to_dbl_exact = false;
+        bool to_int_any = false;
+        for (const db::EdgeRow& e : edges)
+        {
+            if (e.dst == pick_dbl && e.confidence == 1.0)
+            {
+                to_dbl_exact = true;
+            }
+            if (e.dst == pick_int)
+            {
+                to_int_any = true;
+            }
+        }
+        cg::test::check(
+            r,
+            to_dbl_exact && !to_int_any,
+            "instantiated wrap(2.5) calls pick(double) at confidence 1.0 and "
+            "never guesses pick(int)");
+    }
+
+    /**
+     * @brief 三种成员形态（普通类成员函数模板、类模板成员函数模板、类模板
+     *        普通成员函数）与重载分流记账，以及走查预算汇总计数。
+     */
+    void template_inst_forms_and_overloads(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-tpl-forms-graph-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "defs.hpp",
+            "#pragma once\n"
+            "int pick(int x);\n"
+            "int pick(double x);\n"
+            "struct Plain {\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n"
+            "template <class U>\n"
+            "struct Box {\n"
+            "    int plain_member(U v) { return pick(v); }\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n");
+        scratch.put(
+            base / "defs.cpp",
+            "#include \"defs.hpp\"\n"
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x); }\n");
+        scratch.put(
+            base / "user.cpp",
+            "#include \"defs.hpp\"\n"
+            "int use_all() {\n"
+            "    Plain p; Box<int> bi; Box<double> bd;\n"
+            "    return p.tmpl_member(1) + p.tmpl_member(2.5)\n"
+            "        + bi.plain_member(1) + bd.plain_member(2.5)\n"
+            "        + bi.tmpl_member(1) + bd.tmpl_member(2.5);\n"
+            "}\n");
+        const std::string cdb =
+            "[" + plain_cdb_item(root_dir, root_dir + "/defs.cpp") + ","
+            + plain_cdb_item(root_dir, root_dir + "/user.cpp") + "]";
+        scratch.put(base / "compile_commands.json", cdb);
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, root_dir, cdb_path);
+        cg::test::check(
+            r,
+            sum.failed == 0 && sum.inst_bodies_seen == 6
+                && sum.inst_bodies_truncated == 0,
+            std::format(
+                "all 6 member template instances indexed cleanly "
+                "(seen={}, trunc={})",
+                sum.inst_bodies_seen,
+                sum.inst_bodies_truncated));
+
+        const db::SymId pick_int =
+            find_overload_with_param(store, "pick", "int");
+        const db::SymId pick_dbl =
+            find_overload_with_param(store, "pick", "double");
+        const db::SymId plain_tm =
+            find_one(store, "Plain::tmpl_member", r, "Plain::tmpl_member");
+        const db::SymId box_pm =
+            find_one(store, "Box::plain_member", r, "Box::plain_member");
+        const db::SymId box_tm =
+            find_one(store, "Box::tmpl_member", r, "Box::tmpl_member");
+        if (pick_int == 0 || pick_dbl == 0 || plain_tm == 0 || box_pm == 0
+            || box_tm == 0)
+        {
+            return;
+        }
+        const std::vector<db::EdgeRow> all = db::all_edges(store);
+        for (const db::SymId src : {plain_tm, box_pm, box_tm})
+        {
+            cg::test::check(
+                r,
+                has_exact_call(all, src, pick_int)
+                    && has_exact_call(all, src, pick_dbl),
+                "each template form resolves to both overloads at 1.0");
+            cg::test::check(
+                r,
+                store.template_seen_instances_of(src).size() == 2,
+                "template_seen_instances stores both instantiations");
+        }
+        const std::set<std::string> int_voters =
+            voter_file_names(store, pick_int);
+        const std::set<std::string> dbl_voters =
+            voter_file_names(store, pick_dbl);
+        cg::test::check(
+            r,
+            int_voters.contains("user.cpp") && dbl_voters.contains("user.cpp"),
+            "overload targets each receive a contribution vote from user.cpp");
+    }
+
+    /**
+     * @brief 跨源文件借证据与编译数据库顺序无关：本源文件无实例时不记账、
+     *        借另一文件的证据连精确边；全项目无实例不猜边不记账；两种编译
+     *        数据库顺序（含开波/关波）结果逐行相同。
+     */
+    void template_cross_tu_borrow_and_order(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-tpl-cross-tu-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "api.hpp",
+            "#pragma once\n"
+            "int pick(int x);\n"
+            "int pick(double x);\n"
+            "int solo(int x);\n"
+            "template <class T>\n"
+            "int wrap(T v) { return pick(v); }\n"
+            "template <class T>\n"
+            "int unused_wrap(T v) { return solo(v); }\n");
+        scratch.put(
+            base / "defs.cpp",
+            "#include \"api.hpp\"\n"
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x); }\n"
+            "int solo(int x) { return x * 3; }\n");
+        scratch.put(
+            base / "a.cpp",
+            "#include \"api.hpp\"\n"
+            "int use_a() { return wrap(1); }\n");
+        scratch.put(
+            base / "b.cpp",
+            "#include \"api.hpp\"\n"
+            "int use_b() { return wrap(2.5); }\n");
+        scratch.put(
+            base / "c.cpp",
+            "#include \"api.hpp\"\n"
+            "int use_c() { return 0; }\n");
+
+        const std::string e_defs =
+            plain_cdb_item(root_dir, root_dir + "/defs.cpp");
+        const std::string e_a = plain_cdb_item(root_dir, root_dir + "/a.cpp");
+        const std::string e_b = plain_cdb_item(root_dir, root_dir + "/b.cpp");
+        const std::string e_c = plain_cdb_item(root_dir, root_dir + "/c.cpp");
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("2");
+            }
+            const std::string          arm = wave ? "[wave] " : "[classic] ";
+            std::multiset<std::string> bags[2];
+            for (int order = 0; order < 2; ++order)
+            {
+                const std::string cdb_name =
+                    order == 0 ? "cdb_fwd.json" : "cdb_rev.json";
+                const std::string text =
+                    order == 0
+                        ? "[" + e_defs + "," + e_a + "," + e_b + "," + e_c + "]"
+                        : "[" + e_c + "," + e_b + "," + e_a + "," + e_defs
+                              + "]";
+                scratch.put(base / cdb_name, text);
+                const std::string cdb_path =
+                    cg::util::norm_path((base / cdb_name).generic_string());
+                db::GraphStore store{":memory:"};
+                const auto sum = run_memory_index(store, root_dir, cdb_path);
+                cg::test::check(
+                    r,
+                    sum.failed == 0,
+                    arm + cdb_name + " indexes cleanly");
+                bags[order] = normalized_edge_bag(store);
+
+                const db::SymId wrap_id = find_one(store, "wrap", r, "wrap");
+                const db::SymId unused_id =
+                    find_one(store, "unused_wrap", r, "unused_wrap");
+                const db::SymId pick_int =
+                    find_overload_with_param(store, "pick", "int");
+                const db::SymId pick_dbl =
+                    find_overload_with_param(store, "pick", "double");
+                const db::SymId solo_id = find_one(store, "solo", r, "solo");
+                if (wrap_id == 0 || unused_id == 0 || pick_int == 0
+                    || pick_dbl == 0 || solo_id == 0)
+                {
+                    continue;
+                }
+                const std::vector<db::EdgeRow> all = db::all_edges(store);
+                cg::test::check(
+                    r,
+                    has_exact_call(all, wrap_id, pick_int)
+                        && has_exact_call(all, wrap_id, pick_dbl),
+                    arm + cdb_name
+                        + " borrows cross-TU evidences for both pick overloads");
+                cg::test::check(
+                    r,
+                    db::edges_of(store, unused_id, true, db::EdgeType::Calls)
+                        .empty(),
+                    arm + cdb_name
+                        + " uninstantiated template never guesses call edge");
+
+                const std::set<std::string> v_int =
+                    voter_file_names(store, pick_int);
+                const std::set<std::string> v_dbl =
+                    voter_file_names(store, pick_dbl);
+                const std::set<std::string> v_solo =
+                    voter_file_names(store, solo_id);
+                cg::test::check(
+                    r,
+                    v_int == std::set<std::string>{"a.cpp", "defs.cpp"},
+                    arm + cdb_name
+                        + " pick(int) voted only by defs.cpp and a.cpp");
+                cg::test::check(
+                    r,
+                    v_dbl == std::set<std::string>{"b.cpp", "defs.cpp"},
+                    arm + cdb_name
+                        + " pick(double) voted only by defs.cpp and b.cpp");
+                cg::test::check(
+                    r,
+                    v_solo == std::set<std::string>{"defs.cpp"},
+                    arm + cdb_name + " solo never receives guess votes");
+            }
+            cg::test::check(
+                r,
+                bags[0] == bags[1],
+                arm
+                    + "forward and reverse compile_commands orders match row "
+                      "for row");
+        }
+    }
+
+    /**
+     * @brief 行为级用例（修前必红）：调用边不再按名字猜测，模板体内的未解析
+     *        调用（如 ext::string(k)）以及无精确定义的普通调用不会错连到库内
+     *        同名的无关符号，不增加跨翻译单元猜边票，也不污染 unresolved 计数。
+     *
+     * @internal 仅调用既有公开接口，确保在本次改动前的代码上可直接编译并在
+     *           行为断言上失败。
+     */
+    void no_guess_template_call_to_unrelated_symbol(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-noguess-red-");
+        const fs::path proj = scratch.base / "proj";
+        const fs::path ext = scratch.base / "ext";
+        fs::create_directories(proj);
+        fs::create_directories(ext);
+        const std::string proj_root =
+            cg::util::norm_path(proj.generic_string());
+        const std::string ext_inc = cg::util::norm_path(ext.generic_string());
+
+        scratch.put(
+            ext / "ext_string.hpp",
+            "#pragma once\n"
+            "namespace ext {\n"
+            "struct string { explicit string(int) {} };\n"
+            "}\n");
+        scratch.put(
+            proj / "unrelated.cpp",
+            "namespace testing {\n"
+            "struct FakeFilePath {\n"
+            "    const char* string() const { return \"\"; }\n"
+            "};\n"
+            "}\n"
+            "int probe_fn(int x) { return x; }\n"
+            "namespace other {\n"
+            "int unique_fn(int x) { return x + 1; }\n"
+            "}\n");
+        scratch.put(
+            proj / "caller.cpp",
+            "#include \"ext_string.hpp\"\n"
+            "int probe_fn(double x);\n"
+            "int unique_fn(double x);\n"
+            "template <class T>\n"
+            "int parse_accepted(T k) {\n"
+            "    auto s = ext::string(k);\n"
+            "    (void)s;\n"
+            "    return 0;\n"
+            "}\n"
+            "int plain_caller() {\n"
+            "    return probe_fn(1.5) + unique_fn(2.5);\n"
+            "}\n");
+
+        const std::array<std::string_view, 2> files{
+            "unrelated.cpp",
+            "caller.cpp"};
+        scratch.put(
+            proj / "compile_commands.json",
+            ext_inc_cdb_json(proj_root, ext_inc, files));
+        const std::string cdb_path = cg::util::norm_path(
+            (proj / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, proj_root, cdb_path);
+        cg::test::check(r, sum.failed == 0, "noguess corpus indexes cleanly");
+        cg::test::check(
+            r,
+            sum.unresolved == 0,
+            "unlinked call sites do not inflate unresolved edges dropped");
+
+        const db::SymId tpl_id =
+            find_one(store, "parse_accepted", r, "parse_accepted");
+        const db::SymId plain_id =
+            find_one(store, "plain_caller", r, "plain_caller");
+        const db::SymId fake_str_id = find_one(
+            store,
+            "testing::FakeFilePath::string",
+            r,
+            "FakeFilePath::string");
+        const db::SymId probe_id = find_one(store, "probe_fn", r, "probe_fn");
+        const db::SymId unique_id =
+            find_one(store, "other::unique_fn", r, "other::unique_fn");
+        if (tpl_id != 0 && plain_id != 0 && fake_str_id != 0 && probe_id != 0
+            && unique_id != 0)
+        {
+            cg::test::check(
+                r,
+                db::edges_of(store, tpl_id, true, db::EdgeType::Calls).empty(),
+                "template ext::string(k) does not link to FakeFilePath::string");
+            cg::test::check(
+                r,
+                db::edges_of(store, plain_id, true, db::EdgeType::Calls)
+                    .empty(),
+                "mismatched calls do not fall back to 0.7 or 0.4 guess edges");
+            cg::test::check(
+                r,
+                voter_file_names(store, fake_str_id)
+                    == std::set<std::string>{"unrelated.cpp"},
+                "FakeFilePath::string keeps its definition vote without guess votes");
+            cg::test::check(
+                r,
+                voter_file_names(store, probe_id)
+                    == std::set<std::string>{"unrelated.cpp"},
+                "probe_fn keeps its definition vote without 0.7 guess votes");
+            cg::test::check(
+                r,
+                voter_file_names(store, unique_id)
+                    == std::set<std::string>{"unrelated.cpp"},
+                "unique_fn keeps its definition vote without 0.4 guess votes");
+        }
+    }
+
+    /** @brief 检查指定符号的未解析调用表记录中是否包含目标文字与原因。 */
+    [[nodiscard]]
+    auto has_db_unresolved_call(
+        const std::vector<db::UnresolvedCallRow>& rows,
+        std::string_view                          text,
+        std::string_view                          reason) -> bool
+    {
+        for (const db::UnresolvedCallRow& row : rows)
+        {
+            if (row.callee_text == text && row.reason == reason)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 未解析调用表全四类落表、不记账、汇总单列计数，同时保留类型别名边。
+     */
+    void unresolved_calls_recorded_and_alias_preserved(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-unres-table-");
+        const fs::path proj = scratch.base / "proj";
+        const fs::path ext = scratch.base / "ext";
+        fs::create_directories(proj);
+        fs::create_directories(ext);
+        const std::string proj_root =
+            cg::util::norm_path(proj.generic_string());
+        const std::string ext_inc = cg::util::norm_path(ext.generic_string());
+
+        scratch.put(
+            ext / "ext_string.hpp",
+            "#pragma once\n"
+            "namespace ext {\n"
+            "struct string { explicit string(int) {} };\n"
+            "void bar(int);\n"
+            "void bar(double);\n"
+            "}\n");
+        scratch.put(
+            proj / "defs.cpp",
+            "namespace detail {\n"
+            "struct Target { int v; };\n"
+            "using Handle = Target;\n"
+            "}\n"
+            "namespace testing {\n"
+            "struct FakeFilePath { const char* string() const { return \"\"; } };\n"
+            "}\n");
+        scratch.put(
+            proj / "sites.cpp",
+            "#include \"ext_string.hpp\"\n"
+            "#define CALL_M(x) ext::bar(x)\n"
+            "int missing_def(int x);\n"
+            "template <class T>\n"
+            "int tmpl_uninst(T k) {\n"
+            "    auto s = ext::string(k);\n"
+            "    CALL_M(k);\n"
+            "    (void)s;\n"
+            "    return 0;\n"
+            "}\n"
+            "int lambda_and_missing() {\n"
+            "    auto f = [](const auto& payload) { payload.run(); };\n"
+            "    (void)f;\n"
+            "    return missing_def(1);\n"
+            "}\n");
+
+        const std::array<std::string_view, 2> files{"defs.cpp", "sites.cpp"};
+        scratch.put(
+            proj / "compile_commands.json",
+            ext_inc_cdb_json(proj_root, ext_inc, files));
+        const std::string cdb_path = cg::util::norm_path(
+            (proj / "compile_commands.json").generic_string());
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("1");
+            }
+            const std::string arm = wave ? "[wave] " : "[classic] ";
+            db::GraphStore    store{":memory:"};
+            const auto sum = run_memory_index(store, proj_root, cdb_path);
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.unresolved == 0
+                    && sum.unresolved_calls == 4
+                    && store.count_unresolved_calls() == 4,
+                arm + "all four unresolved call categories counted separately");
+
+            const db::SymId tpl_id =
+                find_one(store, "tmpl_uninst", r, "tmpl_uninst");
+            const db::SymId lam_id =
+                find_one(store, "lambda_and_missing", r, "lambda_and_missing");
+            const db::SymId alias_id =
+                find_one(store, "detail::Handle", r, "detail::Handle");
+            const db::SymId target_id =
+                find_one(store, "detail::Target", r, "detail::Target");
+            const db::SymId fake_id = find_one(
+                store,
+                "testing::FakeFilePath::string",
+                r,
+                "FakeFilePath::string");
+            if (tpl_id != 0 && lam_id != 0 && alias_id != 0 && target_id != 0
+                && fake_id != 0)
+            {
+                const auto tpl_rows = store.unresolved_calls_of(tpl_id);
+                const auto lam_rows = store.unresolved_calls_of(lam_id);
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        tpl_rows,
+                        "ext::string",
+                        "dependent_uninstantiated"),
+                    arm + "records ext::string as dependent_uninstantiated");
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        tpl_rows,
+                        "bar",
+                        "macro_or_unrecognized"),
+                    arm + "records bar from CALL_M as macro_or_unrecognized");
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        lam_rows,
+                        "payload.run",
+                        "generic_lambda"),
+                    arm + "records payload.run as generic_lambda");
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        lam_rows,
+                        "missing_def",
+                        "target_not_indexed"),
+                    arm + "records missing_def as target_not_indexed");
+                cg::test::check(
+                    r,
+                    db::edges_of(store, tpl_id, true, db::EdgeType::Calls)
+                            .empty()
+                        && db::edges_of(
+                               store,
+                               lam_id,
+                               true,
+                               db::EdgeType::Calls)
+                               .empty(),
+                    arm + "unresolved calls emit zero Calls edges");
+                cg::test::check(
+                    r,
+                    voter_file_names(store, fake_id)
+                        == std::set<std::string>{"defs.cpp"},
+                    arm + "definition vote of unlinked symbol stays intact");
+                const auto alias_edges = db::edges_of(
+                    store,
+                    alias_id,
+                    true,
+                    db::EdgeType::TypeAlias);
+                cg::test::check(
+                    r,
+                    alias_edges.size() == 1 && alias_edges[0].dst == target_id
+                        && alias_edges[0].confidence == 0.4,
+                    arm + "type_alias edge keeps 0.4 tier resolution");
+            }
+        }
+    }
+
+    /**
+     * @brief 同名候选并存类模板与普通结构体时，无签名的类型别名边回退到
+     *        唯一模板候选（把握 0.4）；同场景的调用边不按名猜测。
+     */
+    void type_alias_unique_template_fallback(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-alias-tmpl-fallback-");
+        const fs::path    proj = scratch.base / "proj";
+        const std::string proj_root =
+            cg::util::norm_path(proj.generic_string());
+        scratch.put(
+            proj / "defs.cpp",
+            "namespace tpl {\n"
+            "template <class T>\n"
+            "struct Shape { T v; };\n"
+            "}\n"
+            "namespace plain {\n"
+            "struct Shape { int v; };\n"
+            "using ShapeAlias = Shape;\n"
+            "}\n"
+            "namespace lib {\n"
+            "int Shape(int x) { return x; }\n"
+            "}\n");
+        scratch.put(
+            proj / "caller.cpp",
+            "int Shape(int);\n"
+            "int call_guess() { return Shape(1); }\n");
+        scratch.put(
+            proj / "compile_commands.json",
+            "[" + plain_cdb_item(proj_root, proj_root + "/defs.cpp") + ","
+                + plain_cdb_item(proj_root, proj_root + "/caller.cpp") + "]");
+        const std::string cdb_path = cg::util::norm_path(
+            (proj / "compile_commands.json").generic_string());
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, proj_root, cdb_path);
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "alias template fallback fixture indexes cleanly");
+
+        const db::SymId alias_id =
+            find_one(store, "plain::ShapeAlias", r, "plain::ShapeAlias");
+        const db::SymId tpl_id = find_one(store, "tpl::Shape", r, "tpl::Shape");
+        const db::SymId call_guess_id =
+            find_one(store, "call_guess", r, "call_guess");
+        if (alias_id == 0 || tpl_id == 0 || call_guess_id == 0)
+        {
+            return;
+        }
+        const std::vector<db::EdgeRow> alias_edges =
+            db::edges_of(store, alias_id, true, db::EdgeType::TypeAlias);
+        cg::test::check(
+            r,
+            alias_edges.size() == 1 && alias_edges[0].dst == tpl_id
+                && alias_edges[0].confidence == 0.4,
+            "type_alias edge falls back to the sole template candidate at 0.4");
+        cg::test::check(
+            r,
+            db::edges_of(store, call_guess_id, true, db::EdgeType::Calls)
+                .empty(),
+            "calls edge stays unlinked instead of guessing by name");
+    }
+
+    /**
+     * @brief
+     * 验证图查询层的模板实例过滤、调用者实例标注、预算截断计数与未解析调用。
+     */
+    void template_query_budget_and_inst_calls(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-query-");
+        const fs::path root = scratch.base / "src";
+        scratch.put(
+            root / "tmpl.hpp",
+            "namespace tq {\n"
+            "void shared_helper();\n"
+            "void pick(int);\n"
+            "void pick(double);\n"
+            "void pick(char);\n"
+            "template <typename T>\n"
+            "void blend(T v) {\n"
+            "    shared_helper();\n"
+            "    pick(v);\n"
+            "}\n"
+            "template <typename T>\n"
+            "void idle_tpl(T v) { pick(v); }\n"
+            "}\n");
+        scratch.put(
+            root / "main.cpp",
+            "#include \"tmpl.hpp\"\n"
+            "namespace tq {\n"
+            "void shared_helper() {}\n"
+            "void pick(int) {}\n"
+            "void pick(double) {}\n"
+            "void pick(char) {}\n"
+            "void c_int() { blend(1); }\n"
+            "void c_dbl() { blend(1.5); }\n"
+            "void c_chr() { blend('a'); }\n"
+            "void c_mix() { blend(2); blend(2.5); }\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(root).generic_string());
+        const fs::path cdb = root / "compile_commands.json";
+        scratch.put(
+            cdb,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        // 预算充足：三个实例全走查，验证 callees 并集/单实例过滤与 callers
+        // 实例标注。
+        {
+            db::GraphStore store{":memory:"};
+            const auto sum = run_memory_index(store, root_norm, cdb.string());
+            cg::test::check(r, sum.failed == 0, "tpl-query index succeeded");
+            const db::SymId blend_id =
+                find_one(store, "tq::blend", r, "tq::blend");
+            const db::SymId idle_id =
+                find_one(store, "tq::idle_tpl", r, "tq::idle_tpl");
+            const db::SymId helper_id =
+                find_one(store, "tq::shared_helper", r, "tq::shared_helper");
+            const db::SymId c_int_id =
+                find_one(store, "tq::c_int", r, "tq::c_int");
+            const db::SymId c_dbl_id =
+                find_one(store, "tq::c_dbl", r, "tq::c_dbl");
+            const db::SymId c_mix_id =
+                find_one(store, "tq::c_mix", r, "tq::c_mix");
+            if (blend_id != 0 && idle_id != 0)
+            {
+                const cg::graph::NeighborsResult union_callees =
+                    cg::graph::callees(store, blend_id);
+                cg::test::check(
+                    r,
+                    union_callees.template_info.is_template
+                        && union_callees.template_info.instances.size() == 3
+                        && union_callees.template_info.truncated_instances == 0
+                        && union_callees.entries.size() == 4,
+                    "callees(blend) returns union of 3 instances plus helper");
+
+                std::string int_usr;
+                for (const db::TemplateSeenInstRow& inst :
+                     union_callees.template_info.instances)
+                {
+                    if (inst.inst_display == "tq::blend<int>")
+                    {
+                        int_usr = inst.inst_usr;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    !int_usr.empty(),
+                    "found tq::blend<int> instance USR");
+                const cg::graph::NeighborsResult int_callees =
+                    cg::graph::callees(
+                        store,
+                        blend_id,
+                        1,
+                        true,
+                        cg::graph::DispatchMode::Precise,
+                        int_usr);
+                cg::test::check(
+                    r,
+                    int_callees.entries.size() == 2
+                        && int_callees.template_info.selected_inst_display
+                               == "tq::blend<int>",
+                    "callees(blend<int>) returns helper plus pick(int) only");
+                bool has_helper = false;
+                for (const cg::graph::NeighborEntry& e : int_callees.entries)
+                {
+                    if (e.id == helper_id)
+                    {
+                        has_helper = true;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    has_helper,
+                    "callees(blend<int>) keeps non-dependent shared_helper");
+
+                const cg::graph::NeighborsResult all_callers =
+                    cg::graph::callers(store, blend_id);
+                cg::test::check(
+                    r,
+                    all_callers.entries.size() == 4
+                        && all_callers.unresolved_calls.empty(),
+                    "callers(blend) lists all 4 callers and no unresolved "
+                    "calls");
+                bool c_int_annotated = false;
+                bool c_mix_annotated = false;
+                for (const cg::graph::NeighborEntry& e : all_callers.entries)
+                {
+                    if (e.id == c_int_id
+                        && e.template_instances
+                               == std::vector<std::string>{"tq::blend<int>"})
+                    {
+                        c_int_annotated = true;
+                    }
+                    if (e.id == c_mix_id && e.template_instances.size() == 2)
+                    {
+                        c_mix_annotated = true;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    c_int_annotated && c_mix_annotated,
+                    "callers(blend) annotates each caller with its "
+                    "instantiation(s)");
+
+                const cg::graph::NeighborsResult int_callers =
+                    cg::graph::callers(
+                        store,
+                        blend_id,
+                        1,
+                        true,
+                        cg::graph::DispatchMode::Precise,
+                        int_usr);
+                bool has_c_int = false;
+                bool has_c_dbl = false;
+                bool has_c_mix = false;
+                for (const cg::graph::NeighborEntry& e : int_callers.entries)
+                {
+                    has_c_int = has_c_int || e.id == c_int_id;
+                    has_c_dbl = has_c_dbl || e.id == c_dbl_id;
+                    has_c_mix = has_c_mix || e.id == c_mix_id;
+                }
+                cg::test::check(
+                    r,
+                    int_callers.entries.size() == 2 && has_c_int && has_c_mix
+                        && !has_c_dbl,
+                    "callers(blend<int>) keeps only callers of blend<int>");
+
+                const cg::graph::NeighborsResult idle_callees =
+                    cg::graph::callees(store, idle_id);
+                cg::test::check(
+                    r,
+                    idle_callees.template_info.is_template
+                        && idle_callees.template_info.instances.empty()
+                        && idle_callees.entries.empty()
+                        && idle_callees.unresolved_calls.size() == 1,
+                    "uninstantiated template reports empty instances and "
+                    "unresolved call");
+
+                const cg::graph::ContextView ctx_view =
+                    cg::graph::context(store, idle_id);
+                cg::test::check(
+                    r,
+                    ctx_view.template_info.is_template
+                        && ctx_view.unresolved_calls.size() == 1,
+                    "context(idle_tpl) carries template info and unresolved "
+                    "calls");
+            }
+        }
+
+        // 预算收紧为 1：三个实例里 2 个被预算截断，truncated_instances 必须为
+        // 2。
+        {
+            const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+            budget_env.set("1");
+            db::GraphStore store{":memory:"};
+            const auto sum = run_memory_index(store, root_norm, cdb.string());
+            budget_env.restore();
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.inst_bodies_truncated == 2,
+                "budget=1 truncates 2 of 3 instantiations");
+            const db::SymId blend_id =
+                find_one(store, "tq::blend", r, "tq::blend (budget=1)");
+            if (blend_id != 0)
+            {
+                const cg::graph::NeighborsResult res =
+                    cg::graph::callees(store, blend_id);
+                cg::test::check(
+                    r,
+                    res.template_info.is_template
+                        && res.template_info.instances.size() == 3
+                        && res.template_info.truncated_instances == 2,
+                    "callees(blend) reports 3 seen and 2 budget-truncated "
+                    "instantiations");
+            }
+        }
+    }
+
+    /**
+     * @brief
+     * 验证外层模板显式调用非重载内层模板的实例记录，以及兄弟派生类虚覆写在单实例
+     * callees 过滤时不互串。
+     */
+    void template_nested_and_virtual_sibling_filter(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-nested-virt-");
+        const fs::path root = scratch.base / "src";
+        scratch.put(
+            root / "nv.hpp",
+            "namespace nv {\n"
+            "void sink(int);\n"
+            "void sink(double);\n"
+            "template <typename T>\n"
+            "void inner(T x) { sink(x); }\n"
+            "template <typename T>\n"
+            "void outer(T x) { inner<T>(x); }\n"
+            "struct Base { virtual void run(); };\n"
+            "struct DerA : Base { void run() override; };\n"
+            "struct DerB : Base { void run() override; };\n"
+            "template <typename T>\n"
+            "void invoke(T& x) { x.run(); }\n"
+            "}\n");
+        scratch.put(
+            root / "main.cpp",
+            "#include \"nv.hpp\"\n"
+            "namespace nv {\n"
+            "void sink(int) {}\n"
+            "void sink(double) {}\n"
+            "void Base::run() {}\n"
+            "void DerA::run() {}\n"
+            "void DerB::run() {}\n"
+            "void drive() {\n"
+            "    outer(1);\n"
+            "    outer(1.5);\n"
+            "    DerA a; DerB b; Base base;\n"
+            "    invoke(a);\n"
+            "    invoke(b);\n"
+            "    invoke(base);\n"
+            "}\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(root).generic_string());
+        const fs::path cdb = root / "compile_commands.json";
+        scratch.put(
+            cdb,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, root_norm, cdb.string());
+        cg::test::check(r, sum.failed == 0, "nv fixture indexed cleanly");
+
+        const db::SymId inner_id = find_one(store, "nv::inner", r, "nv::inner");
+        const db::SymId outer_id = find_one(store, "nv::outer", r, "nv::outer");
+        const db::SymId invoke_id =
+            find_one(store, "nv::invoke", r, "nv::invoke");
+        const db::SymId base_run =
+            find_one(store, "nv::Base::run", r, "nv::Base::run");
+        const db::SymId dera_run =
+            find_one(store, "nv::DerA::run", r, "nv::DerA::run");
+        const db::SymId derb_run =
+            find_one(store, "nv::DerB::run", r, "nv::DerB::run");
+        if (inner_id == 0 || outer_id == 0 || invoke_id == 0 || base_run == 0
+            || dera_run == 0 || derb_run == 0)
+        {
+            return;
+        }
+
+        // 嵌套非重载模板调用：outer<T> 里的 inner<T>(x) 必须被记入实例调用点。
+        const cg::graph::NeighborsResult inner_callers =
+            cg::graph::callers(store, inner_id);
+        std::string inner_int_usr;
+        for (const db::TemplateSeenInstRow& inst :
+             inner_callers.template_info.instances)
+        {
+            if (inst.inst_display == "nv::inner<int>")
+            {
+                inner_int_usr = inst.inst_usr;
+            }
+        }
+        bool outer_has_both_insts = false;
+        for (const cg::graph::NeighborEntry& e : inner_callers.entries)
+        {
+            if (e.id == outer_id && e.template_instances.size() == 2
+                && std::ranges::find(e.template_instances, "nv::inner<int>")
+                       != e.template_instances.end()
+                && std::ranges::find(e.template_instances, "nv::inner<double>")
+                       != e.template_instances.end())
+            {
+                outer_has_both_insts = true;
+            }
+        }
+        cg::test::check(
+            r,
+            outer_has_both_insts,
+            "callers(inner) annotates outer with both inner<int> and "
+            "inner<double>");
+        cg::test::check(
+            r,
+            !inner_int_usr.empty(),
+            "found nv::inner<int> instance USR");
+        const cg::graph::NeighborsResult inner_int_callers = cg::graph::callers(
+            store,
+            inner_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            inner_int_usr);
+        cg::test::check(
+            r,
+            inner_int_callers.entries.size() == 1
+                && inner_int_callers.entries.front().id == outer_id,
+            "callers(inner<int>) keeps outer as caller");
+
+        // 兄弟派生类虚覆写：callees(invoke<DerA>) 只放行 DerA::run，不混入
+        // DerB::run；callees(invoke<Base>) 放行整棵覆写子树。
+        const auto invoke_info =
+            cg::graph::load_template_query_info(store, invoke_id);
+        std::string dera_usr;
+        std::string base_usr;
+        for (const db::TemplateSeenInstRow& inst : invoke_info.instances)
+        {
+            if (inst.inst_display == "nv::invoke<nv::DerA>")
+            {
+                dera_usr = inst.inst_usr;
+            }
+            if (inst.inst_display == "nv::invoke<nv::Base>")
+            {
+                base_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !dera_usr.empty() && !base_usr.empty(),
+            "found invoke<DerA> and invoke<Base> instance USRs");
+        const cg::graph::NeighborsResult dera_callees = cg::graph::callees(
+            store,
+            invoke_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            dera_usr);
+        bool dera_has_a = false;
+        bool dera_has_b = false;
+        for (const cg::graph::NeighborEntry& e : dera_callees.entries)
+        {
+            dera_has_a = dera_has_a || e.id == dera_run;
+            dera_has_b = dera_has_b || e.id == derb_run;
+        }
+        cg::test::check(
+            r,
+            dera_has_a && !dera_has_b,
+            "callees(invoke<DerA>) keeps DerA::run and excludes sibling "
+            "DerB::run");
+
+        const cg::graph::NeighborsResult base_callees = cg::graph::callees(
+            store,
+            invoke_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            base_usr);
+        bool base_has_base = false;
+        bool base_has_a = false;
+        bool base_has_b = false;
+        for (const cg::graph::NeighborEntry& e : base_callees.entries)
+        {
+            base_has_base = base_has_base || e.id == base_run;
+            base_has_a = base_has_a || e.id == dera_run;
+            base_has_b = base_has_b || e.id == derb_run;
+        }
+        cg::test::check(
+            r,
+            base_has_base && base_has_a && base_has_b,
+            "callees(invoke<Base>) keeps full override subtree");
+    }
+
+    /** @brief 检查邻居结果里是否包含指定符号编号。 */
+    [[nodiscard]]
+    auto has_neighbor_id(const cg::graph::NeighborsResult& res, db::SymId id)
+        -> bool
+    {
+        return depth_in(res, id) > 0;
+    }
+
+    /** @brief 检查上下文出边里是否包含指定目标符号编号。 */
+    [[nodiscard]]
+    auto has_context_outgoing_id(
+        const cg::graph::ContextView& ctx,
+        db::SymId                     id) -> bool
+    {
+        for (const cg::graph::ContextEdge& e : ctx.outgoing)
+        {
+            if (e.edge.dst == id)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @brief 检查上下文入边里是否包含指定来源符号编号。 */
+    [[nodiscard]]
+    auto has_context_incoming_id(
+        const cg::graph::ContextView& ctx,
+        db::SymId                     id) -> bool
+    {
+        for (const cg::graph::ContextEdge& e : ctx.incoming)
+        {
+            if (e.edge.src == id)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 按单个模板实例查调用者时，虚派发入边同样按该实例的派发站点
+     *        过滤；并集查询保留全部调用者，非模板调用者不被误杀。
+     */
+    void template_virtual_callers_inst_filter(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-virt-callers-");
+        const fs::path proj_root = scratch.base / "proj";
+        scratch.put(
+            proj_root / "main.cpp",
+            "namespace vf {\n"
+            "template <class T>\n"
+            "struct Box {\n"
+            "    virtual ~Box() = default;\n"
+            "    virtual int run() const { return 0; }\n"
+            "};\n"
+            "int call_int() {\n"
+            "    Box<int> b;\n"
+            "    const Box<int>& r = b;\n"
+            "    return r.run();\n"
+            "}\n"
+            "int call_dbl() {\n"
+            "    Box<double> b;\n"
+            "    const Box<double>& r = b;\n"
+            "    return r.run();\n"
+            "}\n"
+            "int plain_entry() { return call_int() + call_dbl(); }\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(proj_root).generic_string());
+        const fs::path cdb_path = proj_root / "compile_commands.json";
+        scratch.put(
+            cdb_path,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        db::GraphStore store{":memory:"};
+        const auto sum = run_memory_index(store, root_norm, cdb_path.string());
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "class-template virtual callers fixture indexes cleanly");
+
+        const db::SymId box_run =
+            find_one(store, "vf::Box::run", r, "vf::Box::run");
+        const db::SymId call_int_id =
+            find_one(store, "vf::call_int", r, "vf::call_int");
+        const db::SymId call_dbl_id =
+            find_one(store, "vf::call_dbl", r, "vf::call_dbl");
+        if (box_run == 0 || call_int_id == 0 || call_dbl_id == 0)
+        {
+            return;
+        }
+        const auto  info = cg::graph::load_template_query_info(store, box_run);
+        std::string int_usr;
+        std::string dbl_usr;
+        for (const db::TemplateSeenInstRow& inst : info.instances)
+        {
+            if (inst.inst_display == "vf::Box<int>::run")
+            {
+                int_usr = inst.inst_usr;
+            }
+            if (inst.inst_display == "vf::Box<double>::run")
+            {
+                dbl_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !int_usr.empty() && !dbl_usr.empty(),
+            "found Box<int>::run and Box<double>::run instance USRs");
+
+        const auto union_callers = cg::graph::callers(store, box_run);
+        cg::test::check(
+            r,
+            union_callers.entries.size() == 2
+                && has_neighbor_id(union_callers, call_int_id)
+                && has_neighbor_id(union_callers, call_dbl_id),
+            "callers(Box::run) union includes both instance callers");
+
+        if (!int_usr.empty())
+        {
+            const auto int_callers = cg::graph::callers(
+                store,
+                box_run,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                int_usr);
+            cg::test::check(
+                r,
+                int_callers.entries.size() == 1
+                    && int_callers.entries.front().id == call_int_id,
+                "callers(Box<int>::run) keeps only the Box<int> caller");
+            const auto int_ctx = cg::graph::context(
+                store,
+                box_run,
+                true,
+                cg::graph::DispatchMode::Precise,
+                int_usr);
+            cg::test::check(
+                r,
+                has_context_incoming_id(int_ctx, call_int_id)
+                    && !has_context_incoming_id(int_ctx, call_dbl_id),
+                "context(Box<int>::run) incoming keeps only the Box<int> "
+                "caller");
+        }
+        if (!dbl_usr.empty())
+        {
+            const auto dbl_callers = cg::graph::callers(
+                store,
+                box_run,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                dbl_usr);
+            cg::test::check(
+                r,
+                dbl_callers.entries.size() == 1
+                    && dbl_callers.entries.front().id == call_dbl_id,
+                "callers(Box<double>::run) keeps only the Box<double> caller");
+        }
+    }
+
+    /**
+     * @brief 单实例查询面向未覆写中间派生类时的虚派发目标裁剪：
+     *        - 纯虚基类下 MidB 具备 LeafB 动态类型证据时，callees 与 context
+     *          均只保留 LeafB::run，绝不混入无关兄弟分支 LeafA::run；
+     *        - 纯虚基类下无派生实现的 MidC 实例不混入任何兄弟分支目标；
+     *        - 非纯虚基类实现下未覆写中间类 Mid2B 保留继承自 Base2::go 的最
+     *          终实现，同时剔除兄弟分支 Leaf2A::go。
+     */
+    void template_virtual_mid_unoverridden_inst_filter(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-virt-mid-filter-");
+        const fs::path proj_root = scratch.base / "proj";
+        scratch.put(
+            proj_root / "main.cpp",
+            "namespace mf {\n"
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int run() const = 0;\n"
+            "};\n"
+            "struct MidA : Base {};\n"
+            "struct LeafA : MidA { int run() const override { return 1; } };\n"
+            "struct MidB : Base {};\n"
+            "struct LeafB : MidB { int run() const override { return 2; } };\n"
+            "struct MidC : Base {};\n"
+            "template <class T>\n"
+            "int call_ref(const T& x) { return x.run(); }\n"
+            "int via_a() { LeafA a; return call_ref(a); }\n"
+            "int via_b() { LeafB b; const MidB& mb = b; return call_ref(mb); "
+            "}\n"
+            "int via_c(const MidC& mc) { return call_ref(mc); }\n"
+            "\n"
+            "struct Base2 {\n"
+            "    virtual ~Base2() = default;\n"
+            "    virtual int go() const { return 10; }\n"
+            "};\n"
+            "struct Mid2A : Base2 {};\n"
+            "struct Leaf2A : Mid2A { int go() const override { return 20; } "
+            "};\n"
+            "struct Mid2B : Base2 {};\n"
+            "template <class T>\n"
+            "int call_go(const T& x) { return x.go(); }\n"
+            "int via_2a() { Leaf2A a; return call_go(a); }\n"
+            "int via_2b() { Mid2B b; return call_go(b); }\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(proj_root).generic_string());
+        const fs::path cdb_path = proj_root / "compile_commands.json";
+        scratch.put(
+            cdb_path,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        db::GraphStore store{":memory:"};
+        const auto sum = run_memory_index(store, root_norm, cdb_path.string());
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "mid-unoverridden virtual filter fixture indexes cleanly");
+
+        const db::SymId call_ref_id =
+            find_one(store, "mf::call_ref", r, "mf::call_ref");
+        const db::SymId leaf_a_run =
+            find_one(store, "mf::LeafA::run", r, "mf::LeafA::run");
+        const db::SymId leaf_b_run =
+            find_one(store, "mf::LeafB::run", r, "mf::LeafB::run");
+        const db::SymId call_go_id =
+            find_one(store, "mf::call_go", r, "mf::call_go");
+        const db::SymId base2_go =
+            find_one(store, "mf::Base2::go", r, "mf::Base2::go");
+        const db::SymId leaf2a_go =
+            find_one(store, "mf::Leaf2A::go", r, "mf::Leaf2A::go");
+        if (call_ref_id == 0 || leaf_a_run == 0 || leaf_b_run == 0
+            || call_go_id == 0 || base2_go == 0 || leaf2a_go == 0)
+        {
+            return;
+        }
+
+        const auto call_ref_info =
+            cg::graph::load_template_query_info(store, call_ref_id);
+        std::string mid_b_usr;
+        std::string mid_c_usr;
+        std::string leaf_a_usr;
+        for (const db::TemplateSeenInstRow& inst : call_ref_info.instances)
+        {
+            if (inst.inst_display == "mf::call_ref<mf::MidB>")
+            {
+                mid_b_usr = inst.inst_usr;
+            }
+            if (inst.inst_display == "mf::call_ref<mf::MidC>")
+            {
+                mid_c_usr = inst.inst_usr;
+            }
+            if (inst.inst_display == "mf::call_ref<mf::LeafA>")
+            {
+                leaf_a_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !mid_b_usr.empty() && !mid_c_usr.empty() && !leaf_a_usr.empty(),
+            "found call_ref<MidB>, call_ref<MidC> and call_ref<LeafA> USRs");
+
+        const auto mid_b_callees = cg::graph::callees(
+            store,
+            call_ref_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            mid_b_usr);
+        cg::test::check(
+            r,
+            mid_b_callees.entries.size() == 1
+                && has_neighbor_id(mid_b_callees, leaf_b_run)
+                && !has_neighbor_id(mid_b_callees, leaf_a_run),
+            "callees(call_ref<MidB>) keeps LeafB::run and excludes sibling "
+            "LeafA::run");
+
+        const auto mid_b_ctx = cg::graph::context(
+            store,
+            call_ref_id,
+            true,
+            cg::graph::DispatchMode::Precise,
+            mid_b_usr);
+        cg::test::check(
+            r,
+            has_context_outgoing_id(mid_b_ctx, leaf_b_run)
+                && !has_context_outgoing_id(mid_b_ctx, leaf_a_run),
+            "context(call_ref<MidB>) outgoing keeps LeafB::run and excludes "
+            "LeafA::run");
+
+        const auto mid_c_callees = cg::graph::callees(
+            store,
+            call_ref_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            mid_c_usr);
+        cg::test::check(
+            r,
+            mid_c_callees.entries.empty(),
+            "callees(call_ref<MidC>) has no callees and excludes sibling "
+            "branches");
+
+        const auto mid_c_ctx = cg::graph::context(
+            store,
+            call_ref_id,
+            true,
+            cg::graph::DispatchMode::Precise,
+            mid_c_usr);
+        cg::test::check(
+            r,
+            !has_context_outgoing_id(mid_c_ctx, leaf_a_run)
+                && !has_context_outgoing_id(mid_c_ctx, leaf_b_run),
+            "context(call_ref<MidC>) outgoing excludes sibling LeafA/LeafB");
+
+        const auto leaf_a_callees = cg::graph::callees(
+            store,
+            call_ref_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            leaf_a_usr);
+        cg::test::check(
+            r,
+            leaf_a_callees.entries.size() == 1
+                && has_neighbor_id(leaf_a_callees, leaf_a_run)
+                && !has_neighbor_id(leaf_a_callees, leaf_b_run),
+            "callees(call_ref<LeafA>) keeps only LeafA::run");
+
+        const auto call_go_info =
+            cg::graph::load_template_query_info(store, call_go_id);
+        std::string mid2b_usr;
+        for (const db::TemplateSeenInstRow& inst : call_go_info.instances)
+        {
+            if (inst.inst_display == "mf::call_go<mf::Mid2B>")
+            {
+                mid2b_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(r, !mid2b_usr.empty(), "found call_go<Mid2B> USR");
+        const auto mid2b_callees = cg::graph::callees(
+            store,
+            call_go_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise,
+            mid2b_usr);
+        cg::test::check(
+            r,
+            has_neighbor_id(mid2b_callees, base2_go)
+                && !has_neighbor_id(mid2b_callees, leaf2a_go),
+            "callees(call_go<Mid2B>) retains inherited Base2::go and excludes "
+            "sibling Leaf2A::go");
+    }
+
+    /**
+     * @brief 同一行上返回类型与形参引用同一个记录时，类型使用边的属性位保持
+     *        先写者的声明点类别（返回类型），不被后来观察的形参类别按位或
+     *        改写；关波与开波两种建库方式落出同一行值。
+     */
+    void uses_attrs_first_write_in_both_wave_modes(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-uses-attrs-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "api.hpp",
+            "struct Foo {};\n"
+            "Foo make(Foo x);\n");
+        scratch.put(
+            base / "main.cpp",
+            "#include \"api.hpp\"\n"
+            "Foo make(Foo x) { return x; }\n");
+        const std::string cdb =
+            "[" + plain_cdb_item(root_dir, root_dir + "/main.cpp") + "]";
+        scratch.put(base / "compile_commands.json", cdb);
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("1");
+            }
+            const std::string arm = wave ? "[wave] " : "[classic] ";
+            db::GraphStore    store{":memory:"};
+            const auto        sum = run_memory_index(store, root_dir, cdb_path);
+            cg::test::check(
+                r,
+                sum.failed == 0,
+                arm + "same-line return and param fixture indexes cleanly");
+            const db::SymId make_id = find_one(store, "make", r, "make");
+            const db::SymId foo_id = find_one(store, "Foo", r, "Foo");
+            if (make_id == 0 || foo_id == 0)
+            {
+                continue;
+            }
+            std::vector<db::EdgeRow> to_foo;
+            for (const db::EdgeRow& e :
+                 db::edges_of(store, make_id, true, db::EdgeType::Uses))
+            {
+                if (e.dst == foo_id)
+                {
+                    to_foo.push_back(e);
+                }
+            }
+            cg::test::check(
+                r,
+                to_foo.size() == 1
+                    && to_foo.front().attrs == db::edge_attrs::uses_site_return
+                    && to_foo.front().occurrences == 2,
+                std::format(
+                    "{}make -> Foo uses edge keeps the return-site category "
+                    "with both observations folded (rows={}, attrs={}, occ={})",
+                    arm,
+                    to_foo.size(),
+                    to_foo.empty() ? -1
+                                   : static_cast<int>(to_foo.front().attrs),
+                    to_foo.empty() ? -1 : to_foo.front().occurrences));
+        }
+    }
+
+    /** @brief 指定调用者在调用点表里的行（任意形态）。 */
+    [[nodiscard]]
+    auto call_sites_of_caller(db::GraphStore& store, db::SymId caller_id)
+        -> std::vector<db::CallSiteRow>
+    {
+        std::vector<db::CallSiteRow> out;
+        for (const db::CallSiteRow& cs : db::all_call_sites(store))
+        {
+            if (cs.caller_id == caller_id)
+            {
+                out.push_back(cs);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * @brief 走查预算对抽取与分析两层口径一致：被预算截断的模板实例既不产出
+     *        证据，也不在分析层落下虚调用点与派发边（按“本源文件没有实例”处理）；
+     *        预算够用时按目标虚方法各自落下虚调用点并带着对应实例的静态接收者
+     *        类型与派发边。
+     */
+    void template_budget_consistent_across_layers(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-tpl-budget-layers-");
+        const fs::path&   base = scratch.base;
+        const std::string root_dir = cg::util::norm_path(base.generic_string());
+        scratch.put(
+            base / "tpl.hpp",
+            "#pragma once\n"
+            "int pick(int x);\n"
+            "int pick(double x);\n"
+            "int plain_helper();\n"
+            "struct Shape { virtual int area() const; };\n"
+            "struct Circle : Shape { int area() const override; };\n"
+            "struct Square : Shape { int area() const override; };\n"
+            "template <class T>\n"
+            "int wrap(T v) { return plain_helper() + pick(v); }\n"
+            "template <class T>\n"
+            "int virt(const T& s) { return s.area(); }\n");
+        scratch.put(
+            base / "defs.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x); }\n"
+            "int plain_helper() { return 7; }\n"
+            "int Shape::area() const { return 0; }\n"
+            "int Circle::area() const { return 3; }\n"
+            "int Square::area() const { return 4; }\n");
+        scratch.put(
+            base / "a.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_a() { Circle c; return wrap(1) + virt(c); }\n");
+        scratch.put(
+            base / "b.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_b() { Square s; return wrap(2.5) + virt(s); }\n");
+        const std::string cdb =
+            "[" + plain_cdb_item(root_dir, root_dir + "/defs.cpp") + ","
+            + plain_cdb_item(root_dir, root_dir + "/a.cpp") + ","
+            + plain_cdb_item(root_dir, root_dir + "/b.cpp") + "]";
+        scratch.put(base / "compile_commands.json", cdb);
+        const std::string cdb_path = cg::util::norm_path(
+            (base / "compile_commands.json").generic_string());
+
+        // 预算 1：每个翻译单元都先在源码顺序上见到 wrap 的实例，随后见到的
+        // virt 实例被截断——两个层都不走它的函数体。
+        {
+            const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+            budget_env.set("1");
+            db::GraphStore store{":memory:"};
+            const auto     sum = run_memory_index(store, root_dir, cdb_path);
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.inst_bodies_seen == 4
+                    && sum.inst_bodies_truncated == 2,
+                std::format(
+                    "budget 1 walks one wrap instance per TU and truncates "
+                    "virt (seen={}, trunc={})",
+                    sum.inst_bodies_seen,
+                    sum.inst_bodies_truncated));
+            const db::SymId virt_id = find_one(store, "virt", r, "virt");
+            if (virt_id == 0)
+            {
+                return;
+            }
+            const std::vector<db::TemplateSeenInstRow> seen =
+                store.template_seen_instances_of(virt_id);
+            bool all_truncated = seen.size() == 2;
+            for (const db::TemplateSeenInstRow& inst : seen)
+            {
+                all_truncated = all_truncated && inst.truncated;
+            }
+            cg::test::check(
+                r,
+                all_truncated,
+                "budget 1 marks both virt instantiations truncated");
+            cg::test::check(
+                r,
+                call_sites_of_caller(store, virt_id).empty(),
+                "truncated instantiations leave no call site row behind");
+            cg::test::check(
+                r,
+                db::count_edges_of_type(store, db::EdgeType::VirtualDispatch)
+                    == 0,
+                "truncated instantiations produce no dispatch edges");
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "the dependent virtual call site falls back to an "
+                "unresolved call row");
+        }
+
+        // 预算够用：按目标虚方法分别落行，带着两个实例的静态接收者类型，
+        // 派发边照常。
+        {
+            db::GraphStore store{":memory:"};
+            const auto     sum = run_memory_index(store, root_dir, cdb_path);
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.inst_bodies_truncated == 0,
+                "default budget walks every instantiation");
+            const db::SymId virt_id = find_one(store, "virt", r, "virt");
+            if (virt_id == 0)
+            {
+                return;
+            }
+            const std::vector<db::CallSiteRow> sites =
+                call_sites_of_caller(store, virt_id);
+            bool has_circle = false;
+            bool has_square = false;
+            for (const db::CallSiteRow& cs : sites)
+            {
+                if (!cs.is_virtual)
+                {
+                    continue;
+                }
+                if (cs.callee_parent == "Circle"
+                    && cs.receiver_static.find("Circle") != std::string::npos)
+                {
+                    has_circle = true;
+                }
+                if (cs.callee_parent == "Square"
+                    && cs.receiver_static.find("Square") != std::string::npos)
+                {
+                    has_square = true;
+                }
+            }
+            cg::test::check(
+                r,
+                sites.size() == 2 && has_circle && has_square
+                    && db::count_edges_of_type(
+                           store,
+                           db::EdgeType::VirtualDispatch)
+                           > 0,
+                "default budget keeps per-callee virtual sites for Circle and "
+                "Square with static receiver types and dispatch edges");
+        }
+    }
+
+    /**
+     * @brief 已实例化且走过函数体的模板体内指向项目外目标的依赖调用，未解析
+     *        原因须标为 target_not_indexed；从未实例化或全部实例被预算截断时
+     *        才标为 dependent_uninstantiated。
+     */
+    void template_instantiated_external_target_not_indexed(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-tpl-ext-unres-");
+        const fs::path proj = scratch.base / "proj";
+        const fs::path ext = scratch.base / "ext";
+        fs::create_directories(proj);
+        fs::create_directories(ext);
+        const std::string proj_root =
+            cg::util::norm_path(proj.generic_string());
+        const std::string ext_inc = cg::util::norm_path(ext.generic_string());
+
+        scratch.put(
+            ext / "ext_str.hpp",
+            "#pragma once\n"
+            "namespace ext {\n"
+            "struct string { explicit string(int) {} };\n"
+            "}\n");
+        scratch.put(
+            proj / "parse.hpp",
+            "#pragma once\n"
+            "#include \"ext_str.hpp\"\n"
+            "template <class T>\n"
+            "int parse_accepted(const T& k) {\n"
+            "    auto s = ext::string(k);\n"
+            "    (void)s;\n"
+            "    return 0;\n"
+            "}\n"
+            "template <class T>\n"
+            "int never_inst(const T& k) {\n"
+            "    auto s = ext::string(k);\n"
+            "    (void)s;\n"
+            "    return 0;\n"
+            "}\n");
+        scratch.put(
+            proj / "a.cpp",
+            "#include \"parse.hpp\"\n"
+            "int use_it() { return parse_accepted(42); }\n");
+
+        const std::array<std::string_view, 1> files{"a.cpp"};
+        scratch.put(
+            proj / "compile_commands.json",
+            ext_inc_cdb_json(proj_root, ext_inc, files));
+        const std::string cdb_path = cg::util::norm_path(
+            (proj / "compile_commands.json").generic_string());
+
+        // 默认预算：parse_accepted<int> 走过函数体，ext::string 归类为
+        // target_not_indexed；never_inst 无实例，保持
+        // dependent_uninstantiated。
+        {
+            db::GraphStore store{":memory:"};
+            const auto     sum = run_memory_index(store, proj_root, cdb_path);
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.unresolved == 0,
+                "instantiated external-target fixture indexes cleanly");
+            const db::SymId parsed_id =
+                find_one(store, "parse_accepted", r, "parse_accepted");
+            const db::SymId never_id =
+                find_one(store, "never_inst", r, "never_inst");
+            if (parsed_id != 0 && never_id != 0)
+            {
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        store.unresolved_calls_of(parsed_id),
+                        "ext::string",
+                        "target_not_indexed"),
+                    "walked template instantiation marks external dependent "
+                    "call as target_not_indexed");
+                cg::test::check(
+                    r,
+                    has_db_unresolved_call(
+                        store.unresolved_calls_of(never_id),
+                        "ext::string",
+                        "dependent_uninstantiated"),
+                    "uninstantiated template keeps dependent_uninstantiated");
+            }
+        }
+
+        // 预算 = 0：parse_accepted<int> 被截断（没有 truncated = 0 实例），
+        // 仍归类为 dependent_uninstantiated。
+        {
+            const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+            budget_env.set("0");
+            db::GraphStore store{":memory:"};
+            const auto     sum = run_memory_index(store, proj_root, cdb_path);
+            budget_env.restore();
+            const db::SymId parsed_id =
+                find_one(store, "parse_accepted", r, "parse_accepted(b=0)");
+            cg::test::check(
+                r,
+                sum.failed == 0 && parsed_id != 0
+                    && has_db_unresolved_call(
+                        store.unresolved_calls_of(parsed_id),
+                        "ext::string",
+                        "dependent_uninstantiated"),
+                "budget-truncated template with no walked instance keeps "
+                "dependent_uninstantiated");
+        }
+    }
+
+    /**
+     * @brief 模板体内的限定虚调用（函数模板里的 x.Base::speak() 与类模板
+     *        继承自类型形参后的 T::speak()）按静态直调记录证据并发射精确
+     *        calls 边，不落入虚派发早退桶导致调用边与未解析记录双双丢失。
+     */
+    void template_qualified_virtual_call_static_edge(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-qual-virt-");
+        const fs::path proj_root = scratch.base / "proj";
+        scratch.put(
+            proj_root / "main.cpp",
+            "namespace qv {\n"
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int speak() const { return 1; }\n"
+            "};\n"
+            "struct Derived : Base {\n"
+            "    int speak() const override { return 2; }\n"
+            "};\n"
+            "struct Plain : Base {};\n"
+            "template <class T>\n"
+            "int call_qual(const T& x) {\n"
+            "    return x.Base::speak();\n"
+            "}\n"
+            "template <class T>\n"
+            "struct Wrapper : T {\n"
+            "    int call_t_qual() const { return T::speak(); }\n"
+            "    int call_this_base() const { return this->Base::speak(); }\n"
+            "};\n"
+            "int drive() {\n"
+            "    Derived d;\n"
+            "    Wrapper<Derived> wd;\n"
+            "    Wrapper<Plain> wp;\n"
+            "    return call_qual(d) + wd.call_t_qual() + wp.call_t_qual()\n"
+            "           + wd.call_this_base();\n"
+            "}\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(proj_root).generic_string());
+        const fs::path cdb_path = proj_root / "compile_commands.json";
+        scratch.put(
+            cdb_path,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        db::GraphStore store{":memory:"};
+        const auto sum = run_memory_index(store, root_norm, cdb_path.string());
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "qualified virtual template fixture indexes cleanly");
+
+        const db::SymId base_speak =
+            find_one(store, "qv::Base::speak", r, "qv::Base::speak");
+        const db::SymId derived_speak =
+            find_one(store, "qv::Derived::speak", r, "qv::Derived::speak");
+        const db::SymId call_qual_id =
+            find_one(store, "qv::call_qual", r, "qv::call_qual");
+        const db::SymId call_t_qual_id = find_one(
+            store,
+            "qv::Wrapper::call_t_qual",
+            r,
+            "qv::Wrapper::call_t_qual");
+        const db::SymId call_this_base_id = find_one(
+            store,
+            "qv::Wrapper::call_this_base",
+            r,
+            "qv::Wrapper::call_this_base");
+        if (base_speak == 0 || derived_speak == 0 || call_qual_id == 0
+            || call_t_qual_id == 0 || call_this_base_id == 0)
+        {
+            return;
+        }
+
+        const auto edges = db::all_edges(store);
+        cg::test::check(
+            r,
+            has_exact_call(edges, call_qual_id, base_speak),
+            "call_qual(x.Base::speak()) emits exact static calls edge to "
+            "Base::speak");
+        cg::test::check(
+            r,
+            has_exact_call(edges, call_t_qual_id, derived_speak)
+                && has_exact_call(edges, call_t_qual_id, base_speak),
+            "Wrapper::call_t_qual(T::speak()) emits exact static calls edges "
+            "to Derived::speak and Base::speak");
+        cg::test::check(
+            r,
+            has_exact_call(edges, call_this_base_id, base_speak),
+            "control Wrapper::call_this_base emits exact static calls edge");
+        cg::test::check(
+            r,
+            store.unresolved_calls_of(call_qual_id).empty()
+                && store.unresolved_calls_of(call_t_qual_id).empty(),
+            "qualified virtual template calls leave no unresolved_calls rows");
+        cg::test::check(
+            r,
+            call_sites_of_caller(store, call_qual_id).empty()
+                && call_sites_of_caller(store, call_t_qual_id).empty(),
+            "qualified virtual template calls do not emit fallback "
+            "qualified_call rows in call_sites");
+
+        const auto cq_callees = cg::graph::callees(
+            store,
+            call_qual_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise);
+        cg::test::check(
+            r,
+            cq_callees.entries.size() == 1
+                && has_neighbor_id(cq_callees, base_speak),
+            "callees(call_qual) returns Base::speak");
+
+        const auto wt_callees = cg::graph::callees(
+            store,
+            call_t_qual_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise);
+        cg::test::check(
+            r,
+            wt_callees.entries.size() == 2
+                && has_neighbor_id(wt_callees, derived_speak)
+                && has_neighbor_id(wt_callees, base_speak),
+            "callees(Wrapper::call_t_qual) union returns Derived::speak and "
+            "Base::speak");
+
+        const auto wt_info =
+            cg::graph::load_template_query_info(store, call_t_qual_id);
+        std::string wd_usr;
+        std::string wp_usr;
+        for (const db::TemplateSeenInstRow& inst : wt_info.instances)
+        {
+            if (inst.inst_display.find("Derived") != std::string::npos)
+            {
+                wd_usr = inst.inst_usr;
+            }
+            if (inst.inst_display.find("Plain") != std::string::npos)
+            {
+                wp_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !wd_usr.empty() && !wp_usr.empty(),
+            "found Wrapper<Derived> and Wrapper<Plain> call_t_qual USRs");
+        if (!wd_usr.empty() && !wp_usr.empty())
+        {
+            const auto wd_callees = cg::graph::callees(
+                store,
+                call_t_qual_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                wd_usr);
+            cg::test::check(
+                r,
+                wd_callees.entries.size() == 1
+                    && has_neighbor_id(wd_callees, derived_speak),
+                "single-instance Wrapper<Derived>::call_t_qual returns only "
+                "Derived::speak");
+            const auto wp_callees = cg::graph::callees(
+                store,
+                call_t_qual_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                wp_usr);
+            cg::test::check(
+                r,
+                wp_callees.entries.size() == 1
+                    && has_neighbor_id(wp_callees, base_speak),
+                "single-instance Wrapper<Plain>::call_t_qual returns only "
+                "Base::speak");
+        }
+    }
+
+    /**
+     * @brief 单实例 callees 与 context 的静态接收者继承裁剪须同时沿 Extends
+     *        与 Specializes 复合遍历：覆盖向下穿过类模板中间基类（MidT<int>
+     *        -> LeafInt）与向上穿过奇异递归模板基类（Impl -> Mixin<Impl> ->
+     *        Mixin -> CBase）两种方向。
+     */
+    void template_virtual_inst_filter_class_template_and_crtp(R& r)
+    {
+        const cg::test::ScratchDir scratch =
+            make_temp_scratch("ccg-graph-tpl-virt-spec-");
+        const fs::path proj_root = scratch.base / "proj";
+        scratch.put(
+            proj_root / "main.cpp",
+            "namespace ct {\n"
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int speak() const = 0;\n"
+            "};\n"
+            "template <class U>\n"
+            "struct MidT : Base {};\n"
+            "struct LeafInt : MidT<int> {\n"
+            "    int speak() const override { return 11; }\n"
+            "};\n"
+            "struct OtherSib : Base {\n"
+            "    int speak() const override { return 22; }\n"
+            "};\n"
+            "template <class T>\n"
+            "int call_rec(const T& x) { return x.speak(); }\n"
+            "int drive_mid() {\n"
+            "    LeafInt leaf;\n"
+            "    const MidT<int>& mid_ref = leaf;\n"
+            "    OtherSib sib;\n"
+            "    return call_rec(mid_ref) + call_rec(sib);\n"
+            "}\n"
+            "\n"
+            "struct CBase {\n"
+            "    virtual ~CBase() = default;\n"
+            "    virtual int ping() const { return 1; }\n"
+            "};\n"
+            "template <class U>\n"
+            "struct Mixin : CBase {};\n"
+            "struct Impl : Mixin<Impl> {};\n"
+            "struct Other : CBase {\n"
+            "    int ping() const override { return 2; }\n"
+            "};\n"
+            "template <class T>\n"
+            "int invoke(const T& x) { return x.ping(); }\n"
+            "int drive_crtp() {\n"
+            "    Impl impl;\n"
+            "    Other other;\n"
+            "    return invoke(impl) + invoke(other);\n"
+            "}\n"
+            "}\n");
+        const std::string root_norm =
+            cg::util::norm_path(fs::absolute(proj_root).generic_string());
+        const fs::path cdb_path = proj_root / "compile_commands.json";
+        scratch.put(
+            cdb_path,
+            "["
+                + lang_cdb_item(
+                    root_norm,
+                    root_norm + "/main.cpp",
+                    "c++",
+                    "-std=c++23")
+                + "]");
+
+        db::GraphStore store{":memory:"};
+        const auto sum = run_memory_index(store, root_norm, cdb_path.string());
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "class-template and CRTP virtual filter fixture indexes cleanly");
+
+        const db::SymId call_rec_id =
+            find_one(store, "ct::call_rec", r, "ct::call_rec");
+        const db::SymId leaf_speak =
+            find_one(store, "ct::LeafInt::speak", r, "ct::LeafInt::speak");
+        const db::SymId other_sib_speak =
+            find_one(store, "ct::OtherSib::speak", r, "ct::OtherSib::speak");
+        const db::SymId invoke_id =
+            find_one(store, "ct::invoke", r, "ct::invoke");
+        const db::SymId cbase_ping =
+            find_one(store, "ct::CBase::ping", r, "ct::CBase::ping");
+        const db::SymId other_ping =
+            find_one(store, "ct::Other::ping", r, "ct::Other::ping");
+        if (call_rec_id == 0 || leaf_speak == 0 || other_sib_speak == 0
+            || invoke_id == 0 || cbase_ping == 0 || other_ping == 0)
+        {
+            return;
+        }
+
+        const auto rec_union = cg::graph::callees(
+            store,
+            call_rec_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise);
+        cg::test::check(
+            r,
+            has_neighbor_id(rec_union, leaf_speak)
+                && has_neighbor_id(rec_union, other_sib_speak),
+            "union callees(call_rec) includes both LeafInt::speak and "
+            "OtherSib::speak");
+
+        const auto rec_info =
+            cg::graph::load_template_query_info(store, call_rec_id);
+        std::string mid_int_usr;
+        for (const db::TemplateSeenInstRow& inst : rec_info.instances)
+        {
+            if (inst.inst_display.find("MidT<int>") != std::string::npos)
+            {
+                mid_int_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !mid_int_usr.empty(),
+            "found call_rec<MidT<int>> instance USR");
+        if (!mid_int_usr.empty())
+        {
+            const auto mid_callees = cg::graph::callees(
+                store,
+                call_rec_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                mid_int_usr);
+            cg::test::check(
+                r,
+                mid_callees.entries.size() == 1
+                    && has_neighbor_id(mid_callees, leaf_speak)
+                    && !has_neighbor_id(mid_callees, other_sib_speak),
+                "callees(call_rec<MidT<int>>) crosses Specializes downward to "
+                "keep LeafInt::speak and exclude OtherSib::speak");
+            const auto mid_ctx = cg::graph::context(
+                store,
+                call_rec_id,
+                true,
+                cg::graph::DispatchMode::Precise,
+                mid_int_usr);
+            cg::test::check(
+                r,
+                has_context_outgoing_id(mid_ctx, leaf_speak)
+                    && !has_context_outgoing_id(mid_ctx, other_sib_speak),
+                "context(call_rec<MidT<int>>) outgoing keeps LeafInt::speak "
+                "and excludes OtherSib::speak");
+        }
+
+        const auto inv_union = cg::graph::callees(
+            store,
+            invoke_id,
+            1,
+            true,
+            cg::graph::DispatchMode::Precise);
+        cg::test::check(
+            r,
+            has_neighbor_id(inv_union, cbase_ping)
+                && has_neighbor_id(inv_union, other_ping),
+            "union callees(invoke) includes both CBase::ping and Other::ping");
+
+        const auto inv_info =
+            cg::graph::load_template_query_info(store, invoke_id);
+        std::string impl_usr;
+        std::string other_usr;
+        for (const db::TemplateSeenInstRow& inst : inv_info.instances)
+        {
+            if (inst.inst_display == "ct::invoke<ct::Impl>")
+            {
+                impl_usr = inst.inst_usr;
+            }
+            if (inst.inst_display == "ct::invoke<ct::Other>")
+            {
+                other_usr = inst.inst_usr;
+            }
+        }
+        cg::test::check(
+            r,
+            !impl_usr.empty() && !other_usr.empty(),
+            "found invoke<Impl> and invoke<Other> instance USRs");
+        if (!impl_usr.empty() && !other_usr.empty())
+        {
+            const auto impl_callees = cg::graph::callees(
+                store,
+                invoke_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                impl_usr);
+            cg::test::check(
+                r,
+                impl_callees.entries.size() == 1
+                    && has_neighbor_id(impl_callees, cbase_ping)
+                    && !has_neighbor_id(impl_callees, other_ping),
+                "callees(invoke<Impl>) crosses Specializes upward to keep "
+                "CBase::ping and exclude Other::ping");
+            const auto impl_ctx = cg::graph::context(
+                store,
+                invoke_id,
+                true,
+                cg::graph::DispatchMode::Precise,
+                impl_usr);
+            cg::test::check(
+                r,
+                has_context_outgoing_id(impl_ctx, cbase_ping)
+                    && !has_context_outgoing_id(impl_ctx, other_ping),
+                "context(invoke<Impl>) outgoing keeps CBase::ping and excludes "
+                "Other::ping");
+            const auto other_callees = cg::graph::callees(
+                store,
+                invoke_id,
+                1,
+                true,
+                cg::graph::DispatchMode::Precise,
+                other_usr);
+            cg::test::check(
+                r,
+                other_callees.entries.size() == 1
+                    && has_neighbor_id(other_callees, other_ping)
+                    && !has_neighbor_id(other_callees, cbase_ping),
+                "callees(invoke<Other>) keeps Other::ping and excludes "
+                "CBase::ping");
+        }
+    }
+
+    const cg::test::Registrar reg_uses_attrs_wave{
+        "graph.uses_attrs_first_write_in_both_wave_modes",
+        &uses_attrs_first_write_in_both_wave_modes};
+    const cg::test::Registrar reg_tpl_qual_virt{
+        "graph.template_qualified_virtual_call_static_edge",
+        &template_qualified_virtual_call_static_edge};
+    const cg::test::Registrar reg_tpl_virt_spec{
+        "graph.template_virtual_inst_filter_class_template_and_crtp",
+        &template_virtual_inst_filter_class_template_and_crtp};
+    const cg::test::Registrar reg_tpl_virt_callers{
+        "graph.template_virtual_callers_inst_filter",
+        &template_virtual_callers_inst_filter};
+    const cg::test::Registrar reg_alias_tmpl_fallback{
+        "graph.type_alias_unique_template_fallback",
+        &type_alias_unique_template_fallback};
+    const cg::test::Registrar reg_tpl_ext_unres{
+        "graph.template_instantiated_external_target_not_indexed",
+        &template_instantiated_external_target_not_indexed};
+    const cg::test::Registrar reg_tpl_budget_layers{
+        "graph.template_budget_consistent_across_layers",
+        &template_budget_consistent_across_layers};
     const cg::test::Registrar reg_headcache_roundtrip{
         "graph.headcache_partition_roundtrip",
         &headcache_partition_roundtrip};
+    const cg::test::Registrar reg_tpl_query_budget{
+        "graph.template_query_budget_and_inst_calls",
+        &template_query_budget_and_inst_calls};
+    const cg::test::Registrar reg_tpl_nested_virt{
+        "graph.template_nested_and_virtual_sibling_filter",
+        &template_nested_and_virtual_sibling_filter};
+    const cg::test::Registrar reg_tpl_mid_virt_filter{
+        "graph.template_virtual_mid_unoverridden_inst_filter",
+        &template_virtual_mid_unoverridden_inst_filter};
     const cg::test::Registrar reg_mixed_c_cxx_header{
         "graph.mixed_c_cxx_header_identity",
         &mixed_c_cxx_header_identity};
@@ -4450,6 +6867,21 @@ namespace
     const cg::test::Registrar reg_decl_def_exact{
         "graph.decl_def_spelling_diff_exact_call",
         &decl_def_spelling_diff_exact_call};
+    const cg::test::Registrar reg_tpl_dep_exact{
+        "graph.template_dependent_call_exact_by_instantiation",
+        &template_dependent_call_exact_by_instantiation};
+    const cg::test::Registrar reg_tpl_forms_overloads{
+        "graph.template_inst_forms_and_overloads",
+        &template_inst_forms_and_overloads};
+    const cg::test::Registrar reg_tpl_cross_tu{
+        "graph.template_cross_tu_borrow_and_order",
+        &template_cross_tu_borrow_and_order};
+    const cg::test::Registrar reg_no_guess_red{
+        "graph.no_guess_template_call_to_unrelated_symbol",
+        &no_guess_template_call_to_unrelated_symbol};
+    const cg::test::Registrar reg_unres_recorded{
+        "graph.unresolved_calls_recorded_and_alias_preserved",
+        &unresolved_calls_recorded_and_alias_preserved};
 
 } // namespace
 

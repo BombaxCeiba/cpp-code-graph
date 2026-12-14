@@ -134,6 +134,42 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             bool container_write_site(const CXCursor& c, const Ctx& ctx);
+
+            /**
+             * @brief 从成员调用的被调子式提取接收者信息并写入调用点记录。
+             *
+             * @param rec         待补充接收者字段的调用点记录。
+             * @param callee_expr 已解包的被调表达式游标。
+             *
+             * @internal 仅当 callee_expr 为 MemberRefExpr 且含对象子式时填充
+             *           receiver_name、receiver_is_this、receiver_owner_key 与
+             *           static_receiver_types；对象子式存在但未解出槽名时置
+             *           receiver_is_this 为真（接收者在场未解析语义，避免决议端
+             *           误走隐式 this 回退）；无对象子式的裸调用（真隐式 this）
+             *           保持 receiver_is_this 为假。
+             */
+            void apply_member_receiver(
+                CallSiteRec&    rec,
+                const CXCursor& callee_expr);
+
+            /**
+             * @brief 主走查结束后调用共享模板实例走查器，严格两阶段广度优先
+             *        走查项目内模板实例函数体，将其中解析为虚方法的调用登记为
+             *        虚调用点交给派发分析。
+             *
+             * @param tu_root 翻译单元根游标。
+             */
+            void walk_project_template_instances(const CXCursor& tu_root);
+
+            /**
+             * @brief 实例函数体里的一个调用表达式若调到虚方法，登记为虚调用点。
+             *
+             * @param node       调用表达式游标。
+             * @param caller_key 所属主模板函数的唯一键。
+             */
+            void collect_instance_virtual_call(
+                const CXCursor&    node,
+                const std::string& caller_key);
         };
 
         void WalkerCallsite::assignment(const CXCursor& c, const Ctx& ctx)
@@ -618,6 +654,13 @@ export namespace cg::analysis
                         return;
                     }
                 }
+                else if (is_dependent_callee_ref(c))
+                {
+                    // 未实例化模板里的依赖限定名或依赖成员引用（如 T::f()、
+                    // 依赖基类上的 this->f()）：不是间接调用，真实目标交由
+                    // 实例体走查按静态边或虚调用点处理。
+                    return;
+                }
                 indirect_call(c, ctx, site_file, site);
                 return;
             }
@@ -686,56 +729,18 @@ export namespace cg::analysis
             const CXCursorKind ref_kind = cg::clang::kind(ref);
             rec.is_virtual = ref_kind == CXCursor_CXXMethod
                              && cg::clang::is_virtual_method(ref);
-            // 限定调用：被调子式的 AST 判据（qualified_callee）；实参里
-            // 的命名空间限定（p->f(qns::make())）判据只看被调子式，
-            // 天然排除。构造调用不走本判据（限定符挂在外层
-            // CXXFunctionalCastExpr，采集面不可达），见 constructor_call_
-            // site 的 token 判据。
+            // 限定调用与接收者：被调子式的语法树判据（qualified_callee）及
+            // 成员调用第一子 MemberRefExpr 的接收者描述；实参里的命名空间限定
+            // 只看被调子式，天然排除。构造调用见 constructor_call_site。
             const std::vector<CXCursor> kids = direct_children(c);
-            rec.qualified =
-                !kids.empty() && qualified_callee(unwrap_expr(kids.front()));
             rec.file = site_file;
             rec.line = static_cast<int>(site.line);
             rec.col = static_cast<int>(site.column);
-
-            // 接收者：成员调用的第一子是 MemberRefExpr；describe_receiver
-            // 负责剥智能指针 operator-> 与 this->field。
             if (!kids.empty())
             {
                 const CXCursor callee_expr = unwrap_expr(kids.front());
-                if (cg::clang::kind(callee_expr) == CXCursor_MemberRefExpr)
-                {
-                    // MemberRefExpr 本身是
-                    // `object.f`；接收者是它的对象子式， 不是成员名。
-                    const std::vector<CXCursor> member_kids =
-                        direct_children(callee_expr);
-                    if (!member_kids.empty())
-                    {
-                        const ReceiverInfo info =
-                            describe_receiver(member_kids.front());
-                        rec.receiver_name = info.name;
-                        rec.receiver_is_this = info.via_this;
-                        rec.receiver_owner_key = info.owner_key;
-                        rec.static_receiver_types = info.static_types;
-                        if (info.name.empty())
-                        {
-                            // 接收者在场未解析位（receiver_is_this 的
-                            // name 空扩展义）：接收者表达式显式写在源
-                            // 码里（出参解引用/下标/链式 getter 等）但
-                            // describe_receiver 没解出槽名——本 libclang
-                            // 只对虚调用的被调表达式暴露接收者基子，
-                            // 非虚中间环节（`x.get().Virt()` 的 get）
-                            // 的对象子结构性不可达。此时接收者对象的
-                            // 动态类型与调用方所属类没有任何结构关
-                            // 联，决议端的隐式 this 回退见此位整档不
-                            // 接管（维持披露），绝不拿调用方类当静态
-                            // 根误直连。裸调用（真隐式 this）的被调表
-                            // 达式无基子（member_kids 空），不进本块
-                            // 天然不置位，隐式 this 回退语义保持。
-                            rec.receiver_is_this = true;
-                        }
-                    }
-                }
+                rec.qualified = qualified_callee(callee_expr);
+                apply_member_receiver(rec, callee_expr);
             }
             for (std::size_t i = 1; i < kids.size(); ++i)
             {
@@ -797,7 +802,15 @@ export namespace cg::analysis
                          .col = rec.col});
                 }
             }
-            out.call_sites.push_back(std::move(rec));
+            if (ctx.fn_key.empty())
+            {
+                if (!external_callee)
+                {
+                    emit_non_fn_param_flow(ref, rec, site);
+                }
+                return;
+            }
+            emit_normal_call_site(std::move(rec));
         }
 
         void WalkerCallsite::constructor_call_site(
@@ -1153,6 +1166,109 @@ export namespace cg::analysis
                     static_cast<int>(loc.column));
             }
             return true;
+        }
+
+        void WalkerCallsite::apply_member_receiver(
+            CallSiteRec&    rec,
+            const CXCursor& callee_expr)
+        {
+            if (cg::clang::kind(callee_expr) != CXCursor_MemberRefExpr)
+            {
+                return;
+            }
+            const std::vector<CXCursor> member_kids =
+                direct_children(callee_expr);
+            if (member_kids.empty())
+            {
+                return;
+            }
+            const ReceiverInfo info = describe_receiver(member_kids.front());
+            rec.receiver_name = info.name;
+            rec.receiver_is_this = info.via_this || info.name.empty();
+            rec.receiver_owner_key = info.owner_key;
+            rec.static_receiver_types = info.static_types;
+        }
+
+        void WalkerCallsite::walk_project_template_instances(
+            const CXCursor& tu_root)
+        {
+            const CXCursor            prev_host_fn = host_fn_;
+            const cg::util::StringSet no_pre_seen;
+            std::string               cur_caller_key;
+            cg::clang::walk_template_instances(
+                tu_root,
+                no_pre_seen,
+                [&](std::string_view raw_file) -> bool
+                { return under_roots(norm_raw(raw_file), opt); },
+                [&](const CXCursor& primary_def) -> bool
+                {
+                    return under_roots(
+                        norm(cg::clang::location(primary_def)),
+                        opt);
+                },
+                [&](const cg::clang::WalkedInstance& inst)
+                {
+                    out.inst_seen_usrs.push_back(inst.inst_usr);
+                    if (inst.truncated)
+                    {
+                        ++out.inst_bodies_truncated;
+                        return;
+                    }
+                    const std::string primary_file =
+                        norm(cg::clang::location(inst.primary_def));
+                    cur_caller_key =
+                        function_key_of(inst.primary_def, primary_file);
+                    host_fn_ = inst.inst_def;
+                },
+                [&](const cg::clang::WalkedInstance&,
+                    const cg::clang::InstanceBodyCall& body_call)
+                {
+                    collect_instance_virtual_call(
+                        body_call.call,
+                        cur_caller_key);
+                });
+            host_fn_ = prev_host_fn;
+        }
+
+        void WalkerCallsite::collect_instance_virtual_call(
+            const CXCursor&    node,
+            const std::string& caller_key)
+        {
+            const CXCursor raw_callee = cg::clang::referenced(node);
+            if (cg::clang::is_null(raw_callee)
+                || cg::clang::kind(raw_callee) != CXCursor_CXXMethod
+                || !cg::clang::is_virtual_method(raw_callee)
+                || cg::clang::is_ignored_callee_name(
+                    cg::clang::spelling(raw_callee))
+                || cg::clang::is_qualified_call(node))
+            {
+                return;
+            }
+            const CXCursor    tgt = cg::clang::primary_template_of(raw_callee);
+            const std::string tgt_file = norm(cg::clang::location(tgt));
+            const cg::clang::SourceLocation site = cg::clang::location(node);
+            const std::string               site_file = norm(site);
+            if (!under_roots(tgt_file, opt) || !under_roots(site_file, opt))
+            {
+                return;
+            }
+            const CXCursor def = cg::clang::resolve_definition(tgt);
+            const CXCursor key_cur = cg::clang::is_null(def) ? tgt : def;
+            CallSiteRec    rec;
+            rec.caller_key = caller_key;
+            rec.callee = method_ref_of(tgt);
+            rec.callee_key =
+                function_key_of(key_cur, norm(cg::clang::location(key_cur)));
+            rec.is_virtual = true;
+            rec.file = site_file;
+            rec.line = static_cast<int>(site.line);
+            rec.col = static_cast<int>(site.column);
+            if (const CXCursor first = cg::clang::first_direct_child(node);
+                !cg::clang::is_null(first))
+            {
+                apply_member_receiver(rec, unwrap_expr(first));
+            }
+            record_project_virtual_site(std::move(rec), node, raw_callee);
         }
 
     } // namespace collect_detail

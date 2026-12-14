@@ -348,11 +348,24 @@ export namespace cg::analysis
         // 早退全部不在桶内）。
         for (const std::uint32_t idx : buckets[SITE_BUCKET_VIRTUAL])
         {
-            const PropagatedSite& site = state.sites[idx];
+            const PropagatedSite& raw_site = state.sites[idx];
             if (site_masked_out(state, all_sites, idx))
             {
                 continue;
             }
+
+            std::optional<PropagatedSite> scoped_holder;
+            std::vector<std::string>      uncovered_static_keys;
+            if (const TemplateDynamicScope scope =
+                    scope_template_instance_dynamics(ctx, raw_site);
+                scope.applied)
+            {
+                scoped_holder = raw_site;
+                scoped_holder->dynamic_types = scope.dynamic_types;
+                uncovered_static_keys = scope.uncovered_static_keys;
+            }
+            const PropagatedSite& site =
+                scoped_holder.has_value() ? *scoped_holder : raw_site;
 
             StaticSiteOutcome st;
             // 桶判据（SITE_BUCKET_VIRTUAL）保证 method_id 有值。
@@ -392,6 +405,24 @@ export namespace cg::analysis
             else if (!has_dynamic && !st.static_resolved)
             {
                 resolve_static_site(ctx, site, family, method, st);
+            }
+            if (!uncovered_static_keys.empty())
+            {
+                PropagatedSite uncovered_site = site;
+                uncovered_site.static_types = std::move(uncovered_static_keys);
+                uncovered_site.dynamic_types.clear();
+                StaticSiteOutcome extra;
+                resolve_static_site(ctx, uncovered_site, family, method, extra);
+                st.candidates.insert(
+                    st.candidates.end(),
+                    extra.candidates.begin(),
+                    extra.candidates.end());
+                merge_candidate_list(st.candidates);
+                st.edge_targets.insert(
+                    st.edge_targets.end(),
+                    extra.edge_targets.begin(),
+                    extra.edge_targets.end());
+                st.candidates_truncated |= extra.candidates_truncated;
             }
             merge_multi_type_targets(st);
             finalize_virtual_site(

@@ -5349,9 +5349,1007 @@ namespace
             "the legacy digest dir is derived from the same config dir");
     }
 
+    /** @brief 单次命令行调用的捕获结果（退出码、标准输出、标准错误）。 */
+    struct CapturedCli
+    {
+        int         rc = 0;
+        std::string out;
+        std::string err;
+    };
+
+    /** @brief 捕获 `run_main` 的标准输出、标准错误与退出码（复用 FdRedirect）。
+     */
+    [[nodiscard]]
+    auto capture_cli(
+        const std::filesystem::path&    dir,
+        const std::string&              tag,
+        const std::vector<std::string>& args) -> CapturedCli
+    {
+        const std::filesystem::path out_path = dir / (tag + ".out");
+        const std::filesystem::path err_path = dir / (tag + ".err");
+        CapturedCli                 res;
+        {
+            FdRedirect r_out{1, out_path, /*readable=*/false};
+            FdRedirect r_err{2, err_path, /*readable=*/false};
+            res.rc = run_main(args);
+        }
+        res.out = cg::util::read_text_file(out_path.string()).value_or("");
+        res.err = cg::util::read_text_file(err_path.string()).value_or("");
+        return res;
+    }
+
+    /**
+     * @brief 为单翻译单元（main.cpp）临时夹具生成 compile_commands.json
+     *        并索引到 `db/main/ccg.db`，返回 `-o`
+     * 配置根目录（只用既有公开接口）。
+     */
+    [[nodiscard]]
+    auto index_single_tu_fixture(
+        R&                           r,
+        const cg::test::ScratchDir&  scratch,
+        const std::filesystem::path& src,
+        std::string_view             check_label) -> std::string
+    {
+        namespace fs = std::filesystem;
+        const fs::path cfg_root = scratch.base / "db";
+        const fs::path cfg_dir = cfg_root / "main";
+        fs::create_directories(cfg_dir);
+        const std::string src_norm =
+            cg::util::norm_path(fs::absolute(src).generic_string());
+        const fs::path cdb = src / "compile_commands.json";
+        scratch.put(
+            cdb,
+            std::format(
+                "[{{\"directory\":\"{0}\","
+                "\"command\":\"c++ -std=c++23 -c main.cpp -o main.o\","
+                "\"file\":\"{0}/main.cpp\"}}]\n",
+                src_norm));
+        db::GraphStore          store{(cfg_dir / "ccg.db").string()};
+        cg::graph::IndexOptions opt;
+        opt.roots = {src_norm};
+        opt.progress = false;
+        opt.compile_db_path = cdb.string();
+        cg::graph::Indexer idx{store, std::move(opt)};
+        const auto         sum = idx.run(cg::clang::load(cdb.string(), {}));
+        cg::test::check(r, sum.failed == 0, std::string{check_label});
+        return cfg_root.string();
+    }
+
+    /** @brief 取文本第一行（不含行尾换行）。 */
+    [[nodiscard]]
+    auto first_line_of(std::string_view text) -> std::string_view
+    {
+        const std::size_t nl = text.find('\n');
+        std::string_view  line =
+            nl == std::string_view::npos ? text : text.substr(0, nl);
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.remove_suffix(1);
+        }
+        return line;
+    }
+
+    /**
+     * @brief 模板查询与未解析调用展示的命令行行为测试（只用既有公开入口，
+     *        修前源码可直接编译并按行为断言失败）。
+     */
+    void template_query_and_unresolved_calls(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-tpl-query")};
+        const fs::path src = scratch.base / "src";
+
+        scratch.put(
+            src / "tmpl.hpp",
+            "#pragma once\n"
+            "namespace tq {\n"
+            "void shared_helper();\n"
+            "void pick(int v);\n"
+            "void pick(double v);\n"
+            "template <typename T> struct Wrap { T value; };\n"
+            "void pick(Wrap<int> v);\n"
+            "template <typename T>\n"
+            "void blend(T v) { shared_helper(); pick(v); }\n"
+            "template <typename T>\n"
+            "void never_used(T v) { pick(v); }\n"
+            "template <typename T>\n"
+            "struct Box { T val; void run() { pick(val); } };\n"
+            "struct OpHost { void operator<<(int x); };\n"
+            "void caller_int();\n"
+            "void caller_double();\n"
+            "void caller_wrap();\n"
+            "void caller_both();\n"
+            "void only_unresolved_fn();\n"
+            "}\n");
+        scratch.put(
+            src / "main.cpp",
+            "#include \"tmpl.hpp\"\n"
+            "namespace ext { void unindexed_sink(int); }\n"
+            "namespace tq {\n"
+            "void shared_helper() {}\n"
+            "void pick(int) {}\n"
+            "void pick(double) {}\n"
+            "void pick(Wrap<int>) {}\n"
+            "void OpHost::operator<<(int x) { pick(x); }\n"
+            "void caller_int() { blend(1); Box<int> b{1}; b.run(); }\n"
+            "void caller_double() { blend(1.5); }\n"
+            "void caller_wrap() { blend(Wrap<int>{3}); }\n"
+            "void caller_both() { blend(2); blend(2.5); }\n"
+            "void only_unresolved_fn() { ext::unindexed_sink(7); }\n"
+            "}\n");
+
+        const std::string out_dir = index_single_tu_fixture(
+            r,
+            scratch,
+            src,
+            "tpl-cli fixture indexed with zero failures");
+
+        // 1. callees(模板)：并集、不截断、第一行提示与 JSON template 字段。
+        {
+            const CapturedCli res = capture_cli(
+                scratch.base,
+                "callees_union",
+                {"callees", "tq::blend", "-o", out_dir, "--config", "main"});
+            const std::string_view line1 = first_line_of(res.out);
+            cg::test::check(
+                r,
+                res.rc == 0
+                    && line1.starts_with("note: template — 3 instantiations:")
+                    && line1.find("tq::blend<int>") != std::string_view::npos
+                    && line1.find("tq::blend<double>") != std::string_view::npos
+                    && line1.find("callees(tq::blend<double>)")
+                           != std::string_view::npos
+                    && line1.find("<T>") == std::string_view::npos,
+                "callees(blend) first line states template, instances, union, "
+                "and hints a real instantiation to query");
+            cg::test::check(
+                r,
+                res.out.find("4 callees total (truncated: no)")
+                    != std::string::npos,
+                "callees(blend) returns all 4 union callees untruncated");
+
+            const CapturedCli jres = capture_cli(
+                scratch.base,
+                "callees_union_json",
+                {"callees",
+                 "tq::blend",
+                 "--json",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(r, jres.rc == 0, "callees(blend) --json exits 0");
+            const auto doc = cg::util::json::Document::parse(jres.out);
+            const auto tpl = doc.root().get("template");
+            cg::test::check(
+                r,
+                tpl.has_value() && tpl->get("instantiationCount").has_value()
+                    && tpl->get("instantiationCount")->as_int().value_or(0) == 3
+                    && tpl->get("union").has_value()
+                    && tpl->get("union")->as_bool().value_or(false) == true,
+                "callees(blend) --json carries template metadata with 3 "
+                "instantiations");
+        }
+
+        // 2. callees(名字<实参>)：空白规范化、嵌套 >> 规范化、只返回该实例。
+        {
+            const CapturedCli res = capture_cli(
+                scratch.base,
+                "callees_int",
+                {"callees",
+                 "tq::blend< int >",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                res.rc == 0
+                    && first_line_of(res.out).starts_with(
+                        "note: template instantiation — tq::blend<int>")
+                    && res.out.find("2 callees total (truncated: no)")
+                           != std::string::npos
+                    && res.out.find("tq::shared_helper") != std::string::npos,
+                "callees(tq::blend< int >) resolves via token normalization "
+                "and returns only that instance");
+
+            const CapturedCli nested = capture_cli(
+                scratch.base,
+                "callees_wrap",
+                {"callees",
+                 "tq::blend<tq::Wrap<int> >",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                nested.rc == 0
+                    && nested.out.find("2 callees total (truncated: no)")
+                           != std::string::npos,
+                "callees with nested angle brackets normalizes >> vs > >");
+
+            const CapturedCli box_run = capture_cli(
+                scratch.base,
+                "callees_box_run",
+                {"callees",
+                 "Box<int>::run",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                box_run.rc == 0
+                    && first_line_of(box_run.out)
+                           .starts_with(
+                               "note: template instantiation — tq::Box<int>::run")
+                    && box_run.out.find("1 callees total (truncated: no)")
+                           != std::string::npos,
+                "callees(Box<int>::run) resolves class-template member "
+                "instantiation");
+
+            const CapturedCli miss = capture_cli(
+                scratch.base,
+                "callees_miss",
+                {"callees",
+                 "tq::blend<char>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                miss.rc == 1
+                    && miss.err.find("no instantiation matching")
+                           != std::string::npos
+                    && miss.err.find("tq::blend<int>") != std::string::npos
+                    && miss.err.find("tq::blend<double>") != std::string::npos,
+                "unknown instantiation lists known instantiations in stderr");
+        }
+
+        // 3. callers(模板) 实例标注与 callers(名字<实参>) 过滤。
+        {
+            const CapturedCli all_c = capture_cli(
+                scratch.base,
+                "callers_union",
+                {"callers", "tq::blend", "-o", out_dir, "--config", "main"});
+            cg::test::check(
+                r,
+                all_c.rc == 0
+                    && first_line_of(all_c.out).starts_with(
+                        "note: template — 3 instantiations:")
+                    && all_c.out.find("[inst: tq::blend<int>]")
+                           != std::string::npos
+                    && all_c.out.find("[inst: tq::blend<double>]")
+                           != std::string::npos
+                    && all_c.out.find("unresolved calls") == std::string::npos,
+                "callers(blend) annotates each caller with its instantiation "
+                "and omits unresolved calls");
+
+            const CapturedCli int_c = capture_cli(
+                scratch.base,
+                "callers_int",
+                {"callers",
+                 "tq::blend<int>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                int_c.rc == 0
+                    && int_c.out.find("tq::caller_int") != std::string::npos
+                    && int_c.out.find("tq::caller_both") != std::string::npos
+                    && int_c.out.find("tq::caller_double") == std::string::npos
+                    && int_c.out.find("tq::caller_wrap") == std::string::npos,
+                "callers(tq::blend<int>) returns only callers of blend<int>");
+        }
+
+        // 4. 从未实例化的模板与仅有未解析调用的函数：退出码 0 + 单列未解析段。
+        {
+            const CapturedCli idle = capture_cli(
+                scratch.base,
+                "callees_idle",
+                {"callees",
+                 "tq::never_used",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                idle.rc == 0
+                    && first_line_of(idle.out)
+                           == "note: template — no instantiations found in "
+                              "this index; dependent calls cannot be resolved "
+                              "to symbols"
+                    && idle.out.find("0 callees total (truncated: no)")
+                           != std::string::npos
+                    && idle.out.find(
+                           "unresolved calls (not linked to any symbol):")
+                           != std::string::npos
+                    && idle.out.find("[dependent, uninstantiated]")
+                           != std::string::npos,
+                "uninstantiated template exits 0 with explanation on line 1 "
+                "and unresolved calls section");
+
+            const CapturedCli only_u = capture_cli(
+                scratch.base,
+                "callees_only_u",
+                {"callees",
+                 "tq::only_unresolved_fn",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                only_u.rc == 0
+                    && only_u.out.find("0 callees total (truncated: no)")
+                           != std::string::npos
+                    && only_u.out.find("ext::unindexed_sink")
+                           != std::string::npos
+                    && only_u.out.find("[target not indexed]")
+                           != std::string::npos,
+                "function with only unresolved calls exits 0 and renders "
+                "unresolved calls");
+
+            const CapturedCli only_u_json = capture_cli(
+                scratch.base,
+                "callees_only_u_json",
+                {"callees",
+                 "tq::only_unresolved_fn",
+                 "--json",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                only_u_json.rc == 0,
+                "callees --json with only unresolved calls exits 0");
+            const auto udoc = cg::util::json::Document::parse(only_u_json.out);
+            const auto uarr = udoc.root().get("unresolvedCalls");
+            cg::test::check(
+                r,
+                uarr.has_value() && uarr->size() == 1,
+                "callees --json emits unresolvedCalls array");
+
+            const CapturedCli ctx_u = capture_cli(
+                scratch.base,
+                "context_idle",
+                {"context",
+                 "tq::never_used",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                ctx_u.rc == 0
+                    && first_line_of(ctx_u.out).starts_with(
+                        "note: template — no instantiations found")
+                    && ctx_u.out.find(
+                           "unresolved calls (not linked to any symbol):")
+                           != std::string::npos,
+                "context on uninstantiated template renders first-line note "
+                "and unresolved calls");
+
+            const CapturedCli op_res = capture_cli(
+                scratch.base,
+                "callees_op_shift",
+                {"callees",
+                 "tq::OpHost::operator<<",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                op_res.rc == 0
+                    && op_res.out.find("tq::pick") != std::string::npos,
+                "operator<< is not mis-parsed as template arguments");
+        }
+    }
+
+    /**
+     * @brief 成员函数模板按实例查询：普通类的成员函数模板与类模板的成员函数模板
+     *        的实例写法各带自己的模板实参，一个实例一个样子；callees 与 callers
+     *        按实例查询只返回该实例，提示与已知实例清单里都是对得上的写法。
+     */
+    void template_member_function_instance_query(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-tpl-member")};
+        const fs::path src = scratch.base / "src";
+
+        scratch.put(
+            src / "defs.hpp",
+            "#pragma once\n"
+            "namespace tm {\n"
+            "int pick(int v);\n"
+            "int pick(double v);\n"
+            "struct Plain {\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n"
+            "template <class U>\n"
+            "struct Box {\n"
+            "    template <class T>\n"
+            "    int tmpl_member(T v) { return pick(v); }\n"
+            "};\n"
+            "int caller_plain_int();\n"
+            "int caller_plain_double();\n"
+            "int caller_box();\n"
+            "} // namespace tm\n");
+        scratch.put(
+            src / "main.cpp",
+            "#include \"defs.hpp\"\n"
+            "namespace tm {\n"
+            "int pick(int v) { return v; }\n"
+            "int pick(double v) { return static_cast<int>(v); }\n"
+            "int caller_plain_int() { Plain p; return p.tmpl_member(1); }\n"
+            "int caller_plain_double() { Plain p; return p.tmpl_member(2.5); }\n"
+            "int caller_box() {\n"
+            "    Box<int> bi; Box<double> bd;\n"
+            "    return bi.tmpl_member(1) + bd.tmpl_member(2.5);\n"
+            "}\n"
+            "} // namespace tm\n");
+
+        const std::string out_dir = index_single_tu_fixture(
+            r,
+            scratch,
+            src,
+            "member function template fixture indexed with zero failures");
+
+        // 1. callees(成员函数模板)：并集与提示写法是真实实例。
+        {
+            const CapturedCli res = capture_cli(
+                scratch.base,
+                "member_union",
+                {"callees",
+                 "tm::Plain::tmpl_member",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            const std::string_view line1 = first_line_of(res.out);
+            cg::test::check(
+                r,
+                res.rc == 0
+                    && line1.starts_with("note: template — 2 instantiations:")
+                    && line1.find("tm::Plain::tmpl_member<int>")
+                           != std::string_view::npos
+                    && line1.find("tm::Plain::tmpl_member<double>")
+                           != std::string_view::npos
+                    && line1.find("callees(tm::Plain::tmpl_member<double>)")
+                           != std::string_view::npos
+                    && line1.find("<T>") == std::string_view::npos
+                    && res.out.find("2 callees total (truncated: no)")
+                           != std::string::npos,
+                "callees(Plain::tmpl_member) unions both member template "
+                "instantiations and hints a real one");
+        }
+
+        // 2. callees(名字<实参>)：普通类成员函数模板与类模板成员函数模板都只
+        //    返回该实例；对不上的写法列出已知实例。
+        {
+            const CapturedCli plain_int = capture_cli(
+                scratch.base,
+                "member_callees_plain_int",
+                {"callees",
+                 "tm::Plain::tmpl_member<int>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                plain_int.rc == 0
+                    && first_line_of(plain_int.out)
+                           .starts_with(
+                               "note: template instantiation — "
+                               "tm::Plain::tmpl_member<int>")
+                    && plain_int.out.find("1 callees total (truncated: no)")
+                           != std::string::npos,
+                "callees(Plain::tmpl_member<int>) returns only that "
+                "instantiation");
+
+            const CapturedCli box_double = capture_cli(
+                scratch.base,
+                "member_callees_box_double",
+                {"callees",
+                 "tm::Box::tmpl_member<double>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                box_double.rc == 0
+                    && first_line_of(box_double.out)
+                           .starts_with(
+                               "note: template instantiation — "
+                               "tm::Box<double>::tmpl_member<double>")
+                    && box_double.out.find("1 callees total (truncated: no)")
+                           != std::string::npos,
+                "callees(Box::tmpl_member<double>) resolves the class template "
+                "member template instantiation");
+
+            const CapturedCli miss = capture_cli(
+                scratch.base,
+                "member_callees_miss",
+                {"callees",
+                 "tm::Box<int>::tmpl_member<double>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                miss.rc == 1
+                    && miss.err.find("no instantiation matching")
+                           != std::string::npos
+                    && miss.err.find("tm::Box<int>::tmpl_member<int>")
+                           != std::string::npos
+                    && miss.err.find("tm::Box<double>::tmpl_member<double>")
+                           != std::string::npos,
+                "unknown member template instantiation lists distinct known "
+                "instantiations");
+        }
+
+        // 3. callers(名字<实参>)：只返回该实例的调用者；并集结果逐点标注实例。
+        {
+            const CapturedCli int_c = capture_cli(
+                scratch.base,
+                "member_callers_int",
+                {"callers",
+                 "tm::Plain::tmpl_member<int>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                int_c.rc == 0
+                    && int_c.out.find("tm::caller_plain_int")
+                           != std::string::npos
+                    && int_c.out.find("tm::caller_plain_double")
+                           == std::string::npos,
+                "callers(Plain::tmpl_member<int>) returns only its caller");
+
+            const CapturedCli dbl_c = capture_cli(
+                scratch.base,
+                "member_callers_double",
+                {"callers",
+                 "tm::Plain::tmpl_member<double>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                dbl_c.rc == 0
+                    && dbl_c.out.find("tm::caller_plain_double")
+                           != std::string::npos
+                    && dbl_c.out.find("tm::caller_plain_int")
+                           == std::string::npos,
+                "callers(Plain::tmpl_member<double>) returns only its caller");
+
+            const CapturedCli box_c = capture_cli(
+                scratch.base,
+                "member_callers_box",
+                {"callers",
+                 "tm::Box::tmpl_member<double>",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                box_c.rc == 0
+                    && box_c.out.find("tm::caller_box") != std::string::npos
+                    && box_c.out.find(
+                           "[inst: tm::Box<double>::tmpl_member<double>]")
+                           != std::string::npos,
+                "callers(Box::tmpl_member<double>) annotates the caller with "
+                "the class template member template instantiation");
+        }
+
+        // 4. JSON：选中的实例写法原样给出。
+        {
+            const CapturedCli jres = capture_cli(
+                scratch.base,
+                "member_callees_json",
+                {"callees",
+                 "tm::Plain::tmpl_member<int>",
+                 "--json",
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            const auto doc = cg::util::json::Document::parse(jres.out);
+            const auto tpl = doc.root().get("template");
+            cg::test::check(
+                r,
+                jres.rc == 0 && tpl.has_value()
+                    && tpl->get("selectedInstantiation").has_value()
+                    && tpl->get("selectedInstantiation")->as_string()
+                           == std::optional<
+                               std::string_view>{"tm::Plain::tmpl_member<int>"},
+                "callees --json carries the selected member template "
+                "instantiation display");
+        }
+    }
+
+    /**
+     * @brief 验证模板实参查询对尾置返回箭头、数字分隔符与原始字符串的词法切分
+     *        不误判尖括号平衡（只用既有公开入口）。
+     */
+    void template_query_lex_edge_cases(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-tpl-lex")};
+        const fs::path src = scratch.base / "src";
+
+        scratch.put(
+            src / "main.cpp",
+            "namespace tq {\n"
+            "void sink(int) {}\n"
+            "template <typename T> void blend(T v) { sink(v); }\n"
+            "void driver() { blend(1); }\n"
+            "}\n");
+        const std::string out_dir =
+            index_single_tu_fixture(r, scratch, src, "tpl-lex fixture indexed");
+
+        // 含尾置返回箭头、数字分隔符或原始字符串 `>` 的实参写法都应被正确切出
+        // 主模板 `tq::blend` 并报告实例未命中 +
+        // 已知实例清单，而非退回找不到符号。
+        const std::pair<std::string_view, std::string_view> cases[] = {
+            {"arrow", "tq::blend<auto(*)(int) -> int>"},
+            {"digit_sep", "tq::blend<1'000>"},
+            {"raw_str", "tq::blend<R\"(a>b)\">"}};
+        for (const auto& [tag, query] : cases)
+        {
+            const CapturedCli res = capture_cli(
+                scratch.base,
+                std::string{tag},
+                {"callees",
+                 std::string{query},
+                 "-o",
+                 out_dir,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                res.rc == 1
+                    && res.err.find("no instantiation matching")
+                           != std::string::npos
+                    && res.err.find("for template 'tq::blend'")
+                           != std::string::npos
+                    && res.err.find("tq::blend<int>") != std::string::npos,
+                std::format(
+                    "template lex edge '{}' splits base tq::blend",
+                    tag));
+        }
+    }
+
+    /**
+     * @brief 省略外层命名空间查询偏特化成员（如 Box<T*>::get）时必须命中第 2
+     *        层后缀匹配，多条命中时报告歧义而非误退回模板实例未命中错误。
+     */
+    void partial_spec_suffix_and_ambiguous_query(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-pspec-suffix")};
+        const fs::path src = scratch.base / "src";
+        scratch.put(
+            src / "main.cpp",
+            "namespace shape {\n"
+            "int unwrap(int v) { return v + 1; }\n"
+            "template <typename T> struct Box { T get(T x) { return x; } };\n"
+            "template <typename T> struct Box<T*> {\n"
+            "    int get(T* p) { return unwrap(p ? 1 : 0); }\n"
+            "};\n"
+            "}\n"
+            "namespace a {\n"
+            "template <typename T> struct Wrap { void ping() {} };\n"
+            "template <typename T> struct Wrap<T*> { void ping() {} };\n"
+            "}\n"
+            "namespace b {\n"
+            "template <typename T> struct Wrap { void ping() {} };\n"
+            "template <typename T> struct Wrap<T*> { void ping() {} };\n"
+            "}\n"
+            "int use_it() { int x = 1; shape::Box<int*> b; return b.get(&x); }\n");
+        const std::string out_dir = index_single_tu_fixture(
+            r,
+            scratch,
+            src,
+            "partial-spec suffix fixture indexed");
+
+        const CapturedCli callees_res = capture_cli(
+            scratch.base,
+            "pspec_callees",
+            {"callees", "Box<T*>::get", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            callees_res.rc == 0
+                && callees_res.out.find("shape::unwrap") != std::string::npos,
+            "callees Box<T*>::get resolves tier-2 partial specialization");
+
+        const CapturedCli ctx_res = capture_cli(
+            scratch.base,
+            "pspec_context",
+            {"context", "Box<T*>::get", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_res.rc == 0
+                && ctx_res.out.find("shape::Box<T*>::get") != std::string::npos,
+            "context Box<T*>::get resolves tier-2 partial specialization");
+
+        const CapturedCli amb_res = capture_cli(
+            scratch.base,
+            "pspec_ambig",
+            {"callees", "Wrap<T*>::ping", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            amb_res.rc == 1
+                && amb_res.err.find("ambiguous") != std::string::npos
+                && amb_res.err.find("a::Wrap<T*>::ping") != std::string::npos
+                && amb_res.err.find("b::Wrap<T*>::ping") != std::string::npos,
+            "callees Wrap<T*>::ping reports tier-2 ambiguity");
+    }
+
+    /**
+     * @brief 验证索引摘要的文本与 JSON 渲染均暴露模板实例走查数与预算截断数，
+     *        且在两者皆为零时保持省略。
+     */
+    void index_summary_template_budget_render(R& r)
+    {
+        namespace fs = std::filesystem;
+        {
+            cg::graph::IndexSummary zero{};
+            zero.mode = "full";
+            const std::string z_txt =
+                cg::cli::render::index_text(zero, "ccg.db");
+            const std::string z_json = cg::cli::render::index_json(zero);
+            const auto        z_doc = cg::util::json::Document::parse(z_json);
+            cg::test::check(
+                r,
+                z_txt.find("template instantiations:") == std::string::npos
+                    && !z_doc.root().get("templateInstantiations").has_value(),
+                "zero template instantiation counts are omitted from summary");
+        }
+        {
+            cg::graph::IndexSummary trunc{};
+            trunc.mode = "full";
+            trunc.inst_bodies_seen = 5;
+            trunc.inst_bodies_truncated = 2;
+            const std::string t_txt =
+                cg::cli::render::index_text(trunc, "ccg.db");
+            const std::string t_json = cg::cli::render::index_json(trunc);
+            const auto        t_doc = cg::util::json::Document::parse(t_json);
+            const auto        tpl = t_doc.root().get("templateInstantiations");
+            cg::test::check(
+                r,
+                t_txt.find(
+                    "  template instantiations: 5 seen, 2 truncated (walk "
+                    "budget)\n")
+                        != std::string::npos
+                    && tpl.has_value() && tpl->get("seen").has_value()
+                    && tpl->get("seen")->as_int() == 5
+                    && tpl->get("truncated").has_value()
+                    && tpl->get("truncated")->as_int() == 2,
+                "index summary renders seen and truncated template "
+                "instantiations in text and json");
+        }
+        {
+            cg::test::ScratchDir scratch{fs::absolute(
+                fs::temp_directory_path() / "ccg-cli-tpl-budget-summary")};
+            const fs::path       src = scratch.base / "src";
+            scratch.put(
+                src / "main.cpp",
+                "void leaf(int) {}\n"
+                "template <class T> void deep_fn(T v) { leaf(v); }\n"
+                "template <class T> void mid_fn(T v) { deep_fn(v); }\n"
+                "template <class T> void top_fn(T v) { mid_fn(v); }\n"
+                "void entry() { top_fn(1); }\n");
+            const std::string src_norm =
+                cg::util::norm_path(fs::absolute(src).generic_string());
+            const fs::path cdb = src / "compile_commands.json";
+            scratch.put(
+                cdb,
+                std::format(
+                    "[{{\"directory\":\"{0}\","
+                    "\"command\":\"c++ -std=c++23 -c main.cpp -o main.o\","
+                    "\"file\":\"{0}/main.cpp\"}}]\n",
+                    src_norm));
+            const cg::test::EnvScope budget_env{"CCG_TEST_INST_BODY_BUDGET"};
+            budget_env.set("1");
+            const std::string out_txt = (scratch.base / "db_txt").string();
+            const CapturedCli idx_txt = capture_cli(
+                scratch.base,
+                "idx_budget_txt",
+                {"index",
+                 src_norm,
+                 "--compile-commands",
+                 cdb.string(),
+                 "-o",
+                 out_txt,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                idx_txt.rc == 0
+                    && idx_txt.out.find("template instantiations:")
+                           != std::string::npos
+                    && idx_txt.out.find("truncated (walk budget)")
+                           != std::string::npos,
+                "ccg index text summary reports template walk budget "
+                "truncation");
+
+            const std::string out_json = (scratch.base / "db_json").string();
+            const CapturedCli idx_json = capture_cli(
+                scratch.base,
+                "idx_budget_json",
+                {"index",
+                 src_norm,
+                 "--compile-commands",
+                 cdb.string(),
+                 "--json",
+                 "-o",
+                 out_json,
+                 "--config",
+                 "main"});
+            cg::test::check(
+                r,
+                idx_json.rc == 0,
+                "ccg index --json with walk budget exits 0");
+            const auto jdoc = cg::util::json::Document::parse(idx_json.out);
+            const auto jtpl = jdoc.root().get("templateInstantiations");
+            cg::test::check(
+                r,
+                jtpl.has_value() && jtpl->get("seen").has_value()
+                    && jtpl->get("seen")->as_int().value_or(0) >= 2
+                    && jtpl->get("truncated").has_value()
+                    && jtpl->get("truncated")->as_int().value_or(0) >= 1,
+                "ccg index --json reports templateInstantiations seen and "
+                "truncated counts");
+        }
+    }
+
+    /**
+     * @brief 字符非类型模板实参 '<' / '>' 的实例写法与命令行按实例查询回归：
+     *        不同实参的实例各自保留带尖括号的真实写法，命令行可直接查询。
+     */
+    void template_char_angle_instance_query(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-tpl-char-angle")};
+        const fs::path src = scratch.base / "src";
+        scratch.put(
+            src / "main.cpp",
+            "int helper_a(int v) { return v + 1; }\n"
+            "int helper_b(int v) { return v + 2; }\n"
+            "template <char C>\n"
+            "int ch_nttp(int v) {\n"
+            "    if constexpr (C == '<') return helper_a(v);\n"
+            "    else return helper_b(v);\n"
+            "}\n"
+            "struct Holder {\n"
+            "    template <char C>\n"
+            "    int m_ch(int v) {\n"
+            "        if constexpr (C == '<') return helper_a(v);\n"
+            "        else return helper_b(v);\n"
+            "    }\n"
+            "};\n"
+            "int run() {\n"
+            "    Holder h;\n"
+            "    return ch_nttp<'<'>(1) + ch_nttp<'>'>(2)\n"
+            "        + h.m_ch<'<'>(3) + h.m_ch<'>'>(4);\n"
+            "}\n");
+
+        const std::string out_dir = index_single_tu_fixture(
+            r,
+            scratch,
+            src,
+            "char-angle NTTP fixture indexed cleanly");
+
+        const CapturedCli free_lt = capture_cli(
+            scratch.base,
+            "free_lt",
+            {"callees", "ch_nttp<'<'>", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            free_lt.rc == 0
+                && first_line_of(free_lt.out).find("ch_nttp<'<'>")
+                       != std::string_view::npos,
+            "callees \"ch_nttp<'<'>\" matches its exact instantiation");
+
+        const CapturedCli free_gt = capture_cli(
+            scratch.base,
+            "free_gt",
+            {"callees", "ch_nttp<'>'>", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            free_gt.rc == 0
+                && first_line_of(free_gt.out).find("ch_nttp<'>'>")
+                       != std::string_view::npos,
+            "callees \"ch_nttp<'>'>\" matches its exact instantiation");
+
+        const CapturedCli mem_lt = capture_cli(
+            scratch.base,
+            "mem_lt",
+            {"callees",
+             "Holder::m_ch<'<'>",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        cg::test::check(
+            r,
+            mem_lt.rc == 0
+                && first_line_of(mem_lt.out).find("Holder::m_ch<'<'>")
+                       != std::string_view::npos,
+            "callees \"Holder::m_ch<'<'>\" matches its exact instantiation");
+
+        const CapturedCli mem_gt = capture_cli(
+            scratch.base,
+            "mem_gt",
+            {"callees",
+             "Holder::m_ch<'>'>",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        cg::test::check(
+            r,
+            mem_gt.rc == 0
+                && first_line_of(mem_gt.out).find("Holder::m_ch<'>'>")
+                       != std::string_view::npos,
+            "callees \"Holder::m_ch<'>'>\" matches its exact instantiation");
+
+        const CapturedCli mem_union = capture_cli(
+            scratch.base,
+            "mem_union",
+            {"callees", "Holder::m_ch", "-o", out_dir, "--config", "main"});
+        const std::string_view line1 = first_line_of(mem_union.out);
+        cg::test::check(
+            r,
+            mem_union.rc == 0
+                && line1.find("Holder::m_ch<'<'>") != std::string_view::npos
+                && line1.find("Holder::m_ch<'>'>") != std::string_view::npos,
+            "callees Holder::m_ch lists both distinct '<' and '>' instances "
+            "in the first-line note");
+    }
+
     const cg::test::Registrar reg_layout_hook_db{
         "cli.layout.hook_db_paths",
         &layout_hook_db_paths};
+    const cg::test::Registrar reg_tpl_char_angle_cli{
+        "cli.template_char_angle_instance_query",
+        &template_char_angle_instance_query};
+    const cg::test::Registrar reg_tpl_query_cli{
+        "cli.template_query_and_unresolved_calls",
+        &template_query_and_unresolved_calls};
+    const cg::test::Registrar reg_template_member_function_query{
+        "cli.template_member_function_instance_query",
+        &template_member_function_instance_query};
+    const cg::test::Registrar reg_tpl_lex_cli{
+        "cli.template_query_lex_edge_cases",
+        &template_query_lex_edge_cases};
+    const cg::test::Registrar reg_pspec_suffix_cli{
+        "cli.partial_spec_suffix_and_ambiguous_query",
+        &partial_spec_suffix_and_ambiguous_query};
+    const cg::test::Registrar reg_tpl_budget_summary_cli{
+        "cli.index_summary_template_budget_render",
+        &index_summary_template_budget_render};
 
 } // namespace
 

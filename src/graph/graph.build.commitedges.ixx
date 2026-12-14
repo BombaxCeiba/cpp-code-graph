@@ -35,24 +35,6 @@ export namespace cg::graph
 
     protected:
         /**
-         * @brief 观察者增量合并的站点放行判定：重写集/新文件之外，计数
-         *        增量合并选中的目标文件也放行。
-         *
-         * @internal 行不清理，upsert 的冲突 bump 语义承接新增观察者的
-         *           occurrences；rewrite 优先——目标若后续进了重写集，
-         *           按重写语义整体重建，bump 集自然旁路。
-         */
-        [[nodiscard]]
-        bool site_writable_(
-            const BatchViews& views,
-            const FileIdCtx&  reg,
-            cg::db::FileId    f) const
-        {
-            return views.rewrite.contains(f) || reg.new_files.contains(f)
-                   || hc_.bump_feed_.contains(f);
-        }
-
-        /**
          * @brief 边发射的两分支回放：波式按「账本 TU × 槽首现序」、
          *        关波逐 TU 逐边，均经 emit_edge_observation_ 收口进
          *        站点槽。
@@ -65,24 +47,10 @@ export namespace cg::graph
             LeaseBeat&   beat,
             EdgeFeed&    feed)
         {
+            refresh_template_evidence_(st, views, phase_a, reg, beat);
             std::vector<RunTu>&                     batch = views.batch;
             IndexSummary&                           sum = st.sum;
             cg::util::StringViewMap<cg::db::SymId>& key_id = phase_a.key_id;
-            const auto site_writable = [&](cg::db::FileId f)
-            { return site_writable_(views, reg, f); };
-            const auto votes_of_tu =
-                [&](std::size_t t) -> std::unordered_set<cg::db::SymId>&
-            { return views.entry_votes.at(t).votes; };
-            const auto feed_edge = [&feed](
-                                       cg::db::SymId    s,
-                                       cg::db::SymId    d,
-                                       cg::db::EdgeType ty,
-                                       cg::db::FileId   sf,
-                                       int              ln,
-                                       std::uint32_t    attrs,
-                                       double           conf,
-                                       std::int64_t     occ)
-            { feed.feed(s, d, ty, sf, ln, attrs, conf, occ); };
             if (fb_.fb_active_)
             {
                 // 波式分解：按「账本 TU × 槽首现序」回放发射——与现状的
@@ -103,13 +71,7 @@ export namespace cg::graph
                         scopes[t];
                     if (!slot.has_value())
                     {
-                        slot.emplace();
-                        for (const std::uint32_t pid :
-                             fb_.fb_ledger_[t].def_paths)
-                        {
-                            slot->insert(
-                                file_id_of_(reg, st, *fb_.fb_path_list_[pid]));
-                        }
+                        slot = build_tu_def_scope_(t, views, reg, st);
                     }
                     return &*slot;
                 };
@@ -136,15 +98,16 @@ export namespace cg::graph
                                 .dst_meta = &es.dst_meta,
                                 .kind = es.kind,
                                 .site_line = es.site_line,
+                                .site_col = es.site_col,
                                 .attrs = es.attrs,
                                 .emissions = c.emissions,
                                 .occurrences = c.occurrences},
+                            views,
+                            reg,
                             key_id,
                             sum,
-                            site_writable,
-                            votes_of_tu,
                             scope_of,
-                            feed_edge);
+                            feed);
                     }
                 }
             }
@@ -161,17 +124,12 @@ export namespace cg::graph
                     // 数) 的构造。
                     std::optional<std::unordered_set<cg::db::FileId>> tu_scope;
                     const auto tu_scope_of =
-                        [&tu_scope, &batch, &reg, &st, this](std::size_t tu)
+                        [&tu_scope, &views, &reg, &st, this](std::size_t tu)
                         -> const std::unordered_set<cg::db::FileId>*
                     {
                         if (!tu_scope.has_value())
                         {
-                            tu_scope.emplace();
-                            for (const cg::extract::SymbolRec& s :
-                                 batch[tu].ex.symbols)
-                            {
-                                tu_scope->insert(file_id_of_(reg, st, s.file));
-                            }
+                            tu_scope = build_tu_def_scope_(tu, views, reg, st);
                         }
                         return &*tu_scope;
                     };
@@ -187,15 +145,114 @@ export namespace cg::graph
                                 .dst_meta = &e.dst.meta,
                                 .kind = e.kind,
                                 .site_line = e.site_line,
+                                .site_col = e.site_col,
                                 .attrs = e.attrs,
                                 .emissions = 1,
                                 .occurrences = e.occurrences},
+                            views,
+                            reg,
                             key_id,
                             sum,
-                            site_writable,
-                            votes_of_tu,
                             tu_scope_of,
-                            feed_edge);
+                            feed);
+                    }
+                }
+            }
+            feed_unresolved_calls_(st, views, phase_a, reg, beat, feed);
+        }
+
+        /**
+         * @brief 处理各翻译单元抽取出的未解析调用点（含模板依赖调用）：
+         *        有模板实例证据的站点连精确边并记账；实例证实的虚调用跳过；
+         *        其余站点不连边、不记账，按重写集暂存待写入未解析调用表。
+         */
+        void feed_unresolved_calls_(
+            CommitState& st,
+            BatchViews&  views,
+            PhaseAOut&   phase_a,
+            FileIdCtx&   reg,
+            LeaseBeat&   beat,
+            EdgeFeed&    feed)
+        {
+            const std::size_t tu_count =
+                fb_.fb_active_ ? fb_.fb_ledger_.size() : views.batch.size();
+            for (std::size_t t = 0; t < tu_count; ++t)
+            {
+                lease_beat_(beat);
+                const std::vector<cg::extract::UnresolvedCallRec>& ucalls =
+                    fb_.fb_active_ ? fb_.fb_ledger_[t].unresolved_calls
+                                   : views.batch[t].ex.unresolved_calls;
+                for (const cg::extract::UnresolvedCallRec& u : ucalls)
+                {
+                    const auto src_id =
+                        resolve_alive_sym_id_(u.src_key, phase_a.key_id);
+                    if (!src_id.has_value())
+                    {
+                        continue;
+                    }
+                    const cg::db::FileId site_fid =
+                        file_id_of_(reg, st, u.site_file);
+                    const bool rebuilt = site_rebuilt_(views, reg, site_fid);
+                    const cg::db::TemplateCallSite site{
+                        .src_id = *src_id,
+                        .site_file_id = site_fid,
+                        .site_line = u.site_line,
+                        .site_col = u.site_col};
+                    const auto& my_map = tpl_ev_sync_.entry_targets[t];
+                    const auto  my_it = my_map.find(site);
+                    const bool  has_my =
+                        my_it != my_map.end() && !my_it->second.empty();
+                    const auto all_it = tpl_ev_sync_.global_targets.find(site);
+                    const bool has_all =
+                        all_it != tpl_ev_sync_.global_targets.end()
+                        && !all_it->second.empty();
+                    if (has_my || has_all)
+                    {
+                        if (has_my)
+                        {
+                            auto& tu_votes = views.entry_votes.at(t).votes;
+                            for (const cg::db::SymId d : my_it->second)
+                            {
+                                tu_votes.insert(d);
+                            }
+                        }
+                        if (rebuilt)
+                        {
+                            const auto& targets =
+                                has_all ? all_it->second : my_it->second;
+                            for (const cg::db::SymId d : targets)
+                            {
+                                feed.feed_once(
+                                    *src_id,
+                                    d,
+                                    cg::db::EdgeType::Calls,
+                                    site_fid,
+                                    u.site_line,
+                                    cg::db::edge_attrs::
+                                        call_source_template_evidence,
+                                    1.0);
+                            }
+                        }
+                        continue;
+                    }
+                    if (tpl_ev_sync_.global_present.contains(site))
+                    {
+                        continue;
+                    }
+                    if (rebuilt)
+                    {
+                        const bool dep = u.reason
+                                         == cg::extract::UnresolvedCallReason::
+                                             DependentUninstantiated;
+                        tpl_ev_sync_.feed_unresolved(
+                            *src_id,
+                            site_fid,
+                            u.site_line,
+                            u.site_col,
+                            u.callee_text,
+                            dep ? dependent_unresolved_reason_(*src_id)
+                                : cg::extract::name_of(u.reason),
+                            dep);
                     }
                 }
             }
@@ -213,17 +270,6 @@ export namespace cg::graph
          *           symbol_exists 预检同一防线语义；按"unresolved
          *           edges dropped"同语义计数跳过。
          */
-        /**
-         * @brief 符号 id 当下是否存活（本批发射白名单 ∪ 库内主键点查）。
-         */
-        [[nodiscard]]
-        bool symbol_alive_(
-            const std::unordered_set<cg::db::SymId>& known,
-            cg::db::SymId                            id) const
-        {
-            return known.contains(id) || store_.symbol_exists(id);
-        }
-
         void insert_edges_and_includes_(
             CommitState&    st,
             BatchViews&     views,
@@ -269,6 +315,45 @@ export namespace cg::graph
                      .confidence = edge.confidence,
                      .occurrences = edge.occurrences});
             }
+            {
+                std::unordered_set<cg::db::FileId> clear_files(
+                    views.rewrite.begin(),
+                    views.rewrite.end());
+                clear_files.insert(reg.new_files.begin(), reg.new_files.end());
+                clear_files.insert(
+                    tpl_ev_sync_.erase_files.begin(),
+                    tpl_ev_sync_.erase_files.end());
+                for (const cg::db::FileId f : clear_files)
+                {
+                    store_.erase_unresolved_calls_of_file(f);
+                }
+                std::vector<cg::db::UnresolvedCallWrite> unresolved_writes;
+                unresolved_writes.reserve(
+                    tpl_ev_sync_.pending_unresolved.size());
+                for (const cg::db::UnresolvedCallRow& row :
+                     tpl_ev_sync_.pending_unresolved)
+                {
+                    if (!symbol_alive_(known_symbol_ids, row.src_id))
+                    {
+                        continue;
+                    }
+                    unresolved_writes.push_back(
+                        cg::db::UnresolvedCallWrite{
+                            .src_id = row.src_id,
+                            .site_file_id = row.site_file_id,
+                            .site_line = row.site_line,
+                            .site_col = row.site_col,
+                            .callee_text = row.callee_text,
+                            .reason = row.reason,
+                            .is_dependent = row.is_dependent});
+                }
+                store_.upsert_unresolved_calls(unresolved_writes);
+                store_.sync_dependent_unresolved_reasons(
+                    tpl_ev_sync_.seen_affected_srcs);
+                sum.unresolved_calls +=
+                    static_cast<std::int64_t>(unresolved_writes.size());
+            }
+            sync_non_rewrite_template_edges_(known_symbol_ids, sum, beat);
 
             for (const TuView& tu : tu_views)
             {
@@ -298,6 +383,119 @@ export namespace cg::graph
                     }
                 }
             }
+        }
+
+        /**
+         * @brief 对不在重写集内的受影响模板调用站点做增量定点边、虚调用点与
+         *        未解析调用表的双向同步。
+         *
+         * @internal 静态调用边按刷新前后的非虚目标集增删；虚调用点按目标虚方
+         *           法唯一键分别同步（失去全部实例支撑的行按 callee_key 删除，
+         *           存活行在静态接收者类型集合变化时重算，不改写被调方各列）；
+         *           未解析调用表按站点在证据表是否存在任意行（含静态与虚调用
+         *           证据）做双向同步：由无变有时定点删除，由有变无且起点存活时
+         *           用快照原文补回。
+         */
+        void sync_non_rewrite_template_edges_(
+            const std::unordered_set<cg::db::SymId>& known_symbol_ids,
+            IndexSummary&                            sum,
+            LeaseBeat&                               beat)
+        {
+            if (tpl_ev_sync_.affected_non_writable.empty())
+            {
+                tpl_ev_sync_.clear();
+                return;
+            }
+            std::unordered_set<EdgeFeed::Key, EdgeFeed::KeyHash> before_lines;
+            for (const auto& [site, dsts] : tpl_ev_sync_.before_targets)
+            {
+                for (const cg::db::SymId d : dsts)
+                {
+                    before_lines.insert(
+                        EdgeFeed::Key{
+                            .src = site.src_id,
+                            .dst = d,
+                            .type = cg::db::EdgeType::Calls,
+                            .site_file = site.site_file_id,
+                            .site_line = site.site_line});
+                }
+            }
+            std::unordered_set<EdgeFeed::Key, EdgeFeed::KeyHash> inserted_lines;
+            for (const cg::db::TemplateCallSite& site :
+                 tpl_ev_sync_.affected_non_writable)
+            {
+                lease_beat_(beat);
+                const auto before =
+                    targets_span_(tpl_ev_sync_.before_targets, site);
+                const auto after =
+                    targets_span_(tpl_ev_sync_.global_targets, site);
+                prune_stale_template_edges_(site, before, after);
+                if (sync_virtual_call_site_(
+                        site,
+                        virt_receivers_of_(
+                            tpl_ev_sync_.before_virt_receivers,
+                            site),
+                        virt_receivers_of_(
+                            tpl_ev_sync_.global_virt_receivers,
+                            site)))
+                {
+                    tpl_ev_sync_.dirty_dispatch_files.insert(site.site_file_id);
+                }
+                const bool had_before =
+                    tpl_ev_sync_.before_present.contains(site);
+                const bool has_after =
+                    tpl_ev_sync_.global_present.contains(site);
+                if (!had_before && has_after)
+                {
+                    store_.erase_unresolved_calls_at_site(
+                        site.src_id,
+                        site.site_file_id,
+                        site.site_line,
+                        site.site_col);
+                }
+                else if (
+                    had_before && !has_after
+                    && symbol_alive_(known_symbol_ids, site.src_id))
+                {
+                    restore_unresolved_call_if_known_(
+                        site,
+                        tpl_ev_sync_.before_fallbacks,
+                        sum);
+                }
+                for (const cg::db::SymId new_dst : after)
+                {
+                    if (std::ranges::binary_search(before, new_dst))
+                    {
+                        continue;
+                    }
+                    const EdgeFeed::Key key{
+                        .src = site.src_id,
+                        .dst = new_dst,
+                        .type = cg::db::EdgeType::Calls,
+                        .site_file = site.site_file_id,
+                        .site_line = site.site_line};
+                    if (before_lines.contains(key)
+                        || !inserted_lines.insert(key).second)
+                    {
+                        continue;
+                    }
+                    if (symbol_alive_(known_symbol_ids, site.src_id)
+                        && symbol_alive_(known_symbol_ids, new_dst))
+                    {
+                        store_.insert_edge_if_absent(
+                            {.src = site.src_id,
+                             .dst = new_dst,
+                             .type = cg::db::EdgeType::Calls,
+                             .site_file = site.site_file_id,
+                             .site_line = site.site_line,
+                             .attrs = cg::db::edge_attrs::
+                                 call_source_template_evidence,
+                             .confidence = 1.0,
+                             .occurrences = 1});
+                    }
+                }
+            }
+            tpl_ev_sync_.clear();
         }
 
         /**
@@ -489,6 +687,74 @@ export namespace cg::graph
         }
 
         /**
+         * @brief 抹除不可达文件时同步清除由其独自支撑的跨文件模板证据调用边、
+         *        同步受影响的投影虚调用点，并在其他存活文件站点失去全部证据时
+         *        补回未解析调用行。
+         */
+        void erase_file_and_prune_template_edges_(
+            cg::db::FileId fid,
+            IndexSummary&  sum)
+        {
+            std::vector<cg::db::TemplateCallSite> sites =
+                store_.template_evidence_sites_of_file(fid);
+            const std::vector<cg::db::SymId> file_syms =
+                detail::file_symbols_with_children(store_, fid);
+            const auto dst_fallbacks =
+                store_.template_evidence_fallbacks_of_dsts(file_syms);
+            if (!dst_fallbacks.empty())
+            {
+                sites.reserve(sites.size() + dst_fallbacks.size());
+                for (const auto& [site, _] : dst_fallbacks)
+                {
+                    sites.push_back(site);
+                }
+                sort_unique_(sites);
+            }
+            const auto before =
+                store_.template_evidence_targets_of_sites(sites);
+            const auto before_virt =
+                store_.template_virtual_receivers_of_sites(sites);
+            const auto before_fallbacks =
+                store_.template_evidence_fallbacks_of_sites(sites);
+            const std::vector<cg::db::SymId> seen_srcs =
+                store_.template_seen_srcs_of_file(fid);
+            store_.erase_file(fid);
+            store_.sync_dependent_unresolved_reasons(seen_srcs);
+            if (sites.empty())
+            {
+                return;
+            }
+            const auto after = store_.template_evidence_targets_of_sites(sites);
+            const auto after_virt =
+                store_.template_virtual_receivers_of_sites(sites);
+            const auto after_present =
+                store_.template_evidence_present_sites(sites);
+            for (const cg::db::TemplateCallSite& s : sites)
+            {
+                if (s.site_file_id == fid)
+                {
+                    continue;
+                }
+                if (const auto b = targets_span_(before, s); !b.empty())
+                {
+                    prune_stale_template_edges_(s, b, targets_span_(after, s));
+                }
+                if (sync_virtual_call_site_(
+                        s,
+                        virt_receivers_of_(before_virt, s),
+                        virt_receivers_of_(after_virt, s)))
+                {
+                    tpl_ev_sync_.dirty_dispatch_files.insert(s.site_file_id);
+                }
+                if (!after_present.contains(s)
+                    && store_.symbol_exists(s.src_id))
+                {
+                    restore_unresolved_call_if_known_(s, before_fallbacks, sum);
+                }
+            }
+        }
+
+        /**
          * @brief 可达性清扫：脏文件集装配、快路径判定与不可达文件行
          *        的删除（含派生数据捕获、撤票与三张路径表的失效）。
          */
@@ -575,6 +841,7 @@ export namespace cg::graph
                     rewrite,
                     old_includes,
                     fresh_keys);
+            std::unordered_set<cg::db::FileId> swept_fids;
             if (sweep_needed)
             {
                 // PCH 装载域的声明输入种子（先于快照收集，使按需复活
@@ -662,11 +929,12 @@ export namespace cg::graph
                         std::span<const cg::db::StrId>{});
                     // 抹除整文件撤票先于行删除（CASCADE 只清票不收集
                     // 受影响集，显式撤票把挂别处、票全来自本文件的行
-                    // 带进归零仲裁）。
+                    // 带进归零仲裁），同时定点清理由该文件独自支撑的模板边。
                     retract_votes_into_(
                         store_.retract_file_contributions(fid),
                         retracted_votes);
-                    store_.erase_file(fid);
+                    erase_file_and_prune_template_edges_(fid, sum);
+                    swept_fids.insert(fid);
                     // 行删除后同步失效路径→id 解析面：缓存若继续命中
                     // 已删 id，后续按该路径发射的外键列就是死引用；
                     // 失效后同一路径再次被需要时按复活语义重新
@@ -720,6 +988,23 @@ export namespace cg::graph
             {
                 ++sum.reachability_sweeps_skipped;
             }
+            for (const cg::db::FileId f : tpl_ev_sync_.dirty_dispatch_files)
+            {
+                if (swept_fids.contains(f))
+                {
+                    continue;
+                }
+                dirty_fids.insert(f);
+                if (opt_.dispatch && opt_.defer_dispatch)
+                {
+                    detail::mark_dispatch_dirty(
+                        store_,
+                        f,
+                        st.path_of,
+                        dirty_paths);
+                }
+            }
+            tpl_ev_sync_.dirty_dispatch_files.clear();
             timing_.t_sweep_us_ +=
                 detail::phase_us(t_sweep0, std::chrono::steady_clock::now());
         }
@@ -739,21 +1024,63 @@ export namespace cg::graph
          *           O(本 TU 符号数) 的构造），懒建封装在各自回调内，
          *           本步只在受限裸名分支调用它。
          */
-        template <
-            typename WritableOf,
-            typename VotesOfTu,
-            typename ScopeOf,
-            typename FeedEdge>
+        /**
+         * @brief
+         * 登记未解析边的汇总计数与进度诊断名称计数（依赖调用与普通边共用）。
+         */
+        void record_unresolved_edge_(
+            IndexSummary&      sum,
+            std::int64_t       emissions,
+            bool               dst_is_key,
+            const std::string& callee)
+        {
+            sum.unresolved += emissions;
+            if (!opt_.progress)
+            {
+                return;
+            }
+            if (dst_is_key || syms_.sym_index_.knows_name(callee))
+            {
+                syms_.unresolved_names_[callee] += emissions;
+            }
+            else
+            {
+                syms_.unknown_names_[callee] += emissions;
+            }
+        }
+
+        /** @brief 把被调方元数据格式化为带限定路径的名称，用于未解析调用落表。
+         */
+        [[nodiscard]]
+        static auto format_callee_meta_(const cg::extract::CalleeMeta& m)
+            -> std::string
+        {
+            std::string out;
+            if (!m.ns.empty())
+            {
+                out += m.ns;
+                out += "::";
+            }
+            if (!m.parent.empty())
+            {
+                out += m.parent;
+                out += "::";
+            }
+            out += m.name;
+            return out;
+        }
+
+        template <typename ScopeOf>
         void emit_edge_observation_(
             const EdgeObservation&                        obs,
+            BatchViews&                                   views,
+            const FileIdCtx&                              reg,
             const cg::util::StringViewMap<cg::db::SymId>& key_id,
             IndexSummary&                                 sum,
-            const WritableOf&                             writable_of,
-            const VotesOfTu&                              votes_of_tu,
             const ScopeOf&                                scope_of,
-            const FeedEdge&                               feed_edge)
+            EdgeFeed&                                     feed)
         {
-            const bool writable = writable_of(obs.site);
+            const bool writable = site_writable_(views, reg, obs.site);
             cg::util::StringViewMap<cg::db::SymId>::const_iterator src{};
             if (writable)
             {
@@ -787,23 +1114,29 @@ export namespace cg::graph
             }
             if (!dst.has_value())
             {
+                if (obs.kind == cg::extract::EdgeKind::Calls && !obs.dst_is_key)
+                {
+                    if (site_rebuilt_(views, reg, obs.site))
+                    {
+                        tpl_ev_sync_.feed_unresolved(
+                            src->second,
+                            obs.site,
+                            obs.site_line,
+                            obs.site_col,
+                            format_callee_meta_(*obs.dst_meta),
+                            cg::extract::name_of(
+                                cg::extract::UnresolvedCallReason::
+                                    TargetNotIndexed));
+                    }
+                    return;
+                }
                 if (writable)
                 {
-                    sum.unresolved += obs.emissions;
-                    if (opt_.progress)
-                    {
-                        const std::string callee =
-                            obs.dst_is_key ? *obs.dst_key : obs.dst_meta->name;
-                        if (obs.dst_is_key
-                            || syms_.sym_index_.knows_name(obs.dst_meta->name))
-                        {
-                            syms_.unresolved_names_[callee] += obs.emissions;
-                        }
-                        else
-                        {
-                            syms_.unknown_names_[callee] += obs.emissions;
-                        }
-                    }
+                    record_unresolved_edge_(
+                        sum,
+                        obs.emissions,
+                        obs.dst_is_key,
+                        obs.dst_is_key ? *obs.dst_key : obs.dst_meta->name);
                 }
                 return;
             }
@@ -811,18 +1144,22 @@ export namespace cg::graph
             // ——前置声明+指针/引用使用——经 uses 边的延迟解析命中即
             // 活票）。非可写站点不 feed 边（边行已在库内），解析命中
             // 仍续票。
-            votes_of_tu(obs.tu).insert(*dst);
+            views.entry_votes.at(obs.tu).votes.insert(*dst);
             if (!writable)
             {
                 return;
             }
-            feed_edge(
+            const std::uint32_t edge_attrs =
+                obs.kind == cg::extract::EdgeKind::Calls
+                    ? (obs.attrs | cg::db::edge_attrs::call_source_direct)
+                    : obs.attrs;
+            feed.feed(
                 src->second,
                 *dst,
                 detail::to_db_edge(obs.kind),
                 obs.site,
                 obs.site_line,
-                obs.attrs,
+                edge_attrs,
                 confidence,
                 obs.occurrences);
         }

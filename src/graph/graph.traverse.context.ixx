@@ -10,6 +10,7 @@ import cg.util;
 import cg.db;
 import cg.graph.traverse.model;
 import cg.graph.traverse.dispatchidx;
+import cg.graph.traverse.walk;
 import cg.graph.traverse.queries;
 
 export namespace cg::graph
@@ -87,6 +88,122 @@ export namespace cg::graph
             return a.site_line < b.site_line;
         }
 
+        /**
+         * @brief
+         * 为上下文视图补齐模板实例化信息、未解析调用、实例过滤与入边实例标注。
+         *
+         * @internal 入边实例过滤同时覆盖静态 calls 边与虚派发边，二者经同一
+         *           实例调用站点判定；出边派发按目标与站点集合过滤。
+         */
+        [[nodiscard]]
+        inline auto apply_context_template_view(
+            cg::db::GraphStore& store,
+            cg::db::SymId       sym,
+            std::string_view    selected_inst_usr,
+            ContextView         view) -> ContextView
+        {
+            view.template_info =
+                load_template_query_info(store, sym, selected_inst_usr);
+            view.unresolved_calls = store.unresolved_calls_of(sym);
+            std::vector<cg::db::TemplateInstCallRow> inst_calls;
+            if (!selected_inst_usr.empty() || view.template_info.is_template)
+            {
+                inst_calls = store.template_inst_calls_of_callee(sym);
+            }
+            if (!selected_inst_usr.empty())
+            {
+                const TemplateInstFilter down_filter =
+                    build_down_inst_filter(store, sym, selected_inst_usr);
+                const TemplateInstFilter up_filter =
+                    build_up_inst_filter(inst_calls, selected_inst_usr);
+                std::erase_if(
+                    view.outgoing,
+                    [&](const ContextEdge& e)
+                    {
+                        if (e.edge.src != sym)
+                        {
+                            return false;
+                        }
+                        if (e.edge.type == cg::db::EdgeType::Calls)
+                        {
+                            return !down_filter.allows_call(e.edge);
+                        }
+                        if (e.edge.type == cg::db::EdgeType::VirtualDispatch)
+                        {
+                            return !down_filter.allows_dispatch(
+                                true,
+                                e.edge.src,
+                                e.edge.dst,
+                                e.edge.site_file,
+                                e.edge.site_line);
+                        }
+                        return false;
+                    });
+                std::erase_if(
+                    view.incoming,
+                    [&](const ContextEdge& e)
+                    {
+                        if (e.edge.dst != sym)
+                        {
+                            return false;
+                        }
+                        if (e.edge.type == cg::db::EdgeType::Calls)
+                        {
+                            return !up_filter.allows_caller_edge(e.edge);
+                        }
+                        if (e.edge.type == cg::db::EdgeType::VirtualDispatch)
+                        {
+                            return !up_filter.allows_dispatch(
+                                false,
+                                e.edge.src,
+                                e.edge.dst,
+                                e.edge.site_file,
+                                e.edge.site_line);
+                        }
+                        return false;
+                    });
+            }
+            if (view.template_info.is_template)
+            {
+                std::map<
+                    std::tuple<cg::db::SymId, cg::db::FileId, int>,
+                    std::vector<std::string>>
+                    insts_by_site;
+                for (const cg::db::TemplateInstCallRow& row : inst_calls)
+                {
+                    if (!selected_inst_usr.empty()
+                        && row.inst_usr != selected_inst_usr)
+                    {
+                        continue;
+                    }
+                    cg::util::push_unique(
+                        insts_by_site[std::tuple{
+                            row.caller_id,
+                            row.site_file_id,
+                            row.site_line}],
+                        row.inst_display);
+                }
+                for (ContextEdge& e : view.incoming)
+                {
+                    if (e.edge.type != cg::db::EdgeType::Calls
+                        || e.edge.dst != sym)
+                    {
+                        continue;
+                    }
+                    if (const auto it = insts_by_site.find(
+                            std::tuple{
+                                e.edge.src,
+                                e.edge.site_file,
+                                e.edge.site_line});
+                        it != insts_by_site.end())
+                    {
+                        e.template_instances = it->second;
+                    }
+                }
+            }
+            return view;
+        }
+
     } // namespace detail
 
     /**
@@ -104,7 +221,8 @@ export namespace cg::graph
         cg::db::GraphStore& store,
         cg::db::SymId       sym,
         bool                merge_family = true,
-        DispatchMode        mode = DispatchMode::Precise) -> ContextView
+        DispatchMode        mode = DispatchMode::Precise,
+        std::string_view    selected_inst_usr = {}) -> ContextView
     {
         ContextView out;
         out.dispatch_mode = mode;
@@ -197,11 +315,16 @@ export namespace cg::graph
                     }
                 }
             }
-            return out;
+            return detail::apply_context_template_view(
+                store,
+                sym,
+                selected_inst_usr,
+                std::move(out));
         }
 
         // Precise / Fallback。
-        detail::DispatchIndex dispatch{store};
+        detail::DispatchIndex         dispatch{store};
+        detail::TemplateVirtSiteCache tpl_virt_sites;
         out.dispatch_stale_files = dispatch.stale_files();
         // 派发行集的公共排序收在 detail::dispatch_rows_site_less。
         for (int t = 0; t < cg::db::edge_type_count; ++t)
@@ -230,7 +353,13 @@ export namespace cg::graph
                         });
                     for (const cg::db::EdgeRow& e : in_rows)
                     {
-                        if (e.confidence >= kDispatchConfidenceFloor)
+                        if (detail::dispatch_edge_accepted(
+                                store,
+                                tpl_virt_sites,
+                                e.src,
+                                e.site_file,
+                                e.site_line,
+                                e.confidence))
                         {
                             if (include_incoming)
                             {
@@ -269,7 +398,13 @@ export namespace cg::graph
                         });
                     for (const cg::db::EdgeRow& e : out_rows)
                     {
-                        if (e.confidence >= kDispatchConfidenceFloor)
+                        if (detail::dispatch_edge_accepted(
+                                store,
+                                tpl_virt_sites,
+                                e.src,
+                                e.site_file,
+                                e.site_line,
+                                e.confidence))
                         {
                             detail::context_push_outgoing(
                                 store,
@@ -329,6 +464,10 @@ export namespace cg::graph
                 }
             }
         }
-        return out;
+        return detail::apply_context_template_view(
+            store,
+            sym,
+            selected_inst_usr,
+            std::move(out));
     }
 } // namespace cg::graph

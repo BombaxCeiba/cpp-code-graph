@@ -200,9 +200,12 @@ namespace
     {
         std::map<std::string, std::string> symbols;
         std::multiset<std::string>         edges;
+        std::multiset<std::string>         unresolved_calls;
         std::multiset<std::string>         includes;
         std::multiset<std::string>         imports;
         std::map<std::string, std::string> files;
+        std::multiset<std::string>         template_side;
+        std::multiset<std::string>         votes;
     };
 
     /**
@@ -355,6 +358,19 @@ namespace
                     e.confidence,
                     e.occurrences));
         }
+        for (const db::UnresolvedCallRow& u : store.all_unresolved_calls())
+        {
+            out.unresolved_calls.insert(
+                std::format(
+                    "{} | {} | {} | {} | {} | {}",
+                    key_of.count(u.src_id) ? key_of.at(u.src_id)
+                                           : std::string{"?"},
+                    path_of_id(file_of, u.site_file_id),
+                    u.site_line,
+                    u.site_col,
+                    u.callee_text,
+                    u.reason));
+        }
         for (const db::IncludeLink& link : db::all_includes(store))
         {
             out.includes.insert(
@@ -371,37 +387,61 @@ namespace
                     path_of_id(file_of, link.file),
                     link.module_name));
         }
+        // 模板实例三张旁路表：符号编号换唯一键、文件编号换剥树根路径；
+        // 条目的主文件随行（证据按贡献条目归属）。命令摘要随副本树里的绝对
+        // 路径而变，不进投影；同一文件的多个条目仍各算一行。
+        for (const db::TemplateSideRow& row : store.all_template_side_rows())
+        {
+            out.template_side.insert(strip_tree(
+                std::format(
+                    "{} | entry {} | src {} | site {}:{}:{} | dst {} "
+                    "| {} | {} | {} | {} | virt={} | trunc={} | recv={}",
+                    row.table,
+                    path_of_id(file_of, row.entry_file_id),
+                    key_of.count(row.src_id) ? key_of.at(row.src_id)
+                                             : std::string{"?"},
+                    path_of_id(file_of, row.site_file_id),
+                    row.site_line,
+                    row.site_col,
+                    key_of.count(row.dst_id) ? key_of.at(row.dst_id)
+                                             : std::string{"?"},
+                    row.inst_display,
+                    row.inst_usr,
+                    row.callee_text,
+                    row.unresolved_reason,
+                    row.is_virtual,
+                    row.truncated,
+                    row.static_receiver_key),
+                strip));
+        }
+        // 票表：每个符号的全部投票条目（按条目主文件计；命令摘要同上不进
+        // 投影）。
+        for (const db::FingerprintRow& fp : db::all_fingerprints(store))
+        {
+            if (fp.cmd_digest.empty())
+            {
+                continue; // 无命令摘要的行不是编译条目，从不投票
+            }
+            for (const db::SymId id :
+                 store.contributions_of_entry(fp.file_id, fp.cmd_digest))
+            {
+                out.votes.insert(
+                    std::format(
+                        "{} | voter {}",
+                        key_of.count(id) ? key_of.at(id) : std::string{"?"},
+                        path_of_id(file_of, fp.file_id)));
+            }
+        }
         return out;
     }
 
-    /**
-     * @brief 已知缺口的边过滤谓词（层级正交化的既定代价）。
-     *
-     * @internal 模板体调用点的 site 挂在模板定义文件（批外），重写规
-     *           则不重发该站点、基线多候选丢弃又不留行可循——旧机制
-     *           靠名字桶警报的全覆盖重解析恢复（本批删除，解析范围=
-     *           包含闭包∪配置变更封死）。死实参实例行已由 Extends 锚
-     *           显式删除兜住；此处只豁免这几条批外 site 的 tier-3 边。
-     */
-    const std::function<bool(const std::string&)>& template_body_tier3_gap()
-    {
-        static const std::function<bool(const std::string&)> gap =
-            [](const std::string& e)
-        {
-            return e.starts_with("method|strategy::StrategyBase|smooth")
-                   || e.starts_with("method|strategy::StrategyBase|name");
-        };
-        return gap;
-    }
-
     void expect_equal(
-        R&                                             r,
-        const fs::path&                                inc,
-        const fs::path&                                full,
-        std::string_view                               label,
-        const std::string&                             strip_inc,
-        const std::string&                             strip_full,
-        const std::function<bool(const std::string&)>& ignore_edge = nullptr)
+        R&                 r,
+        const fs::path&    inc,
+        const fs::path&    full,
+        std::string_view   label,
+        const std::string& strip_inc,
+        const std::string& strip_full)
     {
         const Normalized a = normalize(inc, strip_inc);
         const Normalized b = normalize(full, strip_full);
@@ -422,20 +462,7 @@ namespace
                     d.second));
             return;
         }
-        std::multiset<std::string> a_edges = a.edges;
-        std::multiset<std::string> b_edges = b.edges;
-        if (ignore_edge != nullptr)
-        {
-            for (auto it = a_edges.begin(); it != a_edges.end();)
-            {
-                ignore_edge(*it) ? it = a_edges.erase(it) : ++it;
-            }
-            for (auto it = b_edges.begin(); it != b_edges.end();)
-            {
-                ignore_edge(*it) ? it = b_edges.erase(it) : ++it;
-            }
-        }
-        if (a_edges != b_edges)
+        if (a.edges != b.edges)
         {
             cg::test::check(
                 r,
@@ -443,7 +470,18 @@ namespace
                 std::format(
                     "[{}] edges differ: '{}'",
                     label,
-                    multiset_diff(a_edges, b_edges)));
+                    multiset_diff(a.edges, b.edges)));
+            return;
+        }
+        if (a.unresolved_calls != b.unresolved_calls)
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "[{}] unresolved_calls differ: '{}'",
+                    label,
+                    multiset_diff(a.unresolved_calls, b.unresolved_calls)));
             return;
         }
         if (a.includes != b.includes)
@@ -466,6 +504,27 @@ namespace
                     "[{}] imports differ: '{}'",
                     label,
                     multiset_diff(a.imports, b.imports)));
+            return;
+        }
+        if (const std::string d =
+                multiset_diff(a.template_side, b.template_side);
+            !d.empty())
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "[{}] template side tables differ: '{}'",
+                    label,
+                    d));
+            return;
+        }
+        if (const std::string d = multiset_diff(a.votes, b.votes); !d.empty())
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format("[{}] contribution votes differ: '{}'", label, d));
             return;
         }
         if (a.files != b.files)
@@ -562,14 +621,13 @@ namespace
      *           compare_full_reference_with。
      */
     void compare_full_reference(
-        R&                                             r,
-        const fs::path&                                base,
-        const fs::path&                                tree,
-        const fs::path&                                db_inc,
-        std::string_view                               label,
-        std::string_view                               sub = "full",
-        bool                                           force = false,
-        const std::function<bool(const std::string&)>& ignore_edge = nullptr)
+        R&               r,
+        const fs::path&  base,
+        const fs::path&  tree,
+        const fs::path&  db_inc,
+        std::string_view label,
+        std::string_view sub = "full",
+        bool             force = false)
     {
         const FullReference ref =
             build_full_reference(base, tree, sub, r, label, force);
@@ -579,8 +637,7 @@ namespace
             ref.db,
             label,
             cg::util::norm_path(tree.generic_string()),
-            cg::util::norm_path(ref.tree.generic_string()),
-            ignore_edge);
+            cg::util::norm_path(ref.tree.generic_string()));
         drop_full_reference(ref);
     }
 
@@ -619,11 +676,10 @@ namespace
     // 重索引，再对编辑后树的副本做从零全量索引，
     // 最后规范化比较。
     void scenario(
-        R&                                             r,
-        const std::string&                             name,
-        const std::function<void(const fs::path&)>&    edit,
-        std::int64_t                                   min_stale = 1,
-        const std::function<bool(const std::string&)>& ignore_edge = nullptr)
+        R&                                          r,
+        const std::string&                          name,
+        const std::function<void(const fs::path&)>& edit,
+        std::int64_t                                min_stale = 1)
     {
         cg::test::ScratchDir scratch{fs::path{"ccg-incr-scratch"} / name};
         const fs::path&      base = scratch.base;
@@ -652,15 +708,7 @@ namespace
                 min_stale,
                 second.stale));
 
-        compare_full_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            name,
-            "full",
-            false,
-            ignore_edge);
+        compare_full_reference(r, base, tree, db_inc, name);
     }
 
     // ------------------------------------------------------------- 场景
@@ -1820,8 +1868,7 @@ namespace
                     tree / "strategy" / "momentum.cpp",
                     stale_class_defs);
             },
-            1,
-            template_body_tier3_gap());
+            1);
     }
 
     // ================= 贡献记账制（schema v18）的行为钉子 =================
@@ -3141,10 +3188,10 @@ namespace
             tree / "tmpl.h",
             "#pragma once\n"
             "#include \"hdr.h\"\n"
+            "int pick(void* doc, int val);\n"
             "struct Writer\n"
             "{\n"
-            "    template <class T>\n"
-            "    int create_primitive(T v) noexcept\n"
+            "    int create_primitive(int v) noexcept\n"
             "    {\n"
             "        return pick(nullptr, v);\n"
             "    }\n"
@@ -3156,7 +3203,7 @@ namespace
             "int use_in_c(void) { return pick(0, 1); }\n");
         const std::string cpp_body =
             "#include \"tmpl.h\"\n"
-            "int use_in_cpp() { Writer w; return w.create_primitive(true); }\n";
+            "int use_in_cpp() { Writer w; return w.create_primitive(1); }\n";
         write_file(tree / "b.cpp", cpp_body);
         write_file(tree / "c.cpp", cpp_body);
         write_file(
@@ -3719,15 +3766,7 @@ namespace
                 "escalation reparse is deleted)",
                 second.stale));
 
-        compare_full_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            "purge-lift-hdr",
-            "full",
-            false,
-            template_body_tier3_gap());
+        compare_full_reference(r, base, tree, db_inc, "purge-lift-hdr");
     }
 
     /// 虚派发边总数。
@@ -4463,8 +4502,10 @@ namespace
         {
             out.sites.insert(strip_tree(
                 std::format(
-                    "{} | {} | {}:{} | callee={} virt={} ind={} -> method={} "
-                    "recv={} resolved={} conf={} cand={} reason={}",
+                    "{} | {} | {}:{} | callee={} virt={} ind={} -> "
+                    "name={} ns={} parent={} sig={} const={} id={} "
+                    "method={} recv={} static={} resolved={} conf={} "
+                    "cand={} reason={}",
                     key_of.count(cs.caller_id) ? key_of.at(cs.caller_id)
                                                : std::string{"?"},
                     cs.file_id != 0 && path_of.count(cs.file_id)
@@ -4475,8 +4516,20 @@ namespace
                     cs.callee_key,
                     cs.is_virtual,
                     cs.indirect,
+                    cs.callee_name,
+                    cs.callee_ns,
+                    cs.callee_parent,
+                    cs.callee_sig.has_value()
+                        ? std::format("{}", *cs.callee_sig)
+                        : std::string{"~"},
+                    cs.callee_const,
+                    // 被调方编号是库内局部量，一律换成唯一键再比。
+                    cs.callee_id.has_value() && key_of.contains(*cs.callee_id)
+                        ? key_of.at(*cs.callee_id)
+                        : std::string{"~"},
                     cs.method_key,
                     cs.receiver_types,
+                    cs.receiver_static,
                     cs.resolved,
                     cs.confidence,
                     cs.candidates,
@@ -4554,8 +4607,7 @@ namespace
         const fs::path&  base,
         const fs::path&  tree,
         const fs::path&  db_inc,
-        std::string_view label,
-        bool             with_tier3_gap)
+        std::string_view label)
     {
         std::error_code ec;
         const fs::path  tree2 = base / "tree-ref";
@@ -4570,8 +4622,7 @@ namespace
             db_full,
             label,
             cg::util::norm_path(tree.generic_string()),
-            cg::util::norm_path(tree2.generic_string()),
-            with_tier3_gap ? template_body_tier3_gap() : nullptr);
+            cg::util::norm_path(tree2.generic_string()));
         expect_analysis_equal(
             r,
             db_inc,
@@ -4659,13 +4710,7 @@ namespace
             second.mode == "incremental" && second.failed == 0,
             "analysis-warm edit run is incremental and clean");
         expect_incremental_analysis_meta(r, db_inc, "kick-delete");
-        compare_full_analysis_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            "kick-delete",
-            false);
+        compare_full_analysis_reference(r, base, tree, db_inc, "kick-delete");
 
         // 编辑 2：main.cpp 体编辑（脏闭包根在持有者槽）。
         append_file(
@@ -4678,13 +4723,7 @@ namespace
             third.mode == "incremental" && third.failed == 0,
             "analysis-warm main edit run is incremental and clean");
         expect_incremental_analysis_meta(r, db_inc, "main-edit");
-        compare_full_analysis_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            "main-edit",
-            false);
+        compare_full_analysis_reference(r, base, tree, db_inc, "main-edit");
 
         // 编辑 3：移除死 StaleStrategy 类——extends/overrides
         // 边集变化（层级摘要翻转 -> 派发升级）加
@@ -4719,15 +4758,7 @@ namespace
             fourth.failed == 0,
             "analysis-warm hierarchy edit run is clean");
         expect_incremental_analysis_meta(r, db_inc, "class-delete");
-        // 模板体 tier-3 边缺口见 template_body_tier3_gap 的说明（死类删
-        // 除后 site 在批外模板定义文件上的历史丢弃不可追溯）。
-        compare_full_analysis_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            "class-delete",
-            /*with_tier3_gap=*/true);
+        compare_full_analysis_reference(r, base, tree, db_inc, "class-delete");
 
         // 收敛：零增量重跑保持投影相等（空脏集
         // 暖启动一切——近乎零工作量、无漂移）。
@@ -4741,13 +4772,7 @@ namespace
                 fifth.skipped,
                 fifth.stale));
         expect_incremental_analysis_meta(r, db_inc, "no-delta");
-        compare_full_analysis_reference(
-            r,
-            base,
-            tree,
-            db_inc,
-            "no-delta",
-            /*with_tier3_gap=*/true);
+        compare_full_analysis_reference(r, base, tree, db_inc, "no-delta");
     }
 
     const cg::test::Registrar reg_warm{
@@ -6860,12 +6885,1653 @@ namespace
         compare_full_reference(r, base, tree, db_inc, "mixed-c-cxx-incr");
     }
 
+    /**
+     * @brief 模板实例证据的增量定点同步等价：在模板头未变（不在重写集内）的
+     *        前提下，源文件新增模板调用、删除模板调用以及条目移出编译数据库，
+     *        增量库与全量参照逐行相同，且不误伤同一行上其它非依赖调用边。
+     */
+    void equiv_template_inst_add_remove_retire(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-inst-sync"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "int pick(int x);\n"
+            "int pick(double x);\n"
+            "int plain_helper();\n"
+            "template <class T>\n"
+            "int wrap(T v) { return plain_helper() + pick(v); }\n");
+        write_file(
+            tree / "defs.cpp",
+            "#include \"tmpl.h\"\n"
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x); }\n"
+            "int plain_helper() { return 7; }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return wrap(1); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_b() { return 0; }\n");
+        write_cdb_listing(tree, {"defs.cpp", "a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "tpl-inst-sync baseline indexes full and clean");
+
+        // 增量新增一次模板调用（tmpl.h 未变、不在重写集内）。
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_b() { return wrap(2.5); }\n");
+        const cg::graph::IndexSummary added = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            added.mode == "incremental" && added.failed == 0
+                && added.stale == 1,
+            "tpl-inst-sync add-call run reparses only b.cpp");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "tpl-inst-sync-add");
+
+        // 增量删除该模板调用（tmpl.h 仍未变；同行 plain_helper 边必须保留）。
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_b() { return 1; }\n");
+        const cg::graph::IndexSummary removed = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            removed.mode == "incremental" && removed.failed == 0
+                && removed.stale == 1,
+            "tpl-inst-sync remove-call run reparses only b.cpp");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "tpl-inst-sync-remove");
+
+        // 移除编译数据库中的 a.cpp 条目（条目退役 + 清除）：wrap -> pick(int)
+        // 同步消失，plain_helper 边保留，与全量参照逐行一致。
+        write_cdb_listing(tree, {"defs.cpp", "b.cpp"});
+        const cg::graph::IndexSummary retired = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            retired.mode == "incremental" && retired.failed == 0,
+            "tpl-inst-sync retire-entry run succeeds cleanly");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "tpl-inst-sync-retire");
+    }
+
+    /**
+     * @brief 未解析调用表与模板实例证据的增量双向同步等价：模板头未变（不
+     *        在重写集内）时，站点从无实例变有实例须删除对应未解析调用行并建
+     *        精确边，再从有实例变无实例须删旧边并补回原未解析调用行，每一步
+     *        均与干净全量参照逐行一致。
+     */
+    void equiv_unresolved_calls_evidence_transitions(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "unres-evidence-trans"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "int pick(int x);\n"
+            "template <class T>\n"
+            "int wrap(T v) { return pick(v); }\n");
+        write_file(
+            tree / "defs.cpp",
+            "#include \"tmpl.h\"\n"
+            "int pick(int x) { return x + 1; }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return 0; }\n");
+        write_cdb_listing(tree, {"defs.cpp", "a.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0
+                && first.unresolved_calls == 1,
+            "unres-trans baseline records pick(v) in unresolved_calls");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "unres-trans-none");
+
+        // 无实例 -> 有实例（tmpl.h 不改，只改 a.cpp）。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return wrap(1); }\n");
+        const cg::graph::IndexSummary gained = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            gained.mode == "incremental" && gained.failed == 0
+                && gained.stale == 1,
+            "unres-trans gain-evidence reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 0,
+                "unres-trans gain-evidence removes unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "unres-trans-gained");
+
+        // 有实例 -> 无实例（tmpl.h 仍不改，只改 a.cpp）。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return 2; }\n");
+        const cg::graph::IndexSummary lost = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            lost.mode == "incremental" && lost.failed == 0 && lost.stale == 1,
+            "unres-trans lose-evidence reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "unres-trans lose-evidence restores unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "unres-trans-lost");
+    }
+
+    /**
+     * @brief 被调目标定义在同一源文件且与模板调用一同删掉（或条目移出构建）
+     *        而模板头未动时，删除死符号触发外键级联清空模板证据后，增量仍须
+     *        为存活模板站点补回未解析调用行并与全量参照逐行一致。
+     */
+    void equiv_unresolved_calls_dead_target_cascade(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "unres-dead-target-cascade"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int wrap(T v) { return v.go(); }\n");
+        const std::string a_with_helper = "#include \"tmpl.h\"\n"
+                                          "struct Helper {\n"
+                                          "    int go() { return 7; }\n"
+                                          "};\n"
+                                          "int use_a() {\n"
+                                          "    Helper h;\n"
+                                          "    return wrap(h);\n"
+                                          "}\n";
+        write_file(tree / "a.cpp", a_with_helper);
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_b() { return 0; }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0
+                && first.unresolved_calls == 0,
+            "dead-target-cascade baseline links wrap to Helper::go");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "dead-cascade-base");
+
+        // 同文件删掉 Helper 定义与 wrap(h) 调用，tmpl.h 未动：Helper::go 进确死
+        // 集合被提前删除并级联清掉证据行，增量须补回 v.go 的未解析调用记录。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return 1; }\n");
+        const cg::graph::IndexSummary edited = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            edited.mode == "incremental" && edited.failed == 0
+                && edited.stale == 1,
+            "dead-target-cascade edit reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "dead-target-cascade edit restores unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "dead-cascade-edited");
+
+        // 恢复 a.cpp 后再把 a.cpp 移出编译数据库，覆盖归零删行级联补回路径。
+        write_file(tree / "a.cpp", a_with_helper);
+        const cg::graph::IndexSummary restored = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            restored.mode == "incremental" && restored.failed == 0,
+            "dead-target-cascade restore succeeds");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 0,
+                "dead-target-cascade restore removes unresolved_calls row");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "dead-cascade-restored");
+
+        write_cdb_listing(tree, {"b.cpp"});
+        const cg::graph::IndexSummary retired = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            retired.mode == "incremental" && retired.failed == 0,
+            "dead-target-cascade retire a.cpp succeeds");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "dead-target-cascade retire restores unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "dead-cascade-retired");
+    }
+
+    /**
+     * @brief 模板虚调用证据持久化与增量等价：无实例 <-> 有虚实例，以及虚实例与
+     *        非虚实例共存时单删非虚实例，模板头未动时未解析调用表与静态边均须
+     *        与全量参照逐行一致。
+     */
+    void equiv_unresolved_calls_virtual_evidence_transitions(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "unres-virt-evidence"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int call_area(T& s) { return s.area(); }\n");
+        write_file(
+            tree / "shape.h",
+            "#pragma once\n"
+            "struct Shape {\n"
+            "    virtual int area() = 0;\n"
+            "    virtual ~Shape() = default;\n"
+            "};\n"
+            "struct Rect : Shape {\n"
+            "    int area() override { return 4; }\n"
+            "};\n"
+            "struct Plain {\n"
+            "    int area() { return 2; }\n"
+            "};\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_a() { return 0; }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_b() { return 0; }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0
+                && first.unresolved_calls == 1,
+            "virt-ev baseline records s.area in unresolved_calls");
+        compare_full_analysis_reference(r, base, tree, db_inc, "virt-ev-none");
+
+        // 无实例 -> 有虚实例（tmpl.h 未动）：压制 unresolved_calls
+        // 且不发静态边。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_a() { Rect rect; Shape& ref = rect; return call_area(ref); }\n");
+        const cg::graph::IndexSummary gained_virt = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            gained_virt.mode == "incremental" && gained_virt.failed == 0
+                && gained_virt.stale == 1,
+            "virt-ev add virtual instance reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 0,
+                "virt-ev add virtual instance removes unresolved_calls row");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-ev-only-virt");
+
+        // 共存：b.cpp 增加非虚实例，再删掉 b.cpp 非虚实例（a.cpp 虚实例仍在）。
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_b() { Plain p; return call_area(p); }\n");
+        const cg::graph::IndexSummary both = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            both.mode == "incremental" && both.failed == 0 && both.stale == 1,
+            "virt-ev add non-virtual instance reparses only b.cpp");
+        compare_full_analysis_reference(r, base, tree, db_inc, "virt-ev-both");
+
+        write_file(
+            tree / "b.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_b() { return 1; }\n");
+        const cg::graph::IndexSummary drop_nonvirt = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            drop_nonvirt.mode == "incremental" && drop_nonvirt.failed == 0
+                && drop_nonvirt.stale == 1,
+            "virt-ev drop non-virtual instance reparses only b.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 0,
+                "virt-ev remaining virtual instance keeps unresolved_calls empty");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-ev-after-drop-nv");
+
+        // 有虚实例 -> 无实例（tmpl.h 仍未动）：补回 unresolved_calls。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "#include \"shape.h\"\n"
+            "int use_a() { return 2; }\n");
+        const cg::graph::IndexSummary lost_virt = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            lost_virt.mode == "incremental" && lost_virt.failed == 0
+                && lost_virt.stale == 1,
+            "virt-ev drop virtual instance reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "virt-ev drop virtual instance restores unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-ev-lost-all");
+    }
+
+    /**
+     * @brief 被调目标定义在独立源文件 target.cpp（声明在 target.h），另一未改
+     *        动的 caller.cpp 实例化模板调用它；当增量仅把 target.cpp 移出编译
+     *        数据库时，target.cpp 由不可达清扫整文件抹除并经外键级联清空
+     *        caller.cpp 贡献的模板证据，增量仍须为存活模板站点补回未解析调用
+     *        行并与全量参照逐行一致。
+     */
+    void equiv_unresolved_calls_retired_target_file_cascade(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "unres-retired-target-file"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "target.h",
+            "#pragma once\n"
+            "int target(int x);\n");
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "#include \"target.h\"\n"
+            "template <class T>\n"
+            "int wrap(T v) { return target(v); }\n");
+        write_file(
+            tree / "target.cpp",
+            "#include \"target.h\"\n"
+            "int target(int x) { return x + 1; }\n");
+        write_file(
+            tree / "caller.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_caller() { return wrap(1); }\n");
+        write_cdb_listing(tree, {"target.cpp", "caller.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0
+                && first.unresolved_calls == 0,
+            "retired-target-file baseline links wrap to target(int)");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "retired-target-base");
+
+        // 仅把 target.cpp 移出编译数据库，caller.cpp 与 tmpl.h 纹丝未动。
+        write_cdb_listing(tree, {"caller.cpp"});
+        const cg::graph::IndexSummary retired = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            retired.mode == "incremental" && retired.failed == 0
+                && retired.stale == 0 && retired.purged_files == 1,
+            std::format(
+                "retired-target-file purges target.cpp without reparsing "
+                "caller.cpp (mode {}, failed {}, stale {}, purged {})",
+                retired.mode,
+                retired.failed,
+                retired.stale,
+                retired.purged_files));
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                store.count_unresolved_calls() == 1,
+                "retired-target-file cascade restores unresolved_calls row");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "retired-target-after");
+    }
+
+    /**
+     * @brief 同一模板虚调用点由两个虚实例缩减为一个虚实例（两类均存活、模板
+     *        头文件未动）：增量更新必须把 call_sites.receiver_static 缩回仅剩
+     *        存活实例的宿主类，恢复 1.0 精确派发边，并与全量参照逐行等价。
+     */
+    void equiv_template_virtual_instance_shrink(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-shrink"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "shapes.hpp",
+            "#pragma once\n"
+            "struct Shape {\n"
+            "    virtual int area() = 0;\n"
+            "    virtual ~Shape() = default;\n"
+            "};\n"
+            "struct Circle : Shape {\n"
+            "    int area() override { return 1; }\n"
+            "};\n"
+            "struct Square : Shape {\n"
+            "    int area() override { return 2; }\n"
+            "};\n"
+            "template <class T> T* opaque_ptr();\n"
+            "template <class T>\n"
+            "int measure() { return opaque_ptr<T>()->area(); }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"shapes.hpp\"\n"
+            "int run_a() { Circle c; return measure<Circle>() + c.area(); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"shapes.hpp\"\n"
+            "int keep_sq() { Square s; return s.area(); }\n"
+            "int run_b() { return measure<Square>(); }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0,
+            "virt-shrink baseline indexes cleanly");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-shrink-both");
+
+        // 仅改 b.cpp 删去 measure<Square>()，保留 Square 存活，不动
+        // shapes.hpp。
+        write_file(
+            tree / "b.cpp",
+            "#include \"shapes.hpp\"\n"
+            "int keep_sq() { Square s; return s.area(); }\n"
+            "int run_b() { return 0; }\n");
+        const cg::graph::IndexSummary shrunk = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            shrunk.mode == "incremental" && shrunk.failed == 0
+                && shrunk.stale == 1,
+            "virt-shrink reparses only b.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            const auto measure = db::find_symbols(store, "measure", {}, false);
+            cg::test::check(
+                r,
+                measure.matches.size() == 1,
+                "virt-shrink finds unique measure template");
+            if (measure.matches.size() == 1)
+            {
+                const db::SymId mid = measure.matches.front().id;
+                bool            found_site = false;
+                for (const db::CallSiteRow& cs : store.all_call_sites())
+                {
+                    if (cs.caller_id == mid && cs.is_virtual)
+                    {
+                        found_site = true;
+                        cg::test::check(
+                            r,
+                            cs.receiver_static.find("Circle")
+                                    != std::string::npos
+                                && cs.receiver_static.find("Square")
+                                       == std::string::npos,
+                            std::format(
+                                "virt-shrink prunes Square from "
+                                "receiver_static (got '{}')",
+                                cs.receiver_static));
+                    }
+                }
+                cg::test::check(
+                    r,
+                    found_site,
+                    "virt-shrink retains measure virtual call site");
+                const std::vector<db::EdgeRow> vds = store.edges_of_raw(
+                    mid,
+                    /*outgoing=*/true,
+                    db::EdgeType::VirtualDispatch);
+                cg::test::check(
+                    r,
+                    vds.size() == 1 && vds.front().confidence == 1.0,
+                    std::format(
+                        "virt-shrink restores 1.0 dispatch edge (count={}, "
+                        "conf={})",
+                        vds.size(),
+                        vds.empty() ? -1.0 : vds.front().confidence));
+            }
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-shrink-one");
+    }
+
+    /**
+     * @brief 同一行同时存在普通非依赖调用和模板依赖调用且指向同一目标时：
+     *        1. 单实例查询另一类型不得把同行普通调用边误过滤掉；
+     *        2. 非重写文件增量删去该模板实例后，不得误删普通调用边，且增量库
+     *           （含 attrs 与 occurrences）与全量参照逐行等价；
+     *        3. 随后增量恢复该模板实例仍与全量参照逐行等价。
+     */
+    void equiv_template_sameline_direct_and_dependent_call(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-sameline-direct"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tpl.hpp",
+            "#pragma once\n"
+            "int pick(int x) { return x + 1; }\n"
+            "int pick(double x) { return static_cast<int>(x) + 2; }\n"
+            "template <class T>\n"
+            "int run(T v) { return pick(1) + pick(v); }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_a() { return run(2); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_b() { return run(3.5); }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0,
+            "sameline baseline indexes cleanly");
+        compare_full_analysis_reference(r, base, tree, db_inc, "sameline-both");
+
+        // 单实例查询 run<double>：同行普通调用 pick(1) 必须放行，不能被误过滤。
+        {
+            db::GraphStore store{db_inc.string()};
+            const auto     run_f = db::find_symbols(store, "run", {}, false);
+            cg::test::check(
+                r,
+                run_f.matches.size() == 1,
+                "sameline finds unique run template");
+            if (run_f.matches.size() == 1)
+            {
+                const db::SymId run_id = run_f.matches.front().id;
+                std::string     double_usr;
+                for (const db::TemplateSeenInstRow& inst :
+                     store.template_seen_instances_of(run_id))
+                {
+                    if (inst.inst_display.find("double") != std::string::npos)
+                    {
+                        double_usr = inst.inst_usr;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    !double_usr.empty(),
+                    "sameline records run<double> seen instance");
+                if (!double_usr.empty())
+                {
+                    const cg::graph::NeighborsResult res = cg::graph::callees(
+                        store,
+                        run_id,
+                        1,
+                        true,
+                        cg::graph::DispatchMode::Precise,
+                        double_usr);
+                    bool has_int = false;
+                    bool has_double = false;
+                    for (const cg::graph::NeighborEntry& e : res.entries)
+                    {
+                        const auto sym = db::get_symbol(store, e.id);
+                        if (!sym.has_value() || sym->name != "pick"
+                            || !sym->param_types.has_value())
+                        {
+                            continue;
+                        }
+                        if (sym->param_types->find("int") != std::string::npos)
+                        {
+                            has_int = true;
+                        }
+                        if (sym->param_types->find("double")
+                            != std::string::npos)
+                        {
+                            has_double = true;
+                        }
+                    }
+                    cg::test::check(
+                        r,
+                        has_int && has_double,
+                        "sameline run<double> keeps direct pick(int) and "
+                        "dependent pick(double)");
+                }
+            }
+        }
+
+        // 只改 a.cpp 删去 run(2)，不动 tpl.hpp：同行普通调用 pick(1) 不得误删。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_a() { return 0; }\n");
+        const cg::graph::IndexSummary dropped = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped.mode == "incremental" && dropped.failed == 0
+                && dropped.stale == 1,
+            "sameline drop run(2) reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            const auto     run_f = db::find_symbols(store, "run", {}, false);
+            cg::test::check(
+                r,
+                run_f.matches.size() == 1,
+                "sameline run remains unique after drop");
+            if (run_f.matches.size() == 1)
+            {
+                const std::vector<db::EdgeRow> calls = store.edges_of_raw(
+                    run_f.matches.front().id,
+                    /*outgoing=*/true,
+                    db::EdgeType::Calls);
+                bool kept_int = false;
+                for (const db::EdgeRow& e : calls)
+                {
+                    const auto sym = db::get_symbol(store, e.dst);
+                    if (sym.has_value() && sym->name == "pick"
+                        && sym->param_types.has_value()
+                        && sym->param_types->find("int") != std::string::npos)
+                    {
+                        kept_int =
+                            (e.attrs & db::edge_attrs::call_source_direct) != 0
+                            && (e.attrs
+                                & db::edge_attrs::call_source_template_evidence)
+                                   == 0;
+                    }
+                }
+                cg::test::check(
+                    r,
+                    kept_int,
+                    "sameline drop run(2) keeps direct pick(int) edge and "
+                    "clears template-evidence bit");
+            }
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "sameline-dropped");
+
+        // 再改 a.cpp 恢复 run(2)，不动 tpl.hpp：补回模板证据位且不翻倍次数。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int use_a() { return run(2); }\n");
+        const cg::graph::IndexSummary restored = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            restored.mode == "incremental" && restored.failed == 0
+                && restored.stale == 1,
+            "sameline restore run(2) reparses only a.cpp");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "sameline-restored");
+    }
+
     const cg::test::Registrar reg_mixed_c_cxx_header_order{
         "incr.equiv.mixed_c_cxx_header_order",
         &equiv_mixed_c_cxx_header_order};
     const cg::test::Registrar reg_mixed_c_cxx_incremental_c_only_edit{
         "incr.equiv.mixed_c_cxx_incremental_c_only_edit",
         &equiv_mixed_c_cxx_incremental_c_only_edit};
+    const cg::test::Registrar reg_template_inst_add_remove_retire{
+        "incr.equiv.template_inst_add_remove_retire",
+        &equiv_template_inst_add_remove_retire};
+    const cg::test::Registrar reg_unresolved_calls_evidence_transitions{
+        "incr.equiv.unresolved_calls_evidence_transitions",
+        &equiv_unresolved_calls_evidence_transitions};
+    const cg::test::Registrar reg_unresolved_calls_dead_target_cascade{
+        "incr.equiv.unresolved_calls_dead_target_cascade",
+        &equiv_unresolved_calls_dead_target_cascade};
+    const cg::test::Registrar reg_unresolved_calls_virtual_evidence_transitions{
+        "incr.equiv.unresolved_calls_virtual_evidence_transitions",
+        &equiv_unresolved_calls_virtual_evidence_transitions};
+    const cg::test::Registrar reg_unresolved_calls_retired_target_file_cascade{
+        "incr.equiv.unresolved_calls_retired_target_file_cascade",
+        &equiv_unresolved_calls_retired_target_file_cascade};
+    const cg::test::Registrar reg_template_virtual_instance_shrink{
+        "incr.equiv.template_virtual_instance_shrink",
+        &equiv_template_virtual_instance_shrink};
+    /** @brief 取指定调用者的全部虚调用点行（调用者须唯一；没有返回空）。 */
+    [[nodiscard]]
+    auto virtual_sites_of(const fs::path& db_file, std::string_view caller)
+        -> std::vector<db::CallSiteRow>
+    {
+        db::GraphStore       store{db_file.string()};
+        const db::FindResult found =
+            db::find_symbols(store, caller, db::SymbolFilter{}, false);
+        if (found.matches.size() != 1)
+        {
+            return {};
+        }
+        std::vector<db::CallSiteRow> out;
+        for (const db::CallSiteRow& cs : db::all_call_sites(store))
+        {
+            if (cs.caller_id == found.matches.front().id && cs.is_virtual)
+            {
+                out.push_back(cs);
+            }
+        }
+        return out;
+    }
+
+    /** @brief 检查虚调用点集合中是否存在指定宿主类的行且静态接收者匹配。 */
+    [[nodiscard]]
+    auto has_virtual_site_for_parent(
+        std::span<const db::CallSiteRow> sites,
+        std::string_view                 parent,
+        std::string_view                 static_needle) -> bool
+    {
+        for (const db::CallSiteRow& cs : sites)
+        {
+            if (cs.callee_parent == parent && !cs.callee_key.empty()
+                && cs.receiver_static.find(static_needle) != std::string::npos)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @brief 往模板虚调用点用例的树里写公共头文件（形状类与量测模板）。 */
+    void write_virt_site_tree(const fs::path& tree)
+    {
+        write_file(
+            tree / "shapes.hpp",
+            "#pragma once\n"
+            "struct Shape {\n"
+            "    virtual int area() const = 0;\n"
+            "    virtual ~Shape() = default;\n"
+            "};\n"
+            "struct Circle : Shape {\n"
+            "    int area() const override { return 1; }\n"
+            "};\n"
+            "struct Square : Shape {\n"
+            "    int area() const override { return 2; }\n"
+            "};\n");
+        write_file(
+            tree / "measure.hpp",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int measure(const T& s) {\n"
+            "    return s.area();\n"
+            "}\n");
+    }
+
+    /**
+     * @brief 模板里多个实例的虚调用按目标虚方法各自独立落成调用点行，与编译
+     *        数据库的条目顺序无关：正序与逆序两个全量库逐行相同（含分析面），
+     *        Circle::area 与 Square::area 各自独立成行。
+     */
+    void equiv_template_virtual_site_callee_order_independent(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-order"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_virt_site_tree(tree);
+        write_file(
+            tree / "a.cpp",
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_a() { Circle c; return measure(c); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_b() { Square s; return measure(s); }\n");
+
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path db_fwd = base / "fwd.db";
+        const auto     fwd = index_tree(tree, db_fwd);
+        write_cdb_listing(tree, {"b.cpp", "a.cpp"});
+        const fs::path db_rev = base / "rev.db";
+        const auto     rev = index_tree(tree, db_rev);
+        cg::test::check(
+            r,
+            fwd.mode == "full" && fwd.failed == 0 && rev.mode == "full"
+                && rev.failed == 0,
+            "virt-order both compile database orders index full and clean");
+
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        expect_equal(r, db_fwd, db_rev, "virt-order", strip, strip);
+        expect_analysis_equal(r, db_fwd, db_rev, "virt-order", strip, strip);
+        for (const fs::path& db : {db_fwd, db_rev})
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db, "measure");
+            cg::test::check(
+                r,
+                sites.size() == 2
+                    && has_virtual_site_for_parent(sites, "Circle", "Circle")
+                    && has_virtual_site_for_parent(sites, "Square", "Square"),
+                std::format(
+                    "virt-order splits Circle::area and Square::area into two "
+                    "distinct rows (count={})",
+                    sites.size()));
+        }
+    }
+
+    /**
+     * @brief 模板虚调用点按目标虚方法拆行后的增量同步：起步只有 Square 实例；
+     *        模板头不动、a.cpp 后加 Circle 实例时新增 Circle::area 行；再拿掉
+     *        先入库的 Square 实例时精准删去 Square::area 行。每一步都与全量参照
+     *        逐行相同（含分析面）。
+     */
+    void equiv_template_virtual_site_callee_add_drop(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-callee"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_virt_site_tree(tree);
+        const std::string a_without =
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_a() { Circle c; return c.area(); }\n";
+        const std::string a_with =
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_a() { Circle c; return measure(c) + c.area(); }\n";
+        const std::string b_with =
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_b() { Square s; return measure(s); }\n";
+        const std::string b_without =
+            "#include \"measure.hpp\"\n"
+            "#include \"shapes.hpp\"\n"
+            "int run_b() { Square s; return s.area(); }\n";
+        write_file(tree / "a.cpp", a_without);
+        write_file(tree / "b.cpp", b_with);
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "virt-callee baseline indexes cleanly");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "measure");
+            cg::test::check(
+                r,
+                sites.size() == 1
+                    && has_virtual_site_for_parent(sites, "Square", "Square"),
+                "virt-callee baseline has only Square::area row");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-callee-baseline");
+
+        // 后加一个虚实例：measure.hpp 未动、不在重写集里。
+        write_file(tree / "a.cpp", a_with);
+        const cg::graph::IndexSummary added = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            added.mode == "incremental" && added.failed == 0
+                && added.stale == 1,
+            "virt-callee add virtual instance reparses only a.cpp");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "measure");
+            cg::test::check(
+                r,
+                sites.size() == 2
+                    && has_virtual_site_for_parent(sites, "Circle", "Circle")
+                    && has_virtual_site_for_parent(sites, "Square", "Square"),
+                "virt-callee add creates Circle::area row alongside "
+                "Square::area");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-callee-added");
+
+        // 拿掉先入库的那个虚实例：精准删掉 Square::area 行。
+        write_file(tree / "b.cpp", b_without);
+        const cg::graph::IndexSummary dropped = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped.mode == "incremental" && dropped.failed == 0
+                && dropped.stale == 1,
+            "virt-callee drop first-stored instance reparses only b.cpp");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "measure");
+            cg::test::check(
+                r,
+                sites.size() == 1
+                    && has_virtual_site_for_parent(sites, "Circle", "Circle"),
+                "virt-callee drop removes Square::area row and retains "
+                "Circle::area");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-callee-dropped-first");
+    }
+
+    /**
+     * @brief 中间未覆写派生类 Mid（由子类 Leaf 覆写）、同基类另一未覆写派生类
+     *        Mid2（由 Leaf2 覆写）与旁支 Other 共存后，在不动模板头文件的前提下
+     *        增量删去 Other 与 Mid2、仅保留 Mid：增量重算必须使用持久化的真实静
+     *        态接收者类型 Mid（绝不以虚方法声明类 Base 代替而把 Other/Leaf2 复
+     *        活），且 call_sites、virtual_dispatch 边与模板旁路表和全量参照逐
+     *        行等价。
+     */
+    void equiv_template_virtual_mid_unoverridden_shrink(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-mid-shrink"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "tpl.hpp",
+            "#pragma once\n"
+            "struct Base {\n"
+            "    virtual ~Base() = default;\n"
+            "    virtual int run() const { return 0; }\n"
+            "};\n"
+            "struct Mid : Base {};\n"
+            "struct Leaf : Mid {\n"
+            "    int run() const override { return 1; }\n"
+            "};\n"
+            "struct Mid2 : Base {};\n"
+            "struct Leaf2 : Mid2 {\n"
+            "    int run() const override { return 2; }\n"
+            "};\n"
+            "struct Other : Base {\n"
+            "    int run() const override { return 3; }\n"
+            "};\n"
+            "template <class T> const T* opaque_ref();\n"
+            "template <class T>\n"
+            "int invoke() { return opaque_ref<T>()->run(); }\n");
+        write_file(
+            tree / "user.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int keep_all() { Leaf l; Leaf2 l2; Other o; return l.run() + "
+            "l2.run() + o.run(); }\n"
+            "int call_all() { return invoke<Mid>() + invoke<Mid2>() + "
+            "invoke<Other>(); }\n");
+        write_cdb_listing(tree, {"user.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "mid-shrink baseline indexes cleanly");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "mid-shrink-baseline");
+
+        // 仅改 user.cpp：删去 invoke<Other>() 与 invoke<Mid2>()，仅保留
+        // invoke<Mid>()，tpl.hpp 不动。
+        write_file(
+            tree / "user.cpp",
+            "#include \"tpl.hpp\"\n"
+            "int keep_all() { Leaf l; Leaf2 l2; Other o; return l.run() + "
+            "l2.run() + o.run(); }\n"
+            "int call_all() { return invoke<Mid>(); }\n");
+        const cg::graph::IndexSummary shrunk = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            shrunk.mode == "incremental" && shrunk.failed == 0
+                && shrunk.stale == 1,
+            "mid-shrink reparses only user.cpp");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "invoke");
+            cg::test::check(
+                r,
+                sites.size() == 1 && sites.front().callee_parent == "Base"
+                    && sites.front().receiver_static.find("|Mid|")
+                           != std::string::npos
+                    && sites.front().receiver_static.find("|Base|")
+                           == std::string::npos
+                    && sites.front().receiver_static.find("|Mid2|")
+                           == std::string::npos
+                    && sites.front().candidates.find("|Leaf|run|")
+                           != std::string::npos
+                    && sites.front().candidates.find("|Other|run|")
+                           == std::string::npos
+                    && sites.front().candidates.find("|Leaf2|run|")
+                           == std::string::npos,
+                std::format(
+                    "mid-shrink retains true static receiver Mid (not Base) "
+                    "and only Leaf::run candidate (count={}, static='{}', "
+                    "cands='{}')",
+                    sites.size(),
+                    sites.empty() ? std::string{}
+                                  : sites.front().receiver_static,
+                    sites.empty() ? std::string{} : sites.front().candidates));
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "mid-shrink-after");
+    }
+
+    /**
+     * @brief 调用点所在文件重写后，被调方（定义在未改动的头文件里）的形参槽跟着
+     *        重算：被删调用点送进去的实参类型收回，只剩仍在调用的那一处送的类型。
+     *        直连站点的被调方键列恒为空串，清除前捕获按回填的目标编号反查被调方，
+     *        普通函数与函数模板两处被调方都要覆盖。
+     */
+    void equiv_callee_param_slot_after_caller_rewrite(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callee-param-slot"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "callee.hpp",
+            "#pragma once\n"
+            "struct Shape { int area() const { return 0; } };\n"
+            "struct Rect : Shape { int area() const { return 1; } };\n"
+            "struct Oval : Shape { int area() const { return 2; } };\n"
+            "inline int plain_sink(const Shape& s) { return s.area(); }\n"
+            "template <class T>\n"
+            "inline int tmpl_sink(const T& s) { return s.area(); }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"callee.hpp\"\n"
+            "int keep() { Rect r; return plain_sink(r) + tmpl_sink(r); }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"callee.hpp\"\n"
+            "int gone() { Oval o; return plain_sink(o) + tmpl_sink(o); }\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "callee-param-slot baseline indexes cleanly");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callee-param-slot-baseline");
+
+        // b.cpp 不再调用两个被调方；callee.hpp 与 a.cpp 未动。
+        write_file(
+            tree / "b.cpp",
+            "#include \"callee.hpp\"\n"
+            "int gone() { Oval o; return o.area(); }\n");
+        const cg::graph::IndexSummary dropped = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped.mode == "incremental" && dropped.failed == 0
+                && dropped.stale == 1,
+            "callee-param-slot drop calls reparses only b.cpp");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callee-param-slot-dropped");
+    }
+
+    /** @brief 查询未解析调用表中指定被调源码文字的原因字符串（未命中返回空）。
+     */
+    [[nodiscard]]
+    auto unresolved_reason_of_callee(
+        const fs::path&  db_file,
+        std::string_view callee_text) -> std::string
+    {
+        db::GraphStore store{db_file.string()};
+        for (const db::UnresolvedCallRow& row : store.all_unresolved_calls())
+        {
+            if (row.callee_text == callee_text)
+            {
+                return row.reason;
+            }
+        }
+        return {};
+    }
+
+    /**
+     * @brief 主模板在“无已走过实例”与“有已走过实例”之间增量切换（模板头未动）
+     *        时，模板体内指向项目外目标的依赖调用须同步在
+     * dependent_uninstantiated 与 target_not_indexed 间切换，而同模板内非依赖的
+     * target_not_indexed 行保持不变，每步均与全量参照逐行等价。
+     */
+    void equiv_template_external_unresolved_reason_transitions(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-ext-unres-reason-trans"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        const fs::path  ext = base / "ext";
+        fs::create_directories(tree);
+        fs::create_directories(ext);
+        write_file(
+            ext / "ext_str.hpp",
+            "#pragma once\n"
+            "namespace ext {\n"
+            "struct string { explicit string(int) {} };\n"
+            "}\n");
+        write_file(
+            tree / "tmpl.h",
+            "#pragma once\n"
+            "#include \"ext_str.hpp\"\n"
+            "int missing_def(int x);\n"
+            "template <class T>\n"
+            "int parse_obj(const T& k) {\n"
+            "    auto s = ext::string(k);\n"
+            "    (void)s;\n"
+            "    return missing_def(1);\n"
+            "}\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return 0; }\n");
+
+        const std::string ext_norm =
+            cg::util::norm_path(fs::absolute(ext).generic_string());
+        write_file(
+            tree / "compile_commands.json",
+            std::format(
+                "[{{\"directory\":\".\",\"file\":\"a.cpp\","
+                "\"command\":\"clang++ -std=c++23 -I\\\"{}\\\" -c a.cpp\"}}]",
+                ext_norm));
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0
+                && unresolved_reason_of_callee(db_inc, "ext::string")
+                       == "dependent_uninstantiated"
+                && unresolved_reason_of_callee(db_inc, "missing_def")
+                       == "target_not_indexed",
+            "ext-reason baseline: uninstantiated dependent call is "
+            "dependent_uninstantiated and non-dependent is target_not_indexed");
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "ext-reason-base");
+
+        // 无实例 -> 有已走过实例（tmpl.h 未动）：ext::string 刷新为
+        // target_not_indexed。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return parse_obj(7); }\n");
+        const cg::graph::IndexSummary gained = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            gained.mode == "incremental" && gained.failed == 0
+                && gained.stale == 1
+                && unresolved_reason_of_callee(db_inc, "ext::string")
+                       == "target_not_indexed"
+                && unresolved_reason_of_callee(db_inc, "missing_def")
+                       == "target_not_indexed",
+            "ext-reason gain instance switches ext::string to "
+            "target_not_indexed");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "ext-reason-gained");
+
+        // 有已走过实例 -> 无实例（tmpl.h 仍未动）：ext::string 翻回
+        // dependent_uninstantiated，非依赖调用 missing_def 保持
+        // target_not_indexed。
+        write_file(
+            tree / "a.cpp",
+            "#include \"tmpl.h\"\n"
+            "int use_a() { return 1; }\n");
+        const cg::graph::IndexSummary lost = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            lost.mode == "incremental" && lost.failed == 0 && lost.stale == 1
+                && unresolved_reason_of_callee(db_inc, "ext::string")
+                       == "dependent_uninstantiated"
+                && unresolved_reason_of_callee(db_inc, "missing_def")
+                       == "target_not_indexed",
+            "ext-reason drop instance flips ext::string back to "
+            "dependent_uninstantiated while keeping missing_def as "
+            "target_not_indexed");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "ext-reason-lost");
+    }
+
+    /**
+     * @brief 模板头文件保持不动时，增量删去整个含虚方法的类及其模板调用：
+     *        阶段 A 删除死符号级联清空证据行前必须同步快照虚调用接收者表，
+     *        使 call_sites 精确清除已死目标行且不污染存活目标的虚派发边出现
+     *        次数，增量库与全量参照逐行一致（含分析面）。
+     */
+    void equiv_template_virtual_dead_class_drop(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-dead-class"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+
+        write_file(
+            tree / "tpl.hpp",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int talk(const T& pet) {\n"
+            "    return pet.speak();\n"
+            "}\n");
+        write_file(
+            tree / "cat.hpp",
+            "#pragma once\n"
+            "struct Cat {\n"
+            "    virtual ~Cat() = default;\n"
+            "    virtual int speak() const { return 1; }\n"
+            "};\n");
+        write_file(
+            tree / "dog.hpp",
+            "#pragma once\n"
+            "struct Dog {\n"
+            "    virtual ~Dog() = default;\n"
+            "    virtual int speak() const { return 2; }\n"
+            "};\n");
+        write_file(
+            tree / "u_cat.cpp",
+            "#include \"tpl.hpp\"\n"
+            "#include \"cat.hpp\"\n"
+            "int run_cat() { return talk(Cat{}); }\n");
+        write_file(
+            tree / "u_dog.cpp",
+            "#include \"tpl.hpp\"\n"
+            "#include \"dog.hpp\"\n"
+            "int run_dog() { return talk(Dog{}); }\n");
+        write_cdb_listing(tree, {"u_cat.cpp", "u_dog.cpp"});
+
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "virt-dead-class baseline indexes cleanly");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "talk");
+            cg::test::check(
+                r,
+                sites.size() == 2
+                    && has_virtual_site_for_parent(sites, "Cat", "Cat")
+                    && has_virtual_site_for_parent(sites, "Dog", "Dog"),
+                "virt-dead-class baseline keeps both Cat::speak and "
+                "Dog::speak");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-dead-class-baseline");
+
+        // 删去整个 struct Dog 及其模板调用，tpl.hpp 与 Cat 一侧保持不动
+        // （保留对模板头的包含，避免触发包含关系变更扩张把 u_cat.cpp
+        // 卷入后续重解，使模板头文件真正走非重写的删除前快照路径）。
+        write_file(
+            tree / "dog.hpp",
+            "#pragma once\n"
+            "inline int dog_removed() { return 0; }\n");
+        write_file(
+            tree / "u_dog.cpp",
+            "#include \"tpl.hpp\"\n"
+            "#include \"dog.hpp\"\n"
+            "int run_dog() { return dog_removed(); }\n");
+
+        const cg::graph::IndexSummary dropped = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped.mode == "incremental" && dropped.failed == 0
+                && dropped.stale == 1,
+            "virt-dead-class drop reparses only u_dog.cpp");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_inc, "talk");
+            cg::test::check(
+                r,
+                sites.size() == 1
+                    && has_virtual_site_for_parent(sites, "Cat", "Cat"),
+                "virt-dead-class drop removes Dog::speak ghost site and keeps "
+                "Cat::speak");
+        }
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "virt-dead-class-dropped");
+    }
+
+    /**
+     * @brief 两个翻译单元各自在匿名命名空间定义同名虚类并共用同一模板虚调
+     *        用点：目标虚方法携带含文件路径的真实符号唯一键，采集、合并与落
+     *        库彻底隔离两个翻译单元的同名虚类；编译数据库正逆序建库逐行等价
+     *        且两路虚派发边均不丢失；增量删去其一后与全量参照逐行一致。
+     */
+    void equiv_template_virtual_anon_ns_isolation(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "tpl-virt-anon-ns"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+
+        write_file(
+            tree / "tpl.hpp",
+            "#pragma once\n"
+            "template <class T>\n"
+            "int talk(const T& pet) {\n"
+            "    return pet.speak();\n"
+            "}\n");
+        const std::string a_with =
+            "#include \"tpl.hpp\"\n"
+            "namespace {\n"
+            "struct Pet {\n"
+            "    virtual ~Pet() = default;\n"
+            "    virtual int speak() const { return 1; }\n"
+            "};\n"
+            "struct SubA : Pet {\n"
+            "    int speak() const override { return 11; }\n"
+            "};\n"
+            "}\n"
+            "int run_a() { Pet p; SubA s; return talk(p) + s.speak(); }\n";
+        const std::string a_without =
+            "#include \"tpl.hpp\"\n"
+            "namespace {\n"
+            "struct Pet {\n"
+            "    virtual ~Pet() = default;\n"
+            "    virtual int speak() const { return 1; }\n"
+            "};\n"
+            "struct SubA : Pet {\n"
+            "    int speak() const override { return 11; }\n"
+            "};\n"
+            "}\n"
+            "int run_a() { SubA s; return s.speak(); }\n";
+        const std::string b_with =
+            "#include \"tpl.hpp\"\n"
+            "namespace {\n"
+            "struct Pet {\n"
+            "    virtual ~Pet() = default;\n"
+            "    virtual int speak() const { return 2; }\n"
+            "};\n"
+            "struct SubB : Pet {\n"
+            "    int speak() const override { return 22; }\n"
+            "};\n"
+            "}\n"
+            "int run_b() { Pet p; SubB s; return talk(p) + s.speak(); }\n";
+        write_file(tree / "a.cpp", a_with);
+        write_file(tree / "b.cpp", b_with);
+
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path db_fwd = base / "fwd.db";
+        const auto     fwd = index_tree(tree, db_fwd);
+        write_cdb_listing(tree, {"b.cpp", "a.cpp"});
+        const fs::path db_rev = base / "rev.db";
+        const auto     rev = index_tree(tree, db_rev);
+        cg::test::check(
+            r,
+            fwd.mode == "full" && fwd.failed == 0 && rev.mode == "full"
+                && rev.failed == 0,
+            "virt-anon-ns both compile database orders index full and clean");
+
+        const std::string strip = cg::util::norm_path(tree.generic_string());
+        expect_equal(r, db_fwd, db_rev, "virt-anon-ns", strip, strip);
+        expect_analysis_equal(r, db_fwd, db_rev, "virt-anon-ns", strip, strip);
+        for (const fs::path& db : {db_fwd, db_rev})
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db, "talk");
+            bool has_a = false;
+            bool has_b = false;
+            for (const db::CallSiteRow& cs : sites)
+            {
+                has_a =
+                    has_a || cs.callee_key.find("a.cpp") != std::string::npos;
+                has_b =
+                    has_b || cs.callee_key.find("b.cpp") != std::string::npos;
+            }
+            cg::test::check(
+                r,
+                sites.size() == 2 && has_a && has_b,
+                std::format(
+                    "virt-anon-ns isolates a.cpp and b.cpp Pet::speak sites "
+                    "(count={})",
+                    sites.size()));
+        }
+
+        // 在正序库上增量删除 a.cpp 的模板调用，保持 tpl.hpp 与 b.cpp 不动。
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        write_file(tree / "a.cpp", a_without);
+        const cg::graph::IndexSummary dropped = index_tree(tree, db_fwd);
+        cg::test::check(
+            r,
+            dropped.mode == "incremental" && dropped.failed == 0
+                && dropped.stale == 1,
+            "virt-anon-ns drop reparses only a.cpp");
+        {
+            const std::vector<db::CallSiteRow> sites =
+                virtual_sites_of(db_fwd, "talk");
+            cg::test::check(
+                r,
+                sites.size() == 1
+                    && sites.front().callee_key.find("b.cpp")
+                           != std::string::npos,
+                "virt-anon-ns drop removes a.cpp site and preserves b.cpp "
+                "site");
+        }
+        check_no_zero_vote_rows(r, db_fwd);
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_fwd,
+            "virt-anon-ns-dropped");
+    }
+
+    const cg::test::Registrar reg_template_sameline_direct_and_dependent_call{
+        "incr.equiv.template_sameline_direct_and_dependent_call",
+        &equiv_template_sameline_direct_and_dependent_call};
+    const cg::test::Registrar reg_tpl_ext_unres_reason_trans{
+        "incr.equiv.template_external_unresolved_reason_transitions",
+        &equiv_template_external_unresolved_reason_transitions};
+    const cg::test::Registrar reg_callee_param_slot{
+        "incr.equiv.callee_param_slot_after_caller_rewrite",
+        &equiv_callee_param_slot_after_caller_rewrite};
+    const cg::test::Registrar reg_template_virtual_site_callee_order{
+        "incr.equiv.template_virtual_site_callee_order_independent",
+        &equiv_template_virtual_site_callee_order_independent};
+    const cg::test::Registrar reg_template_virtual_site_callee_add_drop{
+        "incr.equiv.template_virtual_site_callee_add_drop",
+        &equiv_template_virtual_site_callee_add_drop};
+    const cg::test::Registrar reg_template_virtual_mid_unoverridden_shrink{
+        "incr.equiv.template_virtual_mid_unoverridden_shrink",
+        &equiv_template_virtual_mid_unoverridden_shrink};
+    const cg::test::Registrar reg_template_virtual_dead_class_drop{
+        "incr.equiv.template_virtual_dead_class_drop",
+        &equiv_template_virtual_dead_class_drop};
+    const cg::test::Registrar reg_template_virtual_anon_ns_isolation{
+        "incr.equiv.template_virtual_anon_ns_isolation",
+        &equiv_template_virtual_anon_ns_isolation};
 
 } // namespace
 

@@ -167,33 +167,34 @@ export namespace cg::graph::headcache
             }
         };
 
-        /** @brief 载荷解码；越界一律返回无值（调用方按 miss 处理）。 */
+        /** @brief 载荷解码；越界或超界一律置粘性失败位（调用方按 miss 处理）。
+         */
         struct BlobReader
         {
             std::string_view buf;
             std::size_t      pos = 0;
             bool             bad = false;
 
-            /** @brief 读 1 字节；越界置粘性失败位并返回无值。 */
+            /** @brief 读 1 字节；越界置粘性失败位并返回 0。 */
             [[nodiscard]]
-            auto take_u8() -> std::optional<std::uint8_t>
+            auto u8() -> std::uint8_t
             {
                 if (bad || pos + 1 > buf.size())
                 {
                     bad = true;
-                    return std::nullopt;
+                    return 0;
                 }
                 return static_cast<std::uint8_t>(buf[pos++]);
             }
 
-            /** @brief 读 4 字节小端；越界置粘性失败位并返回无值。 */
+            /** @brief 读 4 字节小端无符号整数；越界置粘性失败位并返回 0。 */
             [[nodiscard]]
-            auto take_u32() -> std::optional<std::uint32_t>
+            auto u32() -> std::uint32_t
             {
                 if (bad || pos + 4 > buf.size())
                 {
                     bad = true;
-                    return std::nullopt;
+                    return 0;
                 }
                 std::uint32_t v = 0;
                 for (int i = 0; i < 4; ++i)
@@ -204,26 +205,21 @@ export namespace cg::graph::headcache
                 return v;
             }
 
-            /** @brief 读 4 字节小端按有符号解释。 */
+            /** @brief 读 4 字节小端按有符号解释；越界置粘性失败位并返回 0。 */
             [[nodiscard]]
-            auto take_i32() -> std::optional<std::int32_t>
+            auto i32() -> std::int32_t
             {
-                const std::optional<std::uint32_t> u = take_u32();
-                if (!u)
-                {
-                    return std::nullopt;
-                }
-                return static_cast<std::int32_t>(*u);
+                return static_cast<std::int32_t>(u32());
             }
 
-            /** @brief 读 8 字节小端；越界置粘性失败位并返回无值。 */
+            /** @brief 读 8 字节小端；越界置粘性失败位并返回 0。 */
             [[nodiscard]]
-            auto take_i64() -> std::optional<std::int64_t>
+            auto i64() -> std::int64_t
             {
                 if (bad || pos + 8 > buf.size())
                 {
                     bad = true;
-                    return std::nullopt;
+                    return 0;
                 }
                 std::uint64_t u = 0;
                 for (int i = 0; i < 8; ++i)
@@ -236,44 +232,66 @@ export namespace cg::graph::headcache
                 return static_cast<std::int64_t>(u);
             }
 
-            /** @brief 读长度前缀字节串；长度越界置粘性失败位并返回无值。 */
+            /** @brief 读长度前缀字节串；越界置粘性失败位并返回空串。 */
             [[nodiscard]]
-            auto take_str() -> std::optional<std::string>
+            auto str() -> std::string
             {
-                const std::optional<std::uint32_t> n = take_u32();
-                if (!n || pos + *n > buf.size())
+                const std::uint32_t n = u32();
+                if (bad || n > buf.size() - pos)
                 {
                     bad = true;
-                    return std::nullopt;
+                    return {};
                 }
-                std::string s{buf.data() + pos, *n};
-                pos += *n;
+                std::string s{buf.data() + pos, n};
+                pos += n;
                 return s;
             }
 
-            /**
-             * @brief 读长度前缀字符串数组；条数超上限或任一条越界返回无值。
-             */
+            /** @brief 读枚举字节并校验上界；越界或超界置 bad 并返回 0。 */
             [[nodiscard]]
-            auto take_str_vec(std::uint32_t max_count)
-                -> std::optional<std::vector<std::string>>
+            auto u8_bounded(std::uint8_t max_val) -> std::uint8_t
             {
-                const std::optional<std::uint32_t> count = take_u32();
-                if (!count || *count > max_count)
+                const std::uint8_t v = u8();
+                if (bad || v > max_val)
                 {
                     bad = true;
-                    return std::nullopt;
+                    return 0;
+                }
+                return v;
+            }
+
+            /** @brief 读数组长度并校验上限；超限置 bad 并返回 0。 */
+            [[nodiscard]]
+            auto count(std::uint32_t max_count) -> std::uint32_t
+            {
+                const std::uint32_t n = u32();
+                if (bad || n > max_count)
+                {
+                    bad = true;
+                    return 0;
+                }
+                return n;
+            }
+
+            /** @brief 读长度前缀字符串数组；超上限或任一条越界置 bad 并返回空。
+             */
+            [[nodiscard]]
+            auto str_vec(std::uint32_t max_count) -> std::vector<std::string>
+            {
+                const std::uint32_t n = count(max_count);
+                if (bad)
+                {
+                    return {};
                 }
                 std::vector<std::string> out;
-                out.reserve(*count);
-                for (std::uint32_t i = 0; i < *count; ++i)
+                out.reserve(n);
+                for (std::uint32_t i = 0; i < n; ++i)
                 {
-                    std::optional<std::string> item = take_str();
-                    if (!item)
+                    out.push_back(str());
+                    if (bad)
                     {
-                        return std::nullopt;
+                        return {};
                     }
-                    out.push_back(std::move(*item));
                 }
                 return out;
             }
@@ -281,10 +299,42 @@ export namespace cg::graph::headcache
 
         /** @brief 分区载荷格式版本（不匹配的行按 miss 丢弃）。
          *
-         * @internal v2：头部补编码归属文件路径；v4：符号记录补编码骨架签名
-         *           哈希 sig_hash，并把解码读序与编码写序逐字段对齐。
+         * @internal v6：在模板实例调用证据中补充编码虚调用静态接收者记录键。
          */
-        inline constexpr std::uint8_t payload_format = 4;
+        inline constexpr std::uint8_t payload_format = 6;
+
+        /** @brief 编码 CalleeMeta 公共六字段（边记录与模板实例证据共用）。 */
+        inline void write_callee_meta(
+            BlobWriter&                    w,
+            const cg::extract::CalleeMeta& m)
+        {
+            w.str(m.name);
+            w.str(m.ns);
+            w.str(m.parent);
+            w.u8(m.sig_hash.has_value() ? 1 : 0);
+            w.i64(m.sig_hash.has_value() ? *m.sig_hash : 0);
+            w.u8(m.const_method ? 1 : 0);
+            w.u8(static_cast<std::uint8_t>(m.kind));
+        }
+
+        /** @brief 解码 CalleeMeta 公共六字段；越界或枚举非法置 r.bad。 */
+        [[nodiscard]]
+        inline auto read_callee_meta(BlobReader& r) -> cg::extract::CalleeMeta
+        {
+            cg::extract::CalleeMeta m;
+            m.name = r.str();
+            m.ns = r.str();
+            m.parent = r.str();
+            const std::uint8_t has_sig = r.u8();
+            const std::int64_t sig = r.i64();
+            if (has_sig != 0)
+            {
+                m.sig_hash = sig;
+            }
+            m.const_method = r.u8() != 0;
+            m.kind = static_cast<cg::extract::SymKind>(r.u8_bounded(9));
+            return m;
+        }
 
         [[nodiscard]]
         inline auto encode_partition(
@@ -325,20 +375,23 @@ export namespace cg::graph::headcache
                 w.str(e.src_key);
                 w.u8(e.dst.is_key ? 1 : 0);
                 w.str(e.dst.key);
-                w.str(e.dst.meta.name);
-                w.str(e.dst.meta.ns);
-                w.str(e.dst.meta.parent);
-                w.u8(e.dst.meta.sig_hash.has_value() ? 1 : 0);
-                w.i64(
-                    e.dst.meta.sig_hash.has_value() ? *e.dst.meta.sig_hash : 0);
-                w.u8(e.dst.meta.const_method ? 1 : 0);
-                w.u8(static_cast<std::uint8_t>(e.dst.meta.kind));
-                w.u8(e.dst.meta.arg_dep ? 1 : 0);
+                write_callee_meta(w, e.dst.meta);
                 w.u8(static_cast<std::uint8_t>(e.kind));
                 w.str(e.site_file);
                 w.i32(static_cast<std::int32_t>(e.site_line));
+                w.i32(static_cast<std::int32_t>(e.site_col));
                 w.i32(static_cast<std::int32_t>(e.attrs));
                 w.i32(e.occurrences);
+            }
+            w.u32(static_cast<std::uint32_t>(p.unresolved_calls.size()));
+            for (const cg::extract::UnresolvedCallRec& u : p.unresolved_calls)
+            {
+                w.str(u.src_key);
+                w.str(u.site_file);
+                w.i32(static_cast<std::int32_t>(u.site_line));
+                w.i32(static_cast<std::int32_t>(u.site_col));
+                w.str(u.callee_text);
+                w.u8(static_cast<std::uint8_t>(u.reason));
             }
             w.u32(static_cast<std::uint32_t>(p.includes.size()));
             for (const cg::extract::IncludeRec& i : p.includes)
@@ -347,6 +400,40 @@ export namespace cg::graph::headcache
                 w.str(i.target);
                 w.i32(static_cast<std::int32_t>(i.line));
                 w.u8(i.angled ? 1 : 0);
+            }
+            w.u32(static_cast<std::uint32_t>(p.inst_evidence.size()));
+            for (const cg::extract::InstCallEvidence& ev : p.inst_evidence)
+            {
+                w.str(ev.src_key);
+                w.str(ev.site_file);
+                w.i32(static_cast<std::int32_t>(ev.site_line));
+                w.i32(static_cast<std::int32_t>(ev.site_col));
+                write_callee_meta(w, ev.dst_meta);
+                w.u8(ev.is_virtual ? 1 : 0);
+                w.str(ev.inst_display);
+                w.str(ev.inst_usr);
+                w.str(ev.callee_text);
+                w.u8(static_cast<std::uint8_t>(ev.unresolved_reason));
+                w.str(ev.static_receiver_key);
+            }
+            w.u32(static_cast<std::uint32_t>(p.inst_seen.size()));
+            for (const cg::extract::InstSeenRec& seen : p.inst_seen)
+            {
+                w.str(seen.primary_key);
+                w.str(seen.inst_display);
+                w.str(seen.inst_usr);
+                w.u8(seen.truncated ? 1 : 0);
+            }
+            w.u32(static_cast<std::uint32_t>(p.inst_call_sites.size()));
+            for (const cg::extract::InstCallSiteRec& cs : p.inst_call_sites)
+            {
+                w.str(cs.caller_key);
+                w.str(cs.primary_key);
+                w.str(cs.site_file);
+                w.i32(static_cast<std::int32_t>(cs.site_line));
+                w.i32(static_cast<std::int32_t>(cs.site_col));
+                w.str(cs.inst_display);
+                w.str(cs.inst_usr);
             }
             w.i64(p.external_dropped);
             w.i64(p.operator_dropped);
@@ -372,145 +459,163 @@ export namespace cg::graph::headcache
         inline auto decode_partition(std::string_view blob)
             -> std::optional<DecodedPartition>
         {
-            BlobReader                         r{blob};
-            DecodedPartition                   out;
-            const std::optional<std::uint8_t>  fmt = r.take_u8();
-            const std::optional<std::string>   file = r.take_str();
-            const std::optional<std::string>   main_path = r.take_str();
-            const std::optional<std::string>   main_hash = r.take_str();
-            const std::optional<std::uint32_t> nsym = r.take_u32();
-            if (!fmt || *fmt != payload_format || !file || !main_path
-                || !main_hash || !nsym || *nsym > (1u << 24))
+            BlobReader       r{blob};
+            DecodedPartition out;
+            if (r.u8() != payload_format || r.bad)
             {
                 return std::nullopt;
             }
-            out.partition.file = std::move(*file);
-            out.main_path = std::move(*main_path);
-            out.main_hash = std::move(*main_hash);
-            out.partition.symbols.resize(*nsym);
-            out.partition.symbol_regions.clear();
-            out.partition.symbol_regions.resize(*nsym);
-            for (std::size_t si = 0; si < out.partition.symbols.size(); ++si)
+            out.partition.file = r.str();
+            out.main_path = r.str();
+            out.main_hash = r.str();
+            const std::uint32_t nsym = r.count(1u << 24);
+            if (r.bad)
             {
-                cg::extract::SymbolRec&           s = out.partition.symbols[si];
-                const std::optional<std::uint8_t> kind = r.take_u8();
-                const std::optional<std::string>  name = r.take_str();
-                const std::optional<std::string>  ns = r.take_str();
-                const std::optional<std::string>  scope = r.take_str();
-                const std::optional<std::string>  parent = r.take_str();
-                const std::optional<std::string>  sfile = r.take_str();
-                const std::optional<std::int32_t> line = r.take_i32();
-                const std::optional<std::int32_t> col = r.take_i32();
-                const std::optional<std::int32_t> flags = r.take_i32();
-                const std::optional<std::int64_t> sig_hash = r.take_i64();
-                std::optional<std::vector<std::string>> params =
-                    r.take_str_vec(1u << 16);
-                std::optional<std::vector<std::string>> tpl_params =
-                    r.take_str_vec(1u << 16);
-                const std::optional<std::uint8_t> cm = r.take_u8();
-                std::optional<std::string>        unique_key = r.take_str();
-                std::optional<std::string>        region = r.take_str();
-                if (!kind || *kind > 9 || !name || !ns || !scope || !parent
-                    || !sfile || !line || !col || !flags || !sig_hash || !params
-                    || !tpl_params || !cm || !unique_key || !region)
+                return std::nullopt;
+            }
+            out.partition.symbols.resize(nsym);
+            out.partition.symbol_regions.resize(nsym);
+            for (std::size_t si = 0; si < nsym; ++si)
+            {
+                cg::extract::SymbolRec& s = out.partition.symbols[si];
+                s.kind = static_cast<cg::extract::SymKind>(r.u8_bounded(9));
+                s.name = r.str();
+                s.ns = r.str();
+                s.scope = r.str();
+                s.parent = r.str();
+                s.file = r.str();
+                s.line = static_cast<int>(r.i32());
+                s.col = static_cast<int>(r.i32());
+                s.flags = static_cast<std::uint32_t>(r.i32());
+                s.sig_hash = r.i64();
+                s.param_types = r.str_vec(1u << 16);
+                s.template_params = r.str_vec(1u << 16);
+                s.const_method = r.u8() != 0;
+                s.unique_key = r.str();
+                out.partition.symbol_regions[si] = r.str();
+                if (r.bad)
                 {
                     return std::nullopt;
                 }
-                s.kind = static_cast<cg::extract::SymKind>(*kind);
-                s.name = std::move(*name);
-                s.ns = std::move(*ns);
-                s.scope = std::move(*scope);
-                s.parent = std::move(*parent);
-                s.file = std::move(*sfile);
-                s.line = static_cast<int>(*line);
-                s.col = static_cast<int>(*col);
-                s.flags = static_cast<std::uint32_t>(*flags);
-                s.sig_hash = *sig_hash;
-                s.param_types = std::move(*params);
-                s.template_params = std::move(*tpl_params);
-                s.const_method = *cm != 0;
-                s.unique_key = std::move(*unique_key);
-                out.partition.symbol_regions[si] = std::move(*region);
             }
-            const std::optional<std::uint32_t> nedge = r.take_u32();
-            if (!nedge || *nedge > (1u << 26))
+            out.partition.edges.resize(r.count(1u << 26));
+            if (r.bad)
             {
                 return std::nullopt;
             }
-            out.partition.edges.resize(*nedge);
             for (cg::extract::EdgeRec& e : out.partition.edges)
             {
-                const std::optional<std::string>  src_key = r.take_str();
-                const std::optional<std::uint8_t> is_key = r.take_u8();
-                const std::optional<std::string>  dst_key = r.take_str();
-                const std::optional<std::string>  dst_name = r.take_str();
-                const std::optional<std::string>  dst_ns = r.take_str();
-                const std::optional<std::string>  dst_parent = r.take_str();
-                const std::optional<std::uint8_t> has_sig = r.take_u8();
-                const std::optional<std::int64_t> sig = r.take_i64();
-                const std::optional<std::uint8_t> cm = r.take_u8();
-                const std::optional<std::uint8_t> mk = r.take_u8();
-                const std::optional<std::uint8_t> ad = r.take_u8();
-                const std::optional<std::uint8_t> ek = r.take_u8();
-                const std::optional<std::string>  site_file = r.take_str();
-                const std::optional<std::int32_t> line = r.take_i32();
-                const std::optional<std::int32_t> attrs = r.take_i32();
-                const std::optional<std::int32_t> occ = r.take_i32();
-                if (!src_key || !is_key || !dst_key || !dst_name || !dst_ns
-                    || !dst_parent || !has_sig || !sig || !cm || !mk || *mk > 9
-                    || !ad || !ek || *ek > 6 || !site_file || !line || !attrs
-                    || !occ)
+                e.src_key = r.str();
+                e.dst.is_key = r.u8() != 0;
+                e.dst.key = r.str();
+                e.dst.meta = read_callee_meta(r);
+                e.kind = static_cast<cg::extract::EdgeKind>(r.u8_bounded(6));
+                e.site_file = r.str();
+                e.site_line = static_cast<int>(r.i32());
+                e.site_col = static_cast<int>(r.i32());
+                e.attrs = static_cast<std::uint32_t>(r.i32());
+                e.occurrences = r.i32();
+                if (r.bad)
                 {
                     return std::nullopt;
                 }
-                e.src_key = std::move(*src_key);
-                e.dst.is_key = *is_key != 0;
-                e.dst.key = std::move(*dst_key);
-                e.dst.meta.name = std::move(*dst_name);
-                e.dst.meta.ns = std::move(*dst_ns);
-                e.dst.meta.parent = std::move(*dst_parent);
-                if (*has_sig != 0)
-                {
-                    e.dst.meta.sig_hash = *sig;
-                }
-                e.dst.meta.const_method = *cm != 0;
-                e.dst.meta.kind = static_cast<cg::extract::SymKind>(*mk);
-                e.dst.meta.arg_dep = *ad != 0;
-                e.kind = static_cast<cg::extract::EdgeKind>(*ek);
-                e.site_file = std::move(*site_file);
-                e.site_line = static_cast<int>(*line);
-                e.attrs = static_cast<std::uint32_t>(*attrs);
-                e.occurrences = *occ;
             }
-            const std::optional<std::uint32_t> ninc = r.take_u32();
-            if (!ninc || *ninc > (1u << 24))
+            out.partition.unresolved_calls.resize(r.count(1u << 24));
+            if (r.bad)
             {
                 return std::nullopt;
             }
-            out.partition.includes.resize(*ninc);
+            for (cg::extract::UnresolvedCallRec& u :
+                 out.partition.unresolved_calls)
+            {
+                u.src_key = r.str();
+                u.site_file = r.str();
+                u.site_line = static_cast<int>(r.i32());
+                u.site_col = static_cast<int>(r.i32());
+                u.callee_text = r.str();
+                u.reason = static_cast<cg::extract::UnresolvedCallReason>(
+                    r.u8_bounded(3));
+                if (r.bad)
+                {
+                    return std::nullopt;
+                }
+            }
+            out.partition.includes.resize(r.count(1u << 24));
+            if (r.bad)
+            {
+                return std::nullopt;
+            }
             for (cg::extract::IncludeRec& i : out.partition.includes)
             {
-                const std::optional<std::string>  ifile = r.take_str();
-                const std::optional<std::string>  target = r.take_str();
-                const std::optional<std::int32_t> line = r.take_i32();
-                const std::optional<std::uint8_t> ang = r.take_u8();
-                if (!ifile || !target || !line || !ang)
+                i.file = r.str();
+                i.target = r.str();
+                i.line = static_cast<int>(r.i32());
+                i.angled = r.u8() != 0;
+                if (r.bad)
                 {
                     return std::nullopt;
                 }
-                i.file = std::move(*ifile);
-                i.target = std::move(*target);
-                i.line = static_cast<int>(*line);
-                i.angled = *ang != 0;
             }
-            const std::optional<std::int64_t> external_dropped = r.take_i64();
-            const std::optional<std::int64_t> operator_dropped = r.take_i64();
-            if (!external_dropped || !operator_dropped || r.bad)
+            out.partition.inst_evidence.resize(r.count(1u << 24));
+            if (r.bad)
             {
                 return std::nullopt;
             }
-            out.partition.external_dropped = *external_dropped;
-            out.partition.operator_dropped = *operator_dropped;
+            for (cg::extract::InstCallEvidence& ev :
+                 out.partition.inst_evidence)
+            {
+                ev.src_key = r.str();
+                ev.site_file = r.str();
+                ev.site_line = static_cast<int>(r.i32());
+                ev.site_col = static_cast<int>(r.i32());
+                ev.dst_meta = read_callee_meta(r);
+                ev.is_virtual = r.u8() != 0;
+                ev.inst_display = r.str();
+                ev.inst_usr = r.str();
+                ev.callee_text = r.str();
+                ev.unresolved_reason =
+                    static_cast<cg::extract::UnresolvedCallReason>(
+                        r.u8_bounded(3));
+                ev.static_receiver_key = r.str();
+                if (r.bad)
+                {
+                    return std::nullopt;
+                }
+            }
+            out.partition.inst_seen.resize(r.count(1u << 24));
+            if (r.bad)
+            {
+                return std::nullopt;
+            }
+            for (cg::extract::InstSeenRec& seen : out.partition.inst_seen)
+            {
+                seen.primary_key = r.str();
+                seen.inst_display = r.str();
+                seen.inst_usr = r.str();
+                seen.truncated = r.u8() != 0;
+            }
+            out.partition.inst_call_sites.resize(r.count(1u << 24));
+            if (r.bad)
+            {
+                return std::nullopt;
+            }
+            for (cg::extract::InstCallSiteRec& cs :
+                 out.partition.inst_call_sites)
+            {
+                cs.caller_key = r.str();
+                cs.primary_key = r.str();
+                cs.site_file = r.str();
+                cs.site_line = r.i32();
+                cs.site_col = r.i32();
+                cs.inst_display = r.str();
+                cs.inst_usr = r.str();
+            }
+            out.partition.external_dropped = r.i64();
+            out.partition.operator_dropped = r.i64();
+            if (r.bad)
+            {
+                return std::nullopt;
+            }
             return out;
         }
 
@@ -605,40 +710,19 @@ export namespace cg::graph::headcache
             const auto cit = closure_of_->find(file);
             if (cit == closure_of_->end())
             {
-                ++a_misses_;
-                if (dbg)
-                {
-                    std::println(
-                        std::cerr,
-                        "HCMISS no-closure file='{}'",
-                        file);
-                }
-                return nullptr;
+                return note_miss_(dbg, "no-closure", file);
             }
             const std::string& closure = cit->second;
             std::shared_lock   lock{mx_};
             const auto         fit = files_.find(file);
             if (fit == files_.end() || fit->second.capped)
             {
-                ++a_misses_;
-                if (dbg)
-                {
-                    std::println(std::cerr, "HCMISS no-file file='{}'", file);
-                }
-                return nullptr;
+                return note_miss_(dbg, "no-file", file);
             }
             const auto vit = fit->second.by_variant.find(variant);
             if (vit == fit->second.by_variant.end())
             {
-                ++a_misses_;
-                if (dbg)
-                {
-                    std::println(
-                        std::cerr,
-                        "HCMISS no-variant file='{}'",
-                        file);
-                }
-                return nullptr;
+                return note_miss_(dbg, "no-variant", file);
             }
             const VariantEntry& ve = vit->second;
             if (ve.closure != closure)
@@ -648,8 +732,7 @@ export namespace cg::graph::headcache
                 {
                     std::println(
                         std::cerr,
-                        "HCMISS closure file='{}' run={:.16} "
-                        "entry={:.16}",
+                        "HCMISS closure file='{}' run={:.16} entry={:.16}",
                         file,
                         closure,
                         ve.closure);
@@ -659,12 +742,7 @@ export namespace cg::graph::headcache
             const auto mit = ve.by_main.find(main_anchor);
             if (mit == ve.by_main.end())
             {
-                ++a_misses_;
-                if (dbg)
-                {
-                    std::println(std::cerr, "HCMISS anchor file='{}'", file);
-                }
-                return nullptr;
+                return note_miss_(dbg, "anchor", file);
             }
             ++a_hits_;
             return &mit->second.partition;
@@ -724,12 +802,56 @@ export namespace cg::graph::headcache
                     p->edges.push_back(e);
                 }
             }
+            for (const cg::extract::UnresolvedCallRec& u : ex.unresolved_calls)
+            {
+                if (cg::extract::HeadPartition* p =
+                        detail::partition_of(index, parts, u.site_file))
+                {
+                    p->unresolved_calls.push_back(u);
+                }
+            }
             for (const cg::extract::IncludeRec& i : ex.includes)
             {
                 if (cg::extract::HeadPartition* p =
                         detail::partition_of(index, parts, i.file))
                 {
                     p->includes.push_back(i);
+                }
+            }
+            for (std::size_t ei = 0; ei < ex.inst_evidence.size(); ++ei)
+            {
+                const std::string& region =
+                    ei < ex.inst_evidence_regions.size()
+                        ? ex.inst_evidence_regions[ei]
+                        : ex.inst_evidence[ei].site_file;
+                if (cg::extract::HeadPartition* p =
+                        detail::partition_of(index, parts, region))
+                {
+                    p->inst_evidence.push_back(ex.inst_evidence[ei]);
+                }
+            }
+            for (std::size_t si = 0; si < ex.inst_seen.size(); ++si)
+            {
+                if (si < ex.inst_seen_regions.size())
+                {
+                    if (cg::extract::HeadPartition* p = detail::partition_of(
+                            index,
+                            parts,
+                            ex.inst_seen_regions[si]))
+                    {
+                        p->inst_seen.push_back(ex.inst_seen[si]);
+                    }
+                }
+            }
+            for (std::size_t ci = 0; ci < ex.inst_call_sites.size(); ++ci)
+            {
+                const std::string& reg = ci < ex.inst_call_sites_regions.size()
+                                             ? ex.inst_call_sites_regions[ci]
+                                             : ex.inst_call_sites[ci].site_file;
+                if (cg::extract::HeadPartition* p =
+                        detail::partition_of(index, parts, reg))
+                {
+                    p->inst_call_sites.push_back(ex.inst_call_sites[ci]);
                 }
             }
             for (const auto& [f, drops] : ex.dropped_by_file)
@@ -971,6 +1093,18 @@ export namespace cg::graph::headcache
         }
 
     private:
+        [[nodiscard]]
+        auto note_miss_(bool dbg, const char* tag, const std::string& file)
+            const -> const cg::extract::HeadPartition*
+        {
+            ++a_misses_;
+            if (dbg)
+            {
+                std::println(std::cerr, "HCMISS {} file='{}'", tag, file);
+            }
+            return nullptr;
+        }
+
         struct Entry
         {
             std::string                closure;
@@ -1020,6 +1154,30 @@ export namespace cg::graph::headcache
             for (const cg::extract::IncludeRec& i : p.includes)
             {
                 n += i.file.size() + i.target.size() + 24;
+            }
+            for (const cg::extract::UnresolvedCallRec& u : p.unresolved_calls)
+            {
+                n += u.src_key.size() + u.site_file.size()
+                     + u.callee_text.size() + 32;
+            }
+            for (const cg::extract::InstCallEvidence& ev : p.inst_evidence)
+            {
+                n += ev.src_key.size() + ev.site_file.size()
+                     + ev.dst_meta.name.size() + ev.dst_meta.ns.size()
+                     + ev.dst_meta.parent.size() + ev.inst_display.size()
+                     + ev.inst_usr.size() + ev.callee_text.size()
+                     + ev.static_receiver_key.size() + 96;
+            }
+            for (const cg::extract::InstSeenRec& seen : p.inst_seen)
+            {
+                n += seen.primary_key.size() + seen.inst_display.size()
+                     + seen.inst_usr.size() + 32;
+            }
+            for (const cg::extract::InstCallSiteRec& cs : p.inst_call_sites)
+            {
+                n += cs.caller_key.size() + cs.primary_key.size()
+                     + cs.site_file.size() + cs.inst_display.size()
+                     + cs.inst_usr.size() + 48;
             }
             return n;
         }

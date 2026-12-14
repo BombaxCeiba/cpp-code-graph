@@ -23,6 +23,7 @@ import cg.graph.traverse.context;
 import cg.graph.traverse.changes;
 import cg.cli.parse.model;
 import cg.cli.parse.usage;
+import cg.cli.lookup.name;
 import cg.cli.render;
 import cg.cli.commands.matchers;
 
@@ -33,6 +34,254 @@ export namespace cg::cli
     {
 
         namespace fs = std::filesystem;
+
+        /** @brief 解析后的查询目标：主符号行与可选的模板实例筛选身份。 */
+        struct ResolvedTarget
+        {
+            cg::db::SymbolRow symbol;
+            std::string       inst_usr;
+            std::string       inst_display;
+        };
+
+        /** @brief 打印模板实例未命中或歧义错误，并列出已知实例清单。 */
+        void emit_instantiation_error(
+            const Invocation&                            inv,
+            std::string_view                             raw_name,
+            const cg::db::SymbolRow&                     primary,
+            std::span<const cg::db::TemplateSeenInstRow> known,
+            bool                                         ambiguous)
+        {
+            std::string msg;
+            if (ambiguous)
+            {
+                msg = std::format(
+                    "ambiguous instantiation '{}' for template '{}': {} "
+                    "matches",
+                    raw_name,
+                    primary.qualified_name,
+                    known.size());
+            }
+            else if (known.empty())
+            {
+                msg = std::format(
+                    "no instantiation matching '{}' for template '{}' "
+                    "(no instantiations found in this index)",
+                    raw_name,
+                    primary.qualified_name);
+            }
+            else
+            {
+                msg = std::format(
+                    "no instantiation matching '{}' for template '{}'",
+                    raw_name,
+                    primary.qualified_name);
+            }
+            if (inv.json)
+            {
+                json::Object o;
+                o.set("error", msg);
+                o.set("partial", false);
+                json::Array arr;
+                for (const cg::db::TemplateSeenInstRow& inst : known)
+                {
+                    arr.add(inst.inst_display);
+                }
+                o.set("knownInstantiations", std::move(arr));
+                std::println("{}", json::stringify(std::move(o)));
+                return;
+            }
+            std::println(std::cerr, "ccg: error: {}", msg);
+            if (!known.empty())
+            {
+                std::println(
+                    std::cerr,
+                    "known instantiations ({}):",
+                    known.size());
+                for (const cg::db::TemplateSeenInstRow& inst : known)
+                {
+                    std::println(std::cerr, "  {}", inst.inst_display);
+                }
+            }
+        }
+
+        /**
+         * @brief 从第一层查找结果中筛选与目标名精确一致的符号子集。
+         *
+         * @param found 查找结果。
+         * @param query 用于精确比对的目标名（匹配裸名、限定名或唯一键）。
+         * @return 第一层命中的精确子集；非第一层或无精确匹配时返回空表。
+         */
+        [[nodiscard]]
+        auto exact_tier1_matches(
+            const cg::db::FindResult& found,
+            std::string_view          query) -> std::vector<cg::db::SymbolRow>
+        {
+            std::vector<cg::db::SymbolRow> exact;
+            if (found.tier != 1)
+            {
+                return exact;
+            }
+            for (const cg::db::SymbolRow& m : found.matches)
+            {
+                if (m.name == query || m.qualified_name == query
+                    || m.unique_key == query)
+                {
+                    exact.push_back(m);
+                }
+            }
+            return exact;
+        }
+
+        /**
+         * @brief 解析支持 `名字<实参>` 写法的查询目标（供
+         * callers/callees/context 共用）。
+         *
+         * 无深度为零的尖括号实参时退回 `resolve_unique_target`；携带模板实参
+         * 时先查库内是否存在精确同名的偏特化符号，否则剥离尖括号定位主模板，
+         * 再按记号规范化比对全项目已知实例，失配或歧义时列出已知实例清单。
+         */
+        [[nodiscard]]
+        auto resolve_target_with_template(
+            cg::db::GraphStore& store,
+            const Invocation&   inv,
+            std::string_view    raw_name) -> std::optional<ResolvedTarget>
+        {
+            const auto spec = split_template_query(raw_name);
+            if (!spec.has_value() || !spec->has_args)
+            {
+                const auto target = resolve_unique_target(store, inv, raw_name);
+                if (!target.has_value())
+                {
+                    return std::nullopt;
+                }
+                return ResolvedTarget{
+                    .symbol = *target,
+                    .inst_usr = {},
+                    .inst_display = {}};
+            }
+
+            const cg::db::SymbolFilter filter = to_filter(inv);
+            const cg::db::FindResult   raw_found =
+                cg::db::find_symbols(store, raw_name, filter, false);
+            if (raw_found.tier == 1)
+            {
+                const std::vector<cg::db::SymbolRow> exact =
+                    exact_tier1_matches(raw_found, raw_name);
+                if (exact.size() == 1)
+                {
+                    return ResolvedTarget{
+                        .symbol = exact.front(),
+                        .inst_usr = {},
+                        .inst_display = {}};
+                }
+                if (exact.size() > 1)
+                {
+                    emit_ambiguous(inv, raw_name, exact);
+                    return std::nullopt;
+                }
+            }
+            else if (raw_found.tier == 2)
+            {
+                if (raw_found.matches.size() == 1)
+                {
+                    return ResolvedTarget{
+                        .symbol = raw_found.matches.front(),
+                        .inst_usr = {},
+                        .inst_display = {}};
+                }
+                if (raw_found.matches.size() > 1)
+                {
+                    emit_ambiguous(inv, raw_name, raw_found.matches);
+                    return std::nullopt;
+                }
+            }
+
+            const cg::db::FindResult base_found =
+                cg::db::find_symbols(store, spec->base_name, filter, false);
+            if (base_found.tier == 0)
+            {
+                std::vector<std::string> suggestions;
+                if (!inv.kind.has_value() && !inv.file_substring.has_value())
+                {
+                    suggestions = suggest_similar(store, spec->base_name, 5);
+                }
+                emit_not_found(inv, raw_name, suggestions);
+                return std::nullopt;
+            }
+
+            std::vector<cg::db::SymbolRow> primaries =
+                exact_tier1_matches(base_found, spec->base_name);
+            if (primaries.empty())
+            {
+                primaries = base_found.matches;
+            }
+
+            std::vector<ResolvedTarget>              hits;
+            std::vector<cg::db::TemplateSeenInstRow> single_seen;
+            for (const cg::db::SymbolRow& primary : primaries)
+            {
+                std::vector<cg::db::TemplateSeenInstRow> seen =
+                    store.template_seen_instances_of(primary.id);
+                for (const cg::db::TemplateSeenInstRow& inst : seen)
+                {
+                    if (match_template_instance(*spec, inst.inst_display))
+                    {
+                        hits.push_back(
+                            ResolvedTarget{
+                                .symbol = primary,
+                                .inst_usr = inst.inst_usr,
+                                .inst_display = inst.inst_display});
+                    }
+                }
+                if (primaries.size() == 1)
+                {
+                    single_seen = std::move(seen);
+                }
+            }
+            if (hits.size() == 1)
+            {
+                return hits.front();
+            }
+            if (hits.size() > 1)
+            {
+                std::vector<cg::db::TemplateSeenInstRow> matched;
+                matched.reserve(hits.size());
+                for (const ResolvedTarget& h : hits)
+                {
+                    matched.push_back(
+                        cg::db::TemplateSeenInstRow{
+                            .src_id = h.symbol.id,
+                            .inst_display = h.inst_display,
+                            .inst_usr = h.inst_usr});
+                }
+                emit_instantiation_error(
+                    inv,
+                    raw_name,
+                    hits.front().symbol,
+                    matched,
+                    true);
+                return std::nullopt;
+            }
+            if (primaries.size() > 1)
+            {
+                emit_ambiguous(inv, spec->base_name, primaries);
+                return std::nullopt;
+            }
+            const cg::db::SymbolRow& primary = primaries.front();
+            if (single_seen.empty()
+                && !cg::graph::is_callable_template(store, primary.id))
+            {
+                emit_not_found(inv, raw_name, {});
+                return std::nullopt;
+            }
+            emit_instantiation_error(
+                inv,
+                raw_name,
+                primary,
+                single_seen,
+                false);
+            return std::nullopt;
+        }
 
         /** @brief `ccg query` 运行器：按名查符号。 */
         auto run_query(cg::db::GraphStore& store, const Invocation& inv) -> int
@@ -110,17 +359,21 @@ export namespace cg::cli
         auto run_context(cg::db::GraphStore& store, const Invocation& inv)
             -> int
         {
-            const auto target =
-                resolve_unique_target(store, inv, inv.positional.front());
-            if (!target.has_value())
+            const auto resolved = resolve_target_with_template(
+                store,
+                inv,
+                inv.positional.front());
+            if (!resolved.has_value())
             {
                 return 1;
             }
-            cg::graph::ContextView view = cg::graph::context(
+            const cg::db::SymbolRow& target = resolved->symbol;
+            cg::graph::ContextView   view = cg::graph::context(
                 store,
-                target->id,
+                target.id,
                 /*merge_family=*/!inv.no_merge,
-                inv.dispatch_mode);
+                inv.dispatch_mode,
+                resolved->inst_usr);
             // --exclude-glob：结果端剔除（对端符号定义路径命中的边；库不动）。
             if (!inv.exclude_globs.empty())
             {
@@ -132,7 +385,7 @@ export namespace cg::cli
             // 取址证据（消费簇 1 契约）：与 callers 同款盲区标注——经函数/成员
             // 指针的调用 incoming 天然看不见，有证据行时点破。
             const std::vector<cg::db::TypeHintRow> addr =
-                address_taken_sites(store, *target, view.family);
+                address_taken_sites(store, target, view.family);
             if (inv.json)
             {
                 std::println("{}", render::context_json(view, store, addr));
@@ -206,25 +459,30 @@ export namespace cg::cli
             -> int
         {
             const bool up = inv.cmd == Invocation::Cmd::Callers;
-            const auto target =
-                resolve_unique_target(store, inv, inv.positional.front());
-            if (!target.has_value())
+            const auto resolved = resolve_target_with_template(
+                store,
+                inv,
+                inv.positional.front());
+            if (!resolved.has_value())
             {
                 return 1;
             }
+            const cg::db::SymbolRow&   target = resolved->symbol;
             cg::graph::NeighborsResult result =
                 up ? cg::graph::callers(
                          store,
-                         target->id,
+                         target.id,
                          inv.depth,
                          /*merge_family=*/!inv.no_merge,
-                         inv.dispatch_mode)
+                         inv.dispatch_mode,
+                         resolved->inst_usr)
                    : cg::graph::callees(
                          store,
-                         target->id,
+                         target.id,
                          inv.depth,
                          /*merge_family=*/!inv.no_merge,
-                         inv.dispatch_mode);
+                         inv.dispatch_mode,
+                         resolved->inst_usr);
             // --exclude-glob：结果端剔除（定义路径命中的条目；索引与库不动）。
             if (!inv.exclude_globs.empty())
             {
@@ -241,9 +499,15 @@ export namespace cg::cli
             std::vector<cg::db::TypeHintRow> addr;
             if (up)
             {
-                addr = address_taken_sites(store, *target, result.family);
+                addr = address_taken_sites(store, target, result.family);
             }
-            if (result.entries.empty())
+            if (!up && result.entries.empty() && result.unresolved_calls.empty()
+                && !result.template_info.is_template)
+            {
+                emit_error(inv, "no callees found");
+                return 1;
+            }
+            if (up && result.entries.empty())
             {
                 // 零调用者是有效答案而非错误（外场反馈要求）：文本走 stdout
                 // 正常结果形态（无 "ccg: error:" 前缀），--json
@@ -252,11 +516,6 @@ export namespace cg::cli
                 // 提示单列“经函数/成员指针调用不可见”——成员指针取址不建
                 // 边之外，这是最常被误读成“没人用”的盲区；有取址证据行时
                 // 附具体站点。
-                if (!up)
-                {
-                    emit_error(inv, "no callees found");
-                    return 1;
-                }
                 const bool off =
                     inv.dispatch_mode == cg::graph::DispatchMode::Off;
                 // 置信标注（三种假零路径逐项实查）：指针调用是机制性盲区恒真；
@@ -264,7 +523,7 @@ export namespace cg::cli
                 const render::CallersBlindSpots blind{
                     .pointer_calls_invisible = true,
                     .sibling_dispatch_possible =
-                        (target->flags & cg::db::sym_flags::is_virtual) != 0
+                        (target.flags & cg::db::sym_flags::is_virtual) != 0
                         && !off,
                     .member_address_taken = !addr.empty()};
                 if (inv.json)
@@ -273,7 +532,7 @@ export namespace cg::cli
                         "{}",
                         render::neighbors_json(
                             true,
-                            *target,
+                            target,
                             inv.depth,
                             result,
                             store,
@@ -283,6 +542,9 @@ export namespace cg::cli
                 }
                 else
                 {
+                    const std::string tpl_note = render::template_note_text(
+                        result.template_info,
+                        "callers");
                     std::string msg = std::format(
                         "no callers found — dead-code candidate unless one of "
                         "three invisible paths applies: indirect calls through "
@@ -293,9 +555,10 @@ export namespace cg::cli
                         blind.sibling_dispatch_possible ? "yes" : "no",
                         addr.size());
                     std::print(
-                        "{}\n{}",
+                        "{}{}\n{}",
+                        tpl_note,
                         msg,
-                        render::address_taken_text(store, *target, addr));
+                        render::address_taken_text(store, target, addr));
                 }
                 return 1;
             }
@@ -305,7 +568,7 @@ export namespace cg::cli
                     "{}",
                     render::neighbors_json(
                         up,
-                        *target,
+                        target,
                         inv.depth,
                         result,
                         store,
@@ -318,7 +581,7 @@ export namespace cg::cli
                     "{}",
                     render::neighbors_text(
                         up,
-                        *target,
+                        target,
                         result,
                         store,
                         inv.top,

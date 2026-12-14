@@ -117,63 +117,10 @@ namespace cg::db::store_detail
         ///@}
 
     private:
-        /**
-         * @internal 条目映射表里（文件，命令摘要）对应的条目编号；这个
-         *           条目还没有映射行时无值。条目编号不做内存缓存：文件行
-         *           被删时映射行随外键级联消失，编号可能被新条目复用，
-         *           每次都问库。
-         */
-        [[nodiscard]]
-        auto contrib_entry_of_(FileId file, std::string_view digest)
-            -> std::optional<std::int64_t>;
-
-        /** @internal 同上，但这个条目第一次插票时建映射行。 */
-        auto intern_contrib_entry_(FileId file, std::string_view digest)
-            -> std::int64_t;
-
         /** @internal 某个条目当前投过票的全部符号，sym_id 升序。 */
         [[nodiscard]]
         auto votes_of_entry_(std::int64_t entry) -> std::vector<SymId>;
     };
-
-    auto GraphStoreContrib::contrib_entry_of_(
-        FileId           file,
-        std::string_view digest) -> std::optional<std::int64_t>
-    {
-        auto& sel = std::get<CONTRIB_ENTRY_OF_KEY>(*impl_->st_);
-        sel.parameters.fileId = file;
-        sel.parameters.cmdDigest = to_string_param(digest);
-        auto                        rows = impl_->run(sel);
-        std::optional<std::int64_t> found;
-        for (const auto& row : rows)
-        {
-            found = row.entryId;
-        }
-        return found;
-    }
-
-    auto GraphStoreContrib::intern_contrib_entry_(
-        FileId           file,
-        std::string_view digest) -> std::int64_t
-    {
-        auto& ins = std::get<CONTRIB_ENTRY_INSERT>(*impl_->st_);
-        ins.parameters.fileId = file;
-        ins.parameters.cmdDigest = to_string_param(digest);
-        const auto result = impl_->run(ins);
-        if (result.affected_rows != 0)
-        {
-            return result.last_insert_id; // 新 rowid 就是条目编号
-        }
-        // 冲突（这一对已经有映射行）：落到按键 select。
-        const auto found = contrib_entry_of_(file, digest);
-        if (!found.has_value())
-        {
-            throw std::runtime_error(
-                "cg.db: contrib entry row disappeared between upsert and "
-                "select");
-        }
-        return *found;
-    }
 
     auto GraphStoreContrib::votes_of_entry_(std::int64_t entry)
         -> std::vector<SymId>

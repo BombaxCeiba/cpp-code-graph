@@ -27,36 +27,15 @@ export namespace cg::analysis
             using WalkerBase::WalkerBase;
 
             /**
-             * @brief 被调子式是否显式写了嵌套名限定符
-             *        （ns:: / Base:: / ::）。
+             * @brief 被调子式是否显式写了嵌套名限定符（ns:: / Base:: / ::）。
              *
-             * @internal 双判据并集，与被调 extent 词法化找 "::" 的 token
-             * 判据在标准样本集上逐位等价：引用名范围差覆盖成员限定
-             * （p->Base::f() / Base::f()）、全局限定（::fn）与命名空间
-             * 限定；被调子式 direct children 的 NamespaceRef 覆盖依赖
-             * 重载集（范围差对该形态失效）。TypeRef/TemplateRef 不计入
-             * 子游标判据：显式模板实参对任意类型实参都产出 TypeRef
-             * （take<PlainT>(x) 无限定却带 TypeRef），计入即误报；带
-             * 命名空间的模板实参（take<ns::T>(x)）由 NamespaceRef 命中，
-             * 与 token 判据同值。token 判据的两类既有漏报——宏展开错位
-             * 被 token 卫生闸拒绝、接收者带括号形态（(&d)->Base::f()）
-             * 的首个 '(' 提前截断——都被本判据从 AST 结构读出真值。
+             * @internal 转发到 cg::clang::is_qualified_callee，保证分析层与
+             *           抽取层共用唯一实现。
              */
             [[nodiscard]]
             static auto qualified_callee(const CXCursor& callee) -> bool
             {
-                if (cg::clang::reference_name_includes_qualifier(callee))
-                {
-                    return true;
-                }
-                for (const CXCursor& kid : direct_children(callee))
-                {
-                    if (cg::clang::kind(kid) == CXCursor_NamespaceRef)
-                    {
-                        return true;
-                    }
-                }
-                return false;
+                return cg::clang::is_qualified_callee(callee);
             }
 
             /** @brief derived 的基类闭包中是否包含 base（记录 key 相等）。 */

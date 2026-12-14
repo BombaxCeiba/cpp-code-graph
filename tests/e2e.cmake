@@ -80,8 +80,9 @@ expect_out("indexing 3 TUs" "index fresh")
 expect_out("fresh: 3" "index fresh")
 expect_out("failed: 0" "index fresh")
 expect_out("symbols: 35" "index fresh")
-expect_out("edges: 28" "index fresh")
+expect_out("edges: 27" "index fresh")
 expect_out("unresolved edges dropped: 0" "index fresh")
+expect_out("unresolved calls recorded: 1" "index fresh")
 
 ccg_run(index "${fixture}" -o "${work}" --config main)
 expect_rc(0 "index incremental")
@@ -127,7 +128,7 @@ ccg_run(index "${work}/copy" -o "${work}" --config copy-jobs --jobs 2)
 expect_rc(0 "index jobs pool")
 expect_out("fresh: 3" "index jobs pool")
 expect_out("symbols: 35" "index jobs pool")
-expect_out("edges: 28" "index jobs pool")
+expect_out("edges: 27" "index jobs pool")
 file(APPEND "${work}/copy/circle.cpp" "\n// e2e touch comment\n")
 ccg_run(index "${work}/copy" -o "${work}" --config copy)
 expect_rc(0 "index touched")
@@ -2374,10 +2375,10 @@ expect_err("drain finished: 1 round" "lease7 drain result line")
 # 主轮把改过的 canvas.cpp 解析了一次，排空轮被点名又解析一次：stale 按
 # 解析次数计 2；circle.cpp 与 main.cpp 两轮都没碰，skipped 仍是 2（追轮
 # 重解析的是主轮解析过的条目，不是跳过的条目）；延迟批撤掉了 canvas.cpp
-# 站点上的派发边，边数 28->27；滞后标注行必须出现。
+# 站点上的派发边，边数 27->26；滞后标注行必须出现。
 expect_out("stale: 2" "lease7 drain work reaches the summary")
 expect_out("skipped: 2" "lease7 skipped counts only never-parsed entries")
-expect_out("edges: 27" "lease7 summary shows the post-drain library")
+expect_out("edges: 26" "lease7 summary shows the post-drain library")
 expect_out("dispatch analysis deferred:" "lease7 deferred dispatch disclosed")
 # 顶替活声明的接管留 steal 审计行（与偷取同事务提交）。放在 index 的
 # stderr 断言之后：ccg_run 会覆写 out/err，先取用先断言。
@@ -2769,6 +2770,90 @@ expect_rc(0 "lease8b stats after yielding")
 ccg_run(query dg_drain8b -o "${work}" --config lease8b)
 expect_rc(0 "lease8b query second-writer symbol")
 expect_out("dg_drain8b" "lease8b query second-writer symbol")
+
+# ---------------------------------------- 模板查询与未解析调用展示 -----
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/fixtures/template_query/" DESTINATION "${work}/tq")
+ccg_run(index "${work}/tq" -o "${work}" --config tq)
+expect_rc(0 "index template_query fixture")
+
+ccg_run(callees tq::blend -o "${work}" --config tq)
+expect_rc(0 "callees template union")
+expect_out("note: template" "callees template union")
+expect_out("3 instantiations:" "callees template union")
+expect_out("tq::blend<int>" "callees template union")
+expect_out("tq::blend<double>" "callees template union")
+expect_out("union shown, query a specific one as callees(tq::blend<double>)" "callees template union")
+expect_out("4 callees total (truncated: no)" "callees template union")
+
+ccg_run(callees --json tq::blend -o "${work}" --config tq)
+expect_rc(0 "callees template union json")
+expect_out("\"template\"" "callees template union json")
+expect_out("\"instantiationCount\":3" "callees template union json")
+expect_out("\"union\":true" "callees template union json")
+
+ccg_run(callees "tq::blend< int >" -o "${work}" --config tq)
+expect_rc(0 "callees template specific instance")
+expect_out("note: template instantiation" "callees template specific instance")
+expect_out("tq::blend<int>" "callees template specific instance")
+expect_out("2 callees total (truncated: no)" "callees template specific instance")
+expect_out("tq::shared_helper" "callees template specific instance")
+
+ccg_run(callees "tq::blend<char>" -o "${work}" --config tq)
+expect_rc(1 "callees template missing instance lists known")
+expect_err("no instantiation matching" "callees template missing instance lists known")
+expect_err("tq::blend<int>" "callees template missing instance lists known")
+expect_err("tq::blend<double>" "callees template missing instance lists known")
+
+ccg_run(callers tq::blend -o "${work}" --config tq)
+expect_rc(0 "callers template union with inst annotations")
+expect_out("note: template" "callers template union with inst annotations")
+expect_out("3 instantiations:" "callers template union with inst annotations")
+expect_out("[inst: tq::blend<int>]" "callers template union with inst annotations")
+expect_out("[inst: tq::blend<double>]" "callers template union with inst annotations")
+expect_absent("unresolved calls" "callers template union with inst annotations")
+
+ccg_run(callers "tq::blend<int>" -o "${work}" --config tq)
+expect_rc(0 "callers template specific instance")
+expect_out("tq::caller_int" "callers template specific instance")
+expect_out("tq::caller_both" "callers template specific instance")
+expect_absent("tq::caller_double" "callers template specific instance")
+expect_absent("tq::caller_wrap" "callers template specific instance")
+
+ccg_run(callees "tq::Plain::tmpl_member<int>" -o "${work}" --config tq)
+expect_rc(0 "callees member function template specific instance")
+expect_out("note: template instantiation" "callees member function template specific instance")
+expect_out("tq::Plain::tmpl_member<int>" "callees member function template specific instance")
+expect_out("1 callees total (truncated: no)" "callees member function template specific instance")
+expect_out("tq::pick" "callees member function template specific instance")
+
+ccg_run(callers "tq::Plain::tmpl_member<double>" -o "${work}" --config tq)
+expect_rc(0 "callers member function template specific instance")
+expect_out("tq::caller_member_double" "callers member function template specific instance")
+expect_absent("tq::caller_member_int" "callers member function template specific instance")
+
+ccg_run(callees tq::never_used -o "${work}" --config tq)
+expect_rc(0 "callees uninstantiated template exits 0")
+expect_out("note: template" "callees uninstantiated template exits 0")
+expect_out("no instantiations found in this index; dependent calls cannot be resolved to symbols" "callees uninstantiated template exits 0")
+expect_out("0 callees total (truncated: no)" "callees uninstantiated template exits 0")
+expect_out("unresolved calls (not linked to any symbol):" "callees uninstantiated template exits 0")
+expect_out("[dependent, uninstantiated]" "callees uninstantiated template exits 0")
+
+ccg_run(callees tq::only_unresolved_fn -o "${work}" --config tq)
+expect_rc(0 "callees only unresolved calls exits 0")
+expect_out("0 callees total (truncated: no)" "callees only unresolved calls exits 0")
+expect_out("ext::unindexed_sink" "callees only unresolved calls exits 0")
+expect_out("[target not indexed]" "callees only unresolved calls exits 0")
+
+ccg_run(callees --json tq::only_unresolved_fn -o "${work}" --config tq)
+expect_rc(0 "callees only unresolved calls json exits 0")
+expect_out("\"unresolvedCalls\"" "callees only unresolved calls json exits 0")
+expect_out("\"calleeText\":\"ext::unindexed_sink\"" "callees only unresolved calls json exits 0")
+expect_out("\"reason\":\"target_not_indexed\"" "callees only unresolved calls json exits 0")
+
+ccg_run(context --json tq::only_unresolved_fn -o "${work}" --config tq)
+expect_rc(0 "context json carries unresolvedCalls")
+expect_out("\"unresolvedCalls\"" "context json carries unresolvedCalls")
 
 # 用法错误。
 ccg_run_in("${hook_proj}" hook bogus)

@@ -5,6 +5,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     clang.capi.model.ixx
     clang.capi.cursor.ixx
     clang.capi.type.ixx
+    clang.capi.instwalk.ixx
     clang.capi.ixx
     clang.driver.ixx
     clang.tu.lex.ixx

@@ -5,7 +5,7 @@ module;
  * @module cg.clang.capi.model
  *
  * @brief 门面类型域：位置/范围/诊断/未保存文件/Tu 翻译单元/Index
- * 索引，及诊断构造与子游标访问器。引擎给出的字符串由 cg.clang.capi.api
+ * 索引，及诊断构造。引擎给出的字符串由 cg.clang.capi.api
  * 的 Str 持有（装载路径要用它，所以它住在分发表所在的单元）。
  */
 export module cg.clang.capi.model;
@@ -254,23 +254,6 @@ export namespace cg::clang
                 }
             }
             return diag;
-        }
-
-        struct VisitCtx
-        {
-            const std::function<bool(const CXCursor&)>* fn = nullptr;
-        };
-
-        /**
-         * @brief clang_visitChildren 的回调蹦床。
-         *
-         * @internal fn 返回 true：继续下探；false：修剪该子树、保留兄弟。
-         */
-        auto visitor(CXCursor cursor, CXCursor /*parent*/, CXClientData data)
-            -> CXChildVisitResult
-        {
-            const auto& fn = *static_cast<VisitCtx*>(data)->fn;
-            return fn(cursor) ? CXChildVisit_Recurse : CXChildVisit_Continue;
         }
 
     } // namespace detail

@@ -77,6 +77,14 @@ namespace cg::db::store_detail
         auto upsert_edge(const EdgeWrite& w) -> EdgeId;
 
         /**
+         * @brief 幂等插入一条边：全键冲突时绝不累加已有行的出现次数，但按位或
+         *        合并属性位域（模板证据非重写文件定点同步的新增半边使用）。
+         *
+         * @param w 待写入的边记录。
+         */
+        void insert_edge_if_absent(const EdgeWrite& w);
+
+        /**
          * @brief 对 (file, target, line) 幂等；无出现计数器。
          */
         void upsert_include(const IncludeWrite& w);
@@ -136,6 +144,36 @@ namespace cg::db::store_detail
         [[nodiscard]]
         auto edges_of_raw(SymId id, bool outgoing, EdgeType type)
             -> std::vector<EdgeRow>;
+
+    protected:
+        /** @brief
+         * 按五元组唯一键查边编号与属性位域（供冲突合并与定向更新共用）。 */
+        [[nodiscard]]
+        auto find_edge_by_key_(
+            SymId    src,
+            SymId    dst,
+            EdgeType type,
+            FileId   site_file,
+            int site_line) -> std::optional<std::pair<EdgeId, std::int64_t>>;
+
+        /** @brief 按边编号累加出现次数并写回属性位域（delta 为 0
+         * 时仅更新属性位）。 */
+        void update_edge_occ_and_attrs_(
+            EdgeId       edge_id,
+            std::int64_t occ_delta,
+            std::int64_t attrs);
+
+        /**
+         * @brief 边写入与冲突合并的共享实现。
+         *
+         * @param w                      待写入的边记录。
+         * @param accumulate_occurrences
+         *        为真时全键冲突累加出现次数并合并属性位域；为假时仅在属性位域
+         *        需要扩展时回写且不累加出现次数。
+         * @return 写入或命中的边编号（仅在免累加且无新属性位短路时返回 0）。
+         */
+        auto upsert_edge_impl_(const EdgeWrite& w, bool accumulate_occurrences)
+            -> EdgeId;
     };
 
     namespace
@@ -255,7 +293,45 @@ namespace cg::db::store_detail
         return out;
     }
 
-    auto GraphStoreSymbols::upsert_edge(const EdgeWrite& w) -> EdgeId
+    auto GraphStoreSymbols::find_edge_by_key_(
+        SymId    src,
+        SymId    dst,
+        EdgeType type,
+        FileId   site_file,
+        int      site_line) -> std::optional<std::pair<EdgeId, std::int64_t>>
+    {
+        auto& sel = std::get<EDGE_BY_KEY>(*impl_->st_);
+        sel.parameters.srcId = src;
+        sel.parameters.dstId = dst;
+        sel.parameters.typeId = to_id(type);
+        sel.parameters.siteFileId = site_file;
+        sel.parameters.siteLine = site_line;
+        std::optional<std::pair<EdgeId, std::int64_t>> existing;
+        auto                                           rows = impl_->run(sel);
+        for (const auto& row : rows)
+        {
+            existing = {
+                static_cast<EdgeId>(row.edgeId),
+                static_cast<std::int64_t>(row.attrs)};
+        }
+        return existing;
+    }
+
+    void GraphStoreSymbols::update_edge_occ_and_attrs_(
+        EdgeId       edge_id,
+        std::int64_t occ_delta,
+        std::int64_t attrs)
+    {
+        auto& bump = std::get<EDGE_BUMP>(*impl_->st_);
+        bump.parameters.occurrences = occ_delta;
+        bump.parameters.attrs = attrs;
+        bump.parameters.edgeId = edge_id;
+        impl_->run(bump);
+    }
+
+    auto GraphStoreSymbols::upsert_edge_impl_(
+        const EdgeWrite& w,
+        bool             accumulate_occurrences) -> EdgeId
     {
         auto& ins = std::get<EDGE_INSERT>(*impl_->st_);
         ins.parameters.srcId = w.src;
@@ -271,31 +347,43 @@ namespace cg::db::store_detail
         {
             return static_cast<EdgeId>(result.last_insert_id);
         }
-
-        auto& sel = std::get<EDGE_BY_KEY>(*impl_->st_);
-        sel.parameters.srcId = w.src;
-        sel.parameters.dstId = w.dst;
-        sel.parameters.typeId = to_id(w.type);
-        sel.parameters.siteFileId = w.site_file;
-        sel.parameters.siteLine = w.site_line;
-        std::optional<EdgeId> existing;
+        if (!accumulate_occurrences && w.attrs == 0)
         {
-            auto rows = impl_->run(sel);
-            for (const auto& row : rows)
-            {
-                existing = static_cast<EdgeId>(row.edgeId);
-            }
+            return 0;
         }
+
+        const auto existing =
+            find_edge_by_key_(w.src, w.dst, w.type, w.site_file, w.site_line);
         if (!existing.has_value())
         {
             throw std::runtime_error(
                 "cg.db: edge row disappeared between upsert and select");
         }
-        auto& bump = std::get<EDGE_BUMP>(*impl_->st_);
-        bump.parameters.occurrences = w.occurrences;
-        bump.parameters.edgeId = *existing;
-        impl_->run(bump);
-        return *existing;
+        const std::int64_t merged_attrs =
+            static_cast<std::int64_t>(merge_edge_attrs(
+                w.type,
+                static_cast<std::uint32_t>(existing->second),
+                w.attrs));
+        const std::int64_t occ_delta =
+            accumulate_occurrences ? w.occurrences : 0;
+        if (occ_delta != 0 || merged_attrs != existing->second)
+        {
+            update_edge_occ_and_attrs_(
+                existing->first,
+                occ_delta,
+                merged_attrs);
+        }
+        return existing->first;
+    }
+
+    auto GraphStoreSymbols::upsert_edge(const EdgeWrite& w) -> EdgeId
+    {
+        return upsert_edge_impl_(w, true);
+    }
+
+    void GraphStoreSymbols::insert_edge_if_absent(const EdgeWrite& w)
+    {
+        static_cast<void>(upsert_edge_impl_(w, false));
     }
 
     void GraphStoreSymbols::upsert_include(const IncludeWrite& w)

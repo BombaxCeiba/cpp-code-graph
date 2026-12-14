@@ -377,7 +377,13 @@ namespace
         "                     upper bound)\n"
         "  --dispatch-fallback  also show 0.0 family marker edges as\n"
         "                     family estimates (does not change which\n"
-        "                     symbols are considered)\n";
+        "                     symbols are considered)\n"
+        "\n"
+        "  Templates accept both `Name` (union of all instantiations,\n"
+        "  with a first-line note) and `Name<Args>` (a specific\n"
+        "  instantiation; token-normalized). Unresolved calls inside\n"
+        "  the symbol body appear in a separate section after outgoing\n"
+        "  edges (`unresolvedCalls` in --json).\n";
 
     /** @brief `ccg members` 的用法文本。 */
     constexpr std::string_view MEMBERS_USAGE_TEXT =
@@ -419,7 +425,12 @@ namespace
         "  inference or a 0.0 marker is not evidence: the result stays\n"
         "  a family estimate, marked [dispatch unknown · family\n"
         "  estimate] (dynamic type unproven; estimated from the whole\n"
-        "  override family, may include non-target implementations).\n";
+        "  override family, may include non-target implementations).\n"
+        "\n"
+        "  Templates accept both `Name` (all callers, each annotated\n"
+        "  with the instantiation(s) called and a first-line template\n"
+        "  note) and `Name<Args>` (only callers of that instantiation;\n"
+        "  token-normalized, lists known instantiations on mismatch).\n";
 
     /** @brief `ccg callees` 的用法文本。 */
     constexpr std::string_view CALLEES_USAGE_TEXT =
@@ -440,7 +451,15 @@ namespace
         "  --no-dispatch      pure static view (the conservative upper\n"
         "                     bound; byte-identical to the old default)\n"
         "  --dispatch-fallback  also show 0.0 family marker edges as\n"
-        "                     family estimates\n";
+        "                     family estimates\n"
+        "\n"
+        "  Templates accept both `Name` (union of all instantiations,\n"
+        "  untruncated by default, with a first-line note listing known\n"
+        "  instantiations and any budget-skipped ones) and `Name<Args>`\n"
+        "  (only that instantiation; token-normalized). Unresolved\n"
+        "  calls appear in a separate section after resolved callees\n"
+        "  (`unresolvedCalls` in --json); symbols with only unresolved\n"
+        "  calls return exit 0.\n";
 
     /** @brief `ccg impact` 的用法文本。 */
     constexpr std::string_view IMPACT_USAGE_TEXT =

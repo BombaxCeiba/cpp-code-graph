@@ -44,9 +44,46 @@ export namespace cg::extract
                 {
                     out.edges.push_back(e);
                 }
+                for (const UnresolvedCallRec& u : p.unresolved_calls)
+                {
+                    static_cast<void>(register_dependent_site(
+                        u.src_key,
+                        u.callee_text,
+                        u.site_file,
+                        u.site_line,
+                        u.site_col,
+                        u.reason));
+                    out.unresolved_calls.push_back(u);
+                }
                 for (const IncludeRec& i : p.includes)
                 {
                     out.includes.push_back(i);
+                }
+                for (const InstCallEvidence& ev : p.inst_evidence)
+                {
+                    out.inst_evidence.push_back(ev);
+                    out.inst_evidence_regions.push_back(p.file);
+                }
+                // 回放分区里的实例函数体不再走查，只登记见过；它们不占预算，
+                // 主文件里新发现的实例不会因为头文件里回放的实例而被截断。
+                for (const InstSeenRec& seen : p.inst_seen)
+                {
+                    if (!replayed_inst_usrs_.insert(seen.inst_usr).second)
+                    {
+                        continue;
+                    }
+                    ++out.inst_bodies_seen;
+                    if (seen.truncated)
+                    {
+                        ++out.inst_bodies_truncated;
+                    }
+                    out.inst_seen.push_back(seen);
+                    out.inst_seen_regions.push_back(p.file);
+                }
+                for (const InstCallSiteRec& cs : p.inst_call_sites)
+                {
+                    out.inst_call_sites.push_back(cs);
+                    out.inst_call_sites_regions.push_back(p.file);
                 }
                 out.external_dropped += p.external_dropped;
                 out.operator_dropped += p.operator_dropped;
@@ -159,62 +196,100 @@ export namespace cg::extract
              */
             void call_of(const CXCursor& c, const Ctx& ctx);
 
-            /** @brief token 是否是标识符形态（字母、下划线或波浪号开头）。 */
-            [[nodiscard]]
-            static auto is_identifier(std::string_view tok) -> bool
-            {
-                if (tok.empty())
-                {
-                    return false;
-                }
-                const char first = tok[0];
-                return (first >= 'a' && first <= 'z')
-                       || (first >= 'A' && first <= 'Z') || first == '_'
-                       || first == '~';
-            }
-
             /**
-             * @brief 从游标的 token 拼写里取名字：last 为假时第一个标识符获胜
-             *        （普通引用），为真时最后一个标识符获胜（成员表达式）。
-             */
-            static auto token_name(const CXCursor& ref, bool last)
-                -> std::string
-            {
-                std::string found;
-                for (const std::string& tok : cg::clang::token_spellings(ref))
-                {
-                    if (is_identifier(tok))
-                    {
-                        found = tok;
-                        if (!last)
-                        {
-                            break; // 第一个标识符获胜
-                        }
-                    }
-                }
-                return found; // `last` 时最后一个标识符获胜
-            }
-
-            /**
-             * @brief clang 无法解析 callee 的调用——模板模式体内的类型依赖
-             *        调用（对模板类型的 value 做 "return unwrap(value);"）。
+             * @brief 引擎无法解析目标的调用点——模板体与泛型匿名函数里的依赖
+             *        调用，或宏展开调用。
              *
-             * @internal
-             * libclang 的 referenced() 在那里为 null；调用自身的拼写仍点名
-             * callee，由解析器的层级（最可能是裸名）判定是否有项目符号匹配。
-             * 名字推导的主规则：callee 是调用第一个 "(" 之前的最后一个标识符，
-             * 向前跳过一整组 "`<...>`" 模板实参（"drift`<double>`(...)" 取
-             * "drift" 而非 "double"）。这覆盖 libclang 不暴露的 callee 表达式
-             * （接收者是唯一直接子游标的依赖成员调用：否则 "self.decay()"
-             * 会命名成 "self"）。回退规则：第一个引用形态的直接子游标（clang
-             * 把 callee 表达式放在实参之前）。成员表达式先携带接收者
-             * （"self.blend"——成员是最后一个标识符 token）；普通引用只携带
-             * 名字（"unwrap"——第一个 token）。更晚的子游标是实参：绝不让他们
-             * 命名 callee。模板内的转型表达式以 CALL_EXPR 形态出现、token 推导
-             * 的名字是转型关键字（"static_cast`<T>`(x)"——参考语料实测 1 万+）。
-             * 它们不是 callee。
+             * @internal 直接从文件缓冲读取被调表达式的源码文字（零分词），过滤
+             *           非
+             * CallExpr（如依赖成员字段访问）、运算符调用与显式转型；
+             *           登记依赖站点供模板实例体走查对位，同时发出
+             *           UnresolvedCallRec，不再为依赖调用构造按名猜测的
+             * EdgeRec。
              */
             void dependent_call_of(const CXCursor& c, const Ctx& ctx);
+
+            /** @brief 归约并过项目根检查后的可调用目标信息。 */
+            struct ResolvedCalleeTarget
+            {
+                CXCursor    effective{};
+                CXCursor    primary_def{};
+                std::string primary_file;
+                bool        is_instance = false;
+            };
+
+            /** @brief 游标种类是否属于调用边关注的被调函数或方法声明。 */
+            [[nodiscard]]
+            static auto is_callable_ref_kind(CXCursorKind k) -> bool
+            {
+                return k == CXCursor_CXXMethod || k == CXCursor_FunctionDecl
+                       || k == CXCursor_FunctionTemplate;
+            }
+
+            /**
+             * @brief 将被调游标沿特化链折回主模板、取主模板定义并做项目根检查。
+             *
+             * @param raw_ref 调用表达式引用的原始声明游标。
+             * @return 落在项目根内时返回归约后的目标信息；界外返回空。
+             */
+            [[nodiscard]]
+            auto resolve_project_callee_target(const CXCursor& raw_ref)
+                -> std::optional<ResolvedCalleeTarget>
+            {
+                const CXCursor primary =
+                    cg::clang::primary_template_of(raw_ref);
+                const bool is_instance =
+                    !cg::clang::equal_cursors(primary, raw_ref);
+                CXCursor pdef = primary;
+                if (is_instance)
+                {
+                    const CXCursor def = cg::clang::definition_of(primary);
+                    if (!cg::clang::is_null(def))
+                    {
+                        pdef = def;
+                    }
+                }
+                const std::string pfile = norm(cg::clang::location(pdef));
+                if (!under_roots(pfile, opt))
+                {
+                    return std::nullopt;
+                }
+                return ResolvedCalleeTarget{
+                    .effective = is_instance ? primary : raw_ref,
+                    .primary_def = pdef,
+                    .primary_file = pfile,
+                    .is_instance = is_instance};
+            }
+
+            /** @brief 记录一条调用者调用项目模板实例的使用点。 */
+            void record_template_instance_call(
+                std::string_view caller_key,
+                std::string_view primary_key,
+                std::string_view inst_display,
+                std::string_view inst_usr,
+                std::string_view site_file,
+                int              site_line,
+                int              site_col,
+                std::string_view origin_region);
+
+            /**
+             * @brief 处理共享走查器在实例函数体内发现的单条调用表达式：记录下层
+             *        实例调用点，并把对得上主模板依赖站点的调用直接产出为证据。
+             */
+            void record_instance_body_call(
+                const cg::clang::WalkedInstance&   inst,
+                std::string_view                   primary_key,
+                std::string_view                   inst_display,
+                std::string_view                   origin_region,
+                const cg::clang::InstanceBodyCall& body_call);
+
+            /**
+             * @brief 主走查结束后调用共享模板实例走查器，严格两阶段广度优先走查
+             *        本翻译单元内全部项目模板实例体并产出证据与见到实例记录。
+             *
+             * @param tu_root 翻译单元根游标。
+             */
+            void walk_template_instances(const CXCursor& tu_root);
 
             /**
              * @brief include 指令游标 -> IncludeRec。
@@ -512,38 +587,29 @@ export namespace cg::extract
                 return;
             }
             const CXCursorKind ref_kind = cg::clang::kind(ref);
-            if (ref_kind != CXCursor_CXXMethod
-                && ref_kind != CXCursor_FunctionDecl
-                && ref_kind != CXCursor_FunctionTemplate)
+            if (!is_callable_ref_kind(ref_kind))
             {
                 return; // 字段、构造函数、值：不是调用边
             }
 
             const std::string name = cg::clang::spelling(ref);
-            if (name.starts_with("operator"))
+            if (cg::clang::is_ignored_callee_name(name))
             {
                 note_drop(cg::clang::location(c), true);
                 return;
             }
-            for (const std::string_view prefix : {"_M_", "__", "_X"})
-            {
-                if (name.starts_with(prefix))
-                {
-                    note_drop(cg::clang::location(c), true);
-                    return;
-                }
-            }
 
-            if (!under_roots(norm(cg::clang::location(ref)), opt))
+            const CXCursor raw_ref = ref;
+            const auto     target = resolve_project_callee_target(raw_ref);
+            if (!target.has_value())
             {
                 note_drop(cg::clang::location(c), false);
                 return;
             }
 
-            const CXCursor primary = cg::clang::specialized_template(ref);
-            if (!cg::clang::is_null(primary))
+            if (target->is_instance)
             {
-                ref = primary;
+                ref = target->effective;
             }
 
             if (ctx.fn_key.empty())
@@ -553,31 +619,26 @@ export namespace cg::extract
 
             const cg::clang::SourceLocation site = cg::clang::location(c);
             const std::string site_file = norm(site); // 下方用到两次
-            CalleeMeta        meta = callee_meta(ref);
-            // 重载归属：任一实参 canonical 含 type-parameter（依赖）时
-            // 置 arg_dep——同名"非模板+模板"并存时解析侧选模板版。
+            if (target->is_instance && cg::clang::kind(c) == CXCursor_CallExpr)
             {
-                std::vector<CXCursor> arg_kids;
-                cg::clang::children(
-                    c,
-                    [&](const CXCursor& ch)
-                    {
-                        arg_kids.push_back(ch);
-                        return false;
-                    });
-                // 首子是被调用表达式，实参从下标 1 起（fill_arg_records
-                // 的 i=1 起步口径）。
-                for (std::size_t ai = 1; ai < arg_kids.size(); ++ai)
+                // 只记录带函数体定义的实例调用点，保证 template_inst_calls 与
+                // template_seen_instances 同口径，不落无定义幽灵实例。
+                if (const auto inst = cg::clang::template_instance_of(c))
                 {
-                    const std::string cs =
-                        cg::clang::canonical_type_spelling(arg_kids[ai]);
-                    if (cs.find("type-parameter-") != std::string::npos)
-                    {
-                        meta.arg_dep = true;
-                        break;
-                    }
+                    record_template_instance_call(
+                        ctx.fn_key,
+                        function_unique_key(
+                            target->primary_def,
+                            target->primary_file),
+                        instance_display_of(inst->decl, inst->inst_usr),
+                        inst->inst_usr,
+                        site_file,
+                        static_cast<int>(site.line),
+                        static_cast<int>(site.column),
+                        cur_region_);
                 }
             }
+            CalleeMeta        meta = callee_meta(ref);
             const std::string site_key = std::format(
                 "{}|{}|{}|{}|{}|{}",
                 ctx.fn_key,
@@ -596,6 +657,7 @@ export namespace cg::extract
                 e.kind = EdgeKind::Calls;
                 e.site_file = site_file;
                 e.site_line = static_cast<int>(site.line);
+                e.site_col = static_cast<int>(site.column);
                 if (cg::clang::kind(ref) == CXCursor_CXXMethod)
                 {
                     e.attrs |= edge_attrs::dispatch_member;
@@ -617,7 +679,7 @@ export namespace cg::extract
 
         void WalkerEmit::dependent_call_of(const CXCursor& c, const Ctx& ctx)
         {
-            if (ctx.fn_key.empty())
+            if (cg::clang::kind(c) != CXCursor_CallExpr || ctx.fn_key.empty())
             {
                 return;
             }
@@ -627,156 +689,216 @@ export namespace cg::extract
             {
                 return;
             }
-            std::string name = cg::clang::spelling(c);
-            if (name.empty())
-            {
-                const std::vector<std::string> toks =
-                    cg::clang::token_spellings(c);
-                std::size_t paren = toks.size();
-                for (std::size_t i = 0; i < toks.size(); ++i)
-                {
-                    if (toks[i] == "(")
-                    {
-                        paren = i;
-                        break;
-                    }
-                }
-                if (paren > 0)
-                {
-                    std::ptrdiff_t i = static_cast<std::ptrdiff_t>(paren) - 1;
-                    bool           ok = true;
-                    if (i >= 0 && toks[i] == ">")
-                    {
-                        int depth = 0;
-                        while (i >= 0)
-                        {
-                            if (toks[i] == ">")
-                            {
-                                ++depth;
-                            }
-                            else if (toks[i] == "<")
-                            {
-                                --depth;
-                                if (depth == 0)
-                                {
-                                    break;
-                                }
-                            }
-                            --i;
-                        }
-                        if (i < 0 || depth != 0)
-                        {
-                            ok = false; // 不配对：不是模板实参
-                        }
-                        else
-                        {
-                            --i;
-                        }
-                    }
-                    if (ok && i >= 0 && is_identifier(toks[i]))
-                    {
-                        name = toks[i];
-                    }
-                }
-            }
-            if (name.empty())
-            {
-                cg::clang::children(
-                    c,
-                    [&](const CXCursor& ch)
-                    {
-                        if (!name.empty())
-                        {
-                            return false;
-                        }
-                        const CXCursorKind ck = cg::clang::kind(ch);
-                        const bool member_like = ck == CXCursor_MemberRefExpr
-                                                 || ck == CXCursor_TemplateRef;
-                        const bool value_like = ck == CXCursor_OverloadedDeclRef
-                                                || ck == CXCursor_DeclRefExpr;
-                        if (!member_like && !value_like)
-                        {
-                            return false;
-                        }
-                        std::string candidate = cg::clang::spelling(ch);
-                        if (candidate.empty())
-                        {
-                            candidate = cg::clang::display_name(ch);
-                        }
-                        if (candidate.empty())
-                        {
-                            candidate = token_name(ch, member_like);
-                        }
-                        if (!candidate.empty())
-                        {
-                            name = std::move(candidate);
-                        }
-                        return false; // 仅直接子游标
-                    });
-            }
-            if (name.empty())
-            {
-                return;
-            }
-            const char first = name[0];
-            const bool identifier_like = (first >= 'a' && first <= 'z')
-                                         || (first >= 'A' && first <= 'Z')
-                                         || first == '_' || first == '~';
-            if (!identifier_like)
-            {
-                return; // 编译器合成的拼写是噪声
-            }
-            if (name.starts_with("operator"))
+            if (cg::clang::is_operator_spelling(cg::clang::spelling(c)))
             {
                 note_drop(site_file, true);
                 return;
             }
-            if (name == "static_cast" || name == "dynamic_cast"
-                || name == "const_cast" || name == "reinterpret_cast")
+            const std::optional<cg::clang::CalleeExprText> expr =
+                cg::clang::callee_expr_text(c);
+            if (!expr.has_value() || expr->text.empty())
             {
                 return;
             }
-            const std::string site_key = std::format(
-                "{}|{}|{}|{}",
-                ctx.fn_key,
-                name,
-                site_file,
-                site.line);
-            if (!dependent_sites_seen.insert(site_key).second)
+            const UnresolvedCallReason reason =
+                expr->from_macro
+                    ? UnresolvedCallReason::MacroOrUnrecognized
+                    : (ctx.in_generic_lambda
+                           ? UnresolvedCallReason::GenericLambda
+                           : (ctx.in_template
+                                  ? UnresolvedCallReason::
+                                        DependentUninstantiated
+                                  : UnresolvedCallReason::MacroOrUnrecognized));
+            const int site_line = static_cast<int>(site.line);
+            const int site_col = static_cast<int>(site.column);
+            if (!register_dependent_site(
+                    ctx.fn_key,
+                    expr->text,
+                    site_file,
+                    site_line,
+                    site_col,
+                    reason))
             {
                 return;
             }
-            EdgeRec e;
-            e.src_key = ctx.fn_key;
-            e.dst.meta.name = name;
-            e.dst.meta.kind = SymKind::Function;
-            // 重载归属：模板上下文的依赖调用，实参几乎必为依赖类型
-            // （本函数的进入条件即 referenced 为 null 的模板体调用）——
-            // arg_dep 置位后，解析侧在同名"非模板+模板"并存时选模板版。
+            out.unresolved_calls.push_back(
+                UnresolvedCallRec{
+                    .src_key = ctx.fn_key,
+                    .site_file = site_file,
+                    .site_line = site_line,
+                    .site_col = site_col,
+                    .callee_text = expr->text,
+                    .reason = reason});
+        }
+
+        void WalkerEmit::record_template_instance_call(
+            std::string_view caller_key,
+            std::string_view primary_key,
+            std::string_view inst_display,
+            std::string_view inst_usr,
+            std::string_view site_file,
+            int              site_line,
+            int              site_col,
+            std::string_view origin_region)
+        {
+            out.inst_call_sites.push_back(
+                InstCallSiteRec{
+                    .caller_key = std::string{caller_key},
+                    .primary_key = std::string{primary_key},
+                    .site_file = std::string{site_file},
+                    .site_line = site_line,
+                    .site_col = site_col,
+                    .inst_display = std::string{inst_display},
+                    .inst_usr = std::string{inst_usr}});
+            if (bridge_ != nullptr)
             {
-                std::vector<CXCursor> arg_kids;
-                cg::clang::children(
-                    c,
-                    [&](const CXCursor& ch)
-                    {
-                        arg_kids.push_back(ch);
-                        return false;
-                    });
-                for (std::size_t ai = 1; ai < arg_kids.size(); ++ai)
+                out.inst_call_sites_regions.emplace_back(origin_region);
+            }
+        }
+
+        void WalkerEmit::record_instance_body_call(
+            const cg::clang::WalkedInstance&   inst,
+            std::string_view                   primary_key,
+            std::string_view                   inst_display,
+            std::string_view                   origin_region,
+            const cg::clang::InstanceBodyCall& body_call)
+        {
+            const CXCursor tgt = cg::clang::referenced(body_call.call);
+            if (cg::clang::is_null(tgt))
+            {
+                return;
+            }
+            const CXCursorKind tk = cg::clang::kind(tgt);
+            if (!is_callable_ref_kind(tk)
+                || cg::clang::is_ignored_callee_name(cg::clang::spelling(tgt)))
+            {
+                return;
+            }
+            const auto target = resolve_project_callee_target(tgt);
+            if (!target.has_value())
+            {
+                return;
+            }
+            const cg::clang::SourceLocation site =
+                cg::clang::location(body_call.call);
+            const std::string site_file = norm(site);
+            const int         site_line = static_cast<int>(site.line);
+            const int         site_col = static_cast<int>(site.column);
+            if (body_call.nested_inst.has_value())
+            {
+                const auto& nested = *body_call.nested_inst;
+                record_template_instance_call(
+                    primary_key,
+                    function_unique_key(
+                        target->primary_def,
+                        target->primary_file),
+                    instance_display_of(nested.decl, nested.inst_usr),
+                    nested.inst_usr,
+                    site_file,
+                    site_line,
+                    site_col,
+                    origin_region);
+            }
+            const auto dep_it = dependent_call_sites_.find(
+                dependent_site_id(primary_key, site_file, site_line, site_col));
+            if (dep_it == dependent_call_sites_.end())
+            {
+                return;
+            }
+            const bool is_virt =
+                tk == CXCursor_CXXMethod && cg::clang::is_virtual_method(tgt)
+                && !cg::clang::is_qualified_call(body_call.call);
+            std::string static_recv_key;
+            if (is_virt)
+            {
+                static_recv_key = record_key_of_decl(
+                    cg::clang::virtual_call_receiver_decl(
+                        body_call.call,
+                        inst.inst_def,
+                        tgt));
+            }
+            out.inst_evidence.push_back(
+                InstCallEvidence{
+                    .src_key = std::string{primary_key},
+                    .site_file = site_file,
+                    .site_line = site_line,
+                    .site_col = site_col,
+                    .dst_meta = callee_meta(target->effective),
+                    .is_virtual = is_virt,
+                    .inst_display = std::string{inst_display},
+                    .inst_usr = inst.inst_usr,
+                    .callee_text = dep_it->second.callee_text,
+                    .unresolved_reason = dep_it->second.reason,
+                    .static_receiver_key = std::move(static_recv_key)});
+            if (bridge_ != nullptr)
+            {
+                out.inst_evidence_regions.emplace_back(origin_region);
+            }
+        }
+
+        void WalkerEmit::walk_template_instances(const CXCursor& tu_root)
+        {
+            std::string cur_primary_key;
+            std::string cur_inst_display;
+            std::string cur_origin_region;
+            cg::clang::walk_template_instances(
+                tu_root,
+                replayed_inst_usrs_,
+                [&](std::string_view raw_file) -> bool
                 {
-                    const std::string cs =
-                        cg::clang::canonical_type_spelling(arg_kids[ai]);
-                    if (cs.find("type-parameter-") != std::string::npos)
+                    if (bridge_ != nullptr)
                     {
-                        e.dst.meta.arg_dep = true;
-                        break;
+                        if (const auto hit = file_skip_.find(raw_file);
+                            hit != file_skip_.end() && hit->second.state == 1)
+                        {
+                            return false;
+                        }
                     }
-                }
-            }
-            e.kind = EdgeKind::Calls;
-            e.site_file = site_file;
-            e.site_line = static_cast<int>(site.line);
-            out.edges.push_back(std::move(e));
+                    return under_roots(norm_raw(raw_file), opt);
+                },
+                [&](const CXCursor& primary_def) -> bool
+                {
+                    return under_roots(
+                        norm(cg::clang::location(primary_def)),
+                        opt);
+                },
+                [&](const cg::clang::WalkedInstance& inst)
+                {
+                    const std::string primary_file =
+                        norm(cg::clang::location(inst.primary_def));
+                    cur_primary_key =
+                        function_unique_key(inst.primary_def, primary_file);
+                    cur_inst_display =
+                        instance_display_of(inst.decl, inst.inst_usr);
+                    cur_origin_region = bridge_ != nullptr
+                                            ? norm_raw(inst.origin_file)
+                                            : std::string{};
+                    ++out.inst_bodies_seen;
+                    out.inst_seen.push_back(
+                        InstSeenRec{
+                            .primary_key = cur_primary_key,
+                            .inst_display = cur_inst_display,
+                            .inst_usr = inst.inst_usr,
+                            .truncated = inst.truncated});
+                    if (bridge_ != nullptr)
+                    {
+                        out.inst_seen_regions.push_back(cur_origin_region);
+                    }
+                    if (inst.truncated)
+                    {
+                        ++out.inst_bodies_truncated;
+                    }
+                },
+                [&](const cg::clang::WalkedInstance&   inst,
+                    const cg::clang::InstanceBodyCall& body_call)
+                {
+                    record_instance_body_call(
+                        inst,
+                        cur_primary_key,
+                        cur_inst_display,
+                        cur_origin_region,
+                        body_call);
+                });
         }
 
         void WalkerEmit::include_of(const CXCursor& c)

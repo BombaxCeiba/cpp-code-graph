@@ -422,8 +422,17 @@ indexing 660 TUs under E:/src/widget (db: .ccg/main/ccg.db, mode: incremental)
   symbols: 18411  edges: 50237 (calls 44891, extends 1523, overrides 1502, ...)
   includes: 15203  imports: 135
   unresolved edges dropped: 311
+  unresolved calls recorded: 12
+  template instantiations: 48 seen, 0 truncated (walk budget)
   elapsed: 41.3s   db size: 9.4 MB
 ```
+
+`unresolved calls recorded` reports the rows written into `unresolved_calls`
+(`unresolvedCalls` in `--json`). When any project template instantiation was
+encountered during the run, the summary also prints `template instantiations:
+<seen> seen, <truncated> truncated (walk budget)` (`templateInstantiations:
+{"seen": N, "truncated": K}` in `--json`; omitted when both counts are zero)
+so walk-budget truncation is surfaced directly in index summaries.
 
 `imports` counts the named-module import relations (schema v5): one row per
 `import <name>;` authored in a module TU that parsed with its build's BMI
@@ -1299,7 +1308,56 @@ three blind-spot booleans (`pointer_calls_invisible`,
 a zero on the callees side usually means the query picked the wrong
 symbol or the body lives in an unindexed file, which is a query problem
 rather than an answer; `callers`-side zero stays a normal (exit-1)
-answer because dead code is a finding.
+answer because dead code is a finding. **Exception**: when the queried
+symbol has no resolved call edges yet has recorded unresolved calls (below),
+or is a template with no instantiations in the index, `callees` returns
+normally (exit 0) with its template note and unresolved-calls section
+rather than `no callees found`.
+
+#### Template queries and unresolved calls (callers / callees / context)
+
+- **Querying by primary template name** (e.g. `ccg callees blend`,
+  `ccg callers blend`, `ccg context blend`): returns the union across all
+  instantiations seen in the index, untruncated by default (unless `--top N`
+  is explicitly passed). The **first line** of text output is a template
+  note stating that the symbol is a template, how many instantiations were
+  found (listing them), that the union is shown, and a ready-to-copy
+  single-instantiation query `callees(<known instantiation display>)` (an
+  instantiation whose body was walked is preferred, so following the hint
+  always matches). When any
+  instantiation was skipped due to the per-TU walk budget, the first line
+  reports how many were skipped; when no instantiations exist anywhere in
+  the index, the first line explains that dependent calls cannot be
+  resolved to symbols. `--json` adds a top-level `"template"` object
+  (`instantiations`, `instantiationCount`, `truncatedCount`, `union`, plus
+  `selectedInstantiation` and `selectedTruncated` when narrowed to one
+  instantiation).
+- **Querying a specific instantiation** (`Name<Args>`, e.g.
+  `ccg callees "blend<int>"`, `ccg callers "Box<int>::get"`): splits at
+  depth-0 angle brackets, resolves the primary template, and compares the
+  arguments against known instantiations using C++ lexical token
+  normalization (whitespace-insensitive, so `blend< int >` matches
+  `blend<int>`). Every instantiation has a display of its own: function
+  templates and member function templates alike carry their own template
+  arguments (e.g. `Plain::tmpl_member<int>`, `Box<int>::tmpl_member<int>`;
+  a member function template's arguments come from the engine's print of
+  the instantiation declaration). `callees` returns only that
+  instantiation's targets (plus
+  non-dependent calls in the template body); `callers` returns only callers
+  that invoked that instantiation. On mismatch, the error lists all known
+  instantiations (`knownInstantiations` in `--json`).
+- **Caller instantiation annotations**: when querying callers of a
+  template, each depth-1 caller row is annotated with the instantiation(s)
+  invoked (`[inst: ...]` in text; `"templateInstances"` array in JSON).
+  Incoming `calls` edges in `context` carry the same annotation.
+- **Unresolved calls section** (`callees` and `context`): listed in a
+  separate `unresolved calls (not linked to any symbol):` block after
+  resolved calls, showing the source callee expression text, location, and
+  reason tag (`dependent, uninstantiated`, `generic lambda`,
+  `target not indexed`, or `macro or unrecognized`). `--json` adds
+  `"unresolvedCalls"` (omitted when empty; each item carries `calleeText`,
+  `file`, `line`, `col`, `reason`). Neither `callers` nor hook injection
+  includes this section.
 
 Address-taken annotation (`callers` / `callees` / `impact`): when the
 queried symbol (or a member of its merged override family) has had its
