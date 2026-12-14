@@ -91,7 +91,8 @@ CREATE TABLE edge_types (
 INSERT INTO edge_types (type_id, name) VALUES
     (0, 'calls'), (1, 'extends'), (2, 'overrides'),
     (3, 'type_alias'), (4, 'friend_of'), (5, 'specializes'),
-    (6, 'uses'), (7, 'virtual_dispatch'), (8, 'callback_reg');
+    (6, 'uses'), (7, 'virtual_dispatch'), (8, 'callback_reg'),
+    (9, 'indirect_calls');
 
 -- --------------------------------------------------------------- files ----
 -- One row per source/header file ever touched by the indexer. The path text
@@ -227,7 +228,8 @@ CREATE TABLE edges (
     attrs        INTEGER NOT NULL DEFAULT 0,   -- bitfield, see §3
     confidence   REAL NOT NULL DEFAULT 1.0,    -- 静态 calls 边恒为 1.0；
                  -- virtual_dispatch 边为 1.0 / 0.7 / 0.4 / 0.0；
-                 -- 其余延迟边（如 type_alias）可为 1.0 / 0.7 / 0.4
+                 -- callback_reg 为 0.7；indirect_calls 为 0.8（精确档）/
+                 -- 0.7（候选档）；其余延迟边（如 type_alias）可为 1.0 / 0.7 / 0.4
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -348,22 +350,51 @@ CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
 -- "_nearest_converged" suffix (all dynamic types resolved and their nearest
 -- overrides converge to one implementation: lifted to Medium 0.7).
 --
--- Indirect calls (function pointers / member pointers / dependent callees)
--- emit no dispatch edge; their call_sites row has indirect=1 and
--- fallback_reason='indirect_call'.
+-- callback_reg edges (type_id = 8): one row per (registrar function,
+-- callback target, registration site), confidence 0.7. A registrar is not
+-- a caller: these edges never enter callers/callees/impact/trace/changes;
+-- context renders them as their own callback_reg group (text labels
+-- "registered by"/"registers"; JSON callbackRegistration: true), and the
+-- callers zero-caller hint names the registrars.
 --
--- Read-side semantics (query commands, default precise mode): an edge with
--- confidence >= 0.7 (1.0 / 0.7) is evidence; at that (caller, site_file, site_line) the
--- proven target replaces the statically resolved family over-approximation
--- (guarded by the calls edge's virtual bit and the target's implementation
--- set). confidence = 0.4 is a weak inference below the default evidence
--- threshold: it names no dynamic target and does not replace the family
--- approximation. confidence = 0.0 is a family marker, never evidence: it
--- suppresses nothing, adds no fan-in, never participates in path finding, and
--- is shown only with --dispatch-fallback. User-visible states are
--- dispatchStatus = "inferred" | "family_estimate" | "none"; only inferred
--- entries carry dispatchConfidence. --no-dispatch is the byte-identical
--- static view (no virtual_dispatch rows at all).
+-- indirect_calls edges (type_id = 9): one row per (caller function,
+-- resolved target, site). attrs bits 0x30 carry the resolution tier:
+-- indirect_exact (0x10, unique target, confidence 0.8) or
+-- indirect_candidate (0x20, one of a bounded multi-target set, confidence
+-- 0.7). The tier is judged by these attribute bits, never by the numeric
+-- confidence. Read-side semantics: exact edges are first-class inferred
+-- call relations in the default precise mode across callers, callees,
+-- context, impact, trace and changes (including multi-hop walks); candidate
+-- edges are hidden by default and disclosed only with --dispatch-fallback
+-- as downgraded entries (indirectTier = "candidate", dispatchStatus =
+-- "none") that never enter impact/changes impacted/direct/transitive/
+-- fan_in/risk_score. --no-dispatch consumes neither virtual_dispatch nor
+-- indirect_calls edges.
+--
+-- Unresolved indirect calls emit neither a dispatch nor an indirect_calls
+-- edge; their call_sites row has indirect=1 and
+-- fallback_reason='indirect_call'. Resolved indirect calls have no virtual
+-- family, so they emit no virtual_dispatch edge.
+--
+-- Read-side semantics (query commands, default precise mode): a
+-- virtual_dispatch edge with confidence >= 0.7 (1.0 / 0.7) is evidence; at
+-- that (caller, site_file, site_line) the proven target replaces the
+-- statically resolved family over-approximation (guarded by the calls
+-- edge's virtual bit and the target's implementation set). confidence =
+-- 0.4 is a weak inference below the default evidence threshold: it names
+-- no dynamic target and does not replace the family approximation.
+-- confidence = 0.0 is a family marker, never evidence: it suppresses
+-- nothing, adds no fan-in, never participates in path finding, and is shown
+-- only with --dispatch-fallback. User-visible states are dispatchStatus =
+-- "inferred" | "family_estimate" | "none", with dispatchSource =
+-- "virtual_dispatch" | "indirect_calls" when a source applies and
+-- indirectTier = "exact" | "candidate" for indirect edges or candidate
+-- chains. Inferred entries and indirect-tier entries carry
+-- dispatchConfidence; family estimates expose no numeric confidence;
+-- candidate disclosures keep dispatchStatus "none" and are not counted in
+-- risk. The dispatch summary JSON adds indirectExact / indirectCandidate
+-- when nonzero. --no-dispatch is the byte-identical static view (no
+-- virtual_dispatch or indirect_calls rows consumed).
 
 -- ------------------------------------------------------- analysis_slots ----
 -- schema v12: L2 fixed-point terminal state per propagation slot
@@ -629,7 +660,12 @@ CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
 模板实参个数。对 `uses`：位 0-2 存产生这条边的声明点类别（0 字段、
 1 形参、2 返回、3 局部变量、4 变量）；当同一行上一个参数与返回类型
 引用同一个 record 时，该站点折叠（occurrences 计重复次数），attrs
-按遍历顺序保留第一个类别（先是返回，再是形参，最后是局部变量）。
+按遍历顺序保留第一个类别（先是返回，再是形参，最后是局部变量）。对
+`indirect_calls`：位 4-5（`0x10` / `0x20`，掩码 `0x30`）存解析档位——
+`0x10` 目标唯一（把握 0.8）、`0x20` 有界多目标之一（把握 0.7）；查询
+按这些属性位判档，绝不按把握数值猜语义。对 `virtual_dispatch`：位 0-2
+存派发方式，位 3（`0x08`）为推断证据，位 4（`0x10`）为家族级回退。
+`callback_reg` 不使用属性位（把握 0.7 是契约权重）。
 
 同一站点行被多次观察时的属性位合并规则（`cg::db::merge_edge_attrs`）：
 只有调用边把“普通调用来源”（`0x08`）与“模板实例证据来源”（`0x10`）两个

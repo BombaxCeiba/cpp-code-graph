@@ -389,6 +389,38 @@ export namespace cg::graph
             }
             return filter;
         }
+
+        /**
+         * @internal 把以 id 为终点的正面推断来源并入扇入来源集：正面虚派发
+         *           入边与精确档间接调用入边；0.0 标记与候选档不计入。
+         *
+         * @param dispatch 派发证据索引。
+         * @param id       被统计扇入的符号编号。
+         * @param sources  来源收集集。
+         */
+        template <class SourceSet>
+        inline void add_fan_in_sources(
+            const DispatchIndex& dispatch,
+            cg::db::SymId        id,
+            SourceSet&           sources)
+        {
+            for (const std::size_t idx : dispatch.incoming(id))
+            {
+                const DispatchEdgeRow& d = dispatch.edge(idx);
+                if (d.confidence >= kDispatchConfidenceFloor)
+                {
+                    sources.insert(d.src);
+                }
+            }
+            for (const std::size_t idx : dispatch.indirect_incoming(id))
+            {
+                const DispatchEdgeRow& d = dispatch.indirect_edge(idx);
+                if (indirect_tier_of(d.attrs) == IndirectTier::Exact)
+                {
+                    sources.insert(d.src);
+                }
+            }
+        }
     } // namespace detail
 
     /**
@@ -527,17 +559,11 @@ export namespace cg::graph
         {
             sources.insert(e.other);
         }
-        // B 精确模式：正面派发入边是真实调用者，计入扇入；0.0 标记不计。
+        // 精确模式：正面派发与精确档间接调用入边计入扇入；0.0 标记与
+        // 候选档不计。
         if (dispatch != nullptr)
         {
-            for (const std::size_t idx : dispatch->incoming(id))
-            {
-                const detail::DispatchEdgeRow& d = dispatch->edge(idx);
-                if (d.confidence >= kDispatchConfidenceFloor)
-                {
-                    sources.insert(d.src);
-                }
-            }
+            detail::add_fan_in_sources(*dispatch, id, sources);
         }
         return static_cast<std::int64_t>(sources.size());
     }
@@ -546,7 +572,8 @@ export namespace cg::graph
      * @brief 一批符号的扇入之和：fan_in_of 的批量化。
      *
      * @internal 每符号的去重来源集合构造与 fan_in_of 逐字相同（edges_to
-     * 聚合一批 + 派发正面入边并入）；只取集合大小，无顺序依赖。
+     * 聚合一批 + 正面派发与精确档间接入边并入）；只取集合大小，无顺序
+     * 依赖。
      */
     [[nodiscard]]
     inline auto fan_in_sum(
@@ -565,14 +592,7 @@ export namespace cg::graph
         {
             for (const cg::db::SymId id : ids)
             {
-                for (const std::size_t idx : dispatch->incoming(id))
-                {
-                    const detail::DispatchEdgeRow& d = dispatch->edge(idx);
-                    if (d.confidence >= kDispatchConfidenceFloor)
-                    {
-                        sources[id].insert(d.src);
-                    }
-                }
+                detail::add_fan_in_sources(*dispatch, id, sources[id]);
             }
         }
         std::int64_t sum = 0;
@@ -649,6 +669,8 @@ export namespace cg::graph
                         e.dispatch_confidence);
                     out.dispatch_attrs.emplace(e.id, e.dispatch_attrs);
                     out.dispatch_status.emplace(e.id, e.dispatch_status);
+                    out.dispatch_source.emplace(e.id, e.dispatch_source);
+                    out.indirect_tier.emplace(e.id, e.indirect_tier);
                 }
             }
         }
@@ -657,7 +679,10 @@ export namespace cg::graph
             for (const NeighborEntry& e : walked.entries)
             {
                 out.dispatch_status.emplace(e.id, e.dispatch_status);
-                if (e.dispatch_status == DispatchStatus::Inferred)
+                out.dispatch_source.emplace(e.id, e.dispatch_source);
+                out.indirect_tier.emplace(e.id, e.indirect_tier);
+                if (e.dispatch_status == DispatchStatus::Inferred
+                    || e.indirect_tier != IndirectTier::None)
                 {
                     out.dispatch_confidence.emplace(
                         e.id,
@@ -666,9 +691,11 @@ export namespace cg::graph
                 }
             }
         }
-        out.impacted = static_cast<std::int64_t>(walked.entries.size());
+        out.impacted = 0;
+        out.candidate = 0;
         int                        level = 1;
         std::vector<cg::db::SymId> ids;
+        std::vector<cg::db::SymId> direct_ids;
         for (const NeighborEntry& e : walked.entries)
         {
             if (e.depth != level)
@@ -678,6 +705,18 @@ export namespace cg::graph
                 level = e.depth;
             }
             ids.push_back(e.id);
+            if (e.indirect_tier == IndirectTier::Candidate)
+            {
+                ++out.candidate;
+            }
+            else
+            {
+                ++out.impacted;
+                if (e.depth == 1)
+                {
+                    direct_ids.push_back(e.id);
+                }
+            }
             if (e.family_origin != 0)
             {
                 out.family_of.emplace(e.id, e.family_origin);
@@ -687,19 +726,14 @@ export namespace cg::graph
         {
             out.by_depth.push_back({.depth = level, .ids = std::move(ids)});
         }
-        out.direct =
-            out.by_depth.empty()
-                ? 0
-                : static_cast<std::int64_t>(out.by_depth.front().ids.size());
+        out.direct = static_cast<std::int64_t>(direct_ids.size());
         out.transitive = out.impacted - out.direct;
-        if (!out.by_depth.empty())
+        if (!direct_ids.empty())
         {
             // 直接受影响者的扇入求和批量化（每符号一条 edges_to 折叠
             // 成一批）。
-            out.fan_in += fan_in_sum(
-                store,
-                out.by_depth.front().ids,
-                dispatch ? &*dispatch : nullptr);
+            out.fan_in +=
+                fan_in_sum(store, direct_ids, dispatch ? &*dispatch : nullptr);
         }
         out.risk_score = 3 * out.direct + out.transitive + out.fan_in;
         if (dir == Direction::Up && out.direct == 0)
@@ -742,149 +776,7 @@ export namespace cg::graph
 
         if (mode != DispatchMode::Off)
         {
-            // B 精确寻路：正面派发边是一等邻接；0.0 标记永不参与寻路，
-            // --dispatch-fallback 也不得伪造路径。
-            detail::DispatchIndex dispatch{store};
-            out.dispatch_stale_files = dispatch.stale_files();
-            std::unordered_map<cg::db::SymId, cg::db::SymId> parent;
-            std::unordered_map<cg::db::SymId, TraceHop>      parent_hop;
-            std::vector<cg::db::SymId>                       frontier{from};
-            std::unordered_set<cg::db::SymId>                visited{from};
-            struct Candidate
-            {
-                cg::db::SymId    dst = 0;
-                cg::db::EdgeType via = cg::db::EdgeType::Calls;
-                DispatchStatus   status = DispatchStatus::None;
-                double           confidence = 1.0;
-                cg::db::FileId   site_file = 0;
-                int              site_line = 0;
-                bool             dispatch_first = false;
-            };
-            bool found = false;
-            for (int d = 0; d < depth && !frontier.empty() && !found; ++d)
-            {
-                std::vector<cg::db::SymId> next;
-                // 整层静态 CALLS 边一批 IN 查询（逐节点版折叠）。
-                const std::vector<cg::db::EdgeRowBySym> calls_rows =
-                    cg::db::edges_of_batch(
-                        store,
-                        frontier,
-                        /*outgoing=*/true,
-                        cg::db::EdgeType::Calls);
-                for (const cg::db::SymId cur : frontier)
-                {
-                    std::vector<Candidate> candidates;
-                    for (const std::size_t idx : dispatch.outgoing(cur))
-                    {
-                        const detail::DispatchEdgeRow& e = dispatch.edge(idx);
-                        if (e.confidence < kDispatchConfidenceFloor)
-                        {
-                            continue;
-                        }
-                        candidates.push_back(
-                            {.dst = e.dst,
-                             .via = cg::db::EdgeType::VirtualDispatch,
-                             .status = DispatchStatus::Inferred,
-                             .confidence = e.confidence,
-                             .site_file = e.site_file,
-                             .site_line = e.site_line,
-                             .dispatch_first = true});
-                    }
-                    {
-                        const auto [begin, end] = std::ranges::equal_range(
-                            calls_rows,
-                            cur,
-                            {},
-                            &cg::db::EdgeRowBySym::self);
-                        for (const auto& hit :
-                             std::ranges::subrange{begin, end})
-                        {
-                            const cg::db::EdgeRow& e = hit.row;
-                            if (dispatch.suppresses_calls(e))
-                            {
-                                continue;
-                            }
-                            candidates.push_back(
-                                {.dst = e.dst,
-                                 .via = cg::db::EdgeType::Calls,
-                                 .status = DispatchStatus::None,
-                                 .confidence = e.confidence,
-                                 .site_file = e.site_file,
-                                 .site_line = e.site_line});
-                        }
-                    }
-                    std::ranges::sort(
-                        candidates,
-                        [](const Candidate& a, const Candidate& b)
-                        {
-                            if (a.dispatch_first != b.dispatch_first)
-                            {
-                                return a.dispatch_first;
-                            }
-                            if (a.dst != b.dst)
-                            {
-                                return a.dst < b.dst;
-                            }
-                            if (a.site_file != b.site_file)
-                            {
-                                return a.site_file < b.site_file;
-                            }
-                            return a.site_line < b.site_line;
-                        });
-                    for (const Candidate& c : candidates)
-                    {
-                        if (visited.contains(c.dst))
-                        {
-                            continue;
-                        }
-                        visited.insert(c.dst);
-                        parent.emplace(c.dst, cur);
-                        parent_hop.emplace(
-                            c.dst,
-                            TraceHop{
-                                .id = c.dst,
-                                .via = c.via,
-                                .dispatch_status = c.status,
-                                .confidence = c.confidence,
-                                .site_file = c.site_file,
-                                .site_line = c.site_line});
-                        if (c.dst == to)
-                        {
-                            found = true;
-                            break;
-                        }
-                        next.push_back(c.dst);
-                    }
-                    if (found)
-                    {
-                        break;
-                    }
-                }
-                frontier = std::move(next);
-            }
-            if (!found)
-            {
-                out.truncated = !frontier.empty();
-                return out;
-            }
-            for (cg::db::SymId cur = to;; cur = parent.at(cur))
-            {
-                out.chain.push_back(cur);
-                if (cur == from)
-                {
-                    break;
-                }
-            }
-            std::ranges::reverse(out.chain);
-            out.hops.reserve(out.chain.size());
-            out.hops.push_back({.id = from});
-            for (std::size_t i = 1; i < out.chain.size(); ++i)
-            {
-                out.hops.push_back(parent_hop.at(out.chain[i]));
-            }
-            out.found = true;
-            out.truncated = false;
-            return out;
+            return detail::trace_precise(store, from, to, depth, mode);
         }
 
         std::unordered_map<cg::db::SymId, cg::db::SymId> parent;

@@ -183,22 +183,6 @@ export namespace cg::graph
             return pre;
         }
 
-        /** @internal 状态优先级：证明 > 直接静态 > 家族估算。 */
-        [[nodiscard]]
-        inline auto status_rank(DispatchStatus s) -> int
-        {
-            switch (s)
-            {
-            case DispatchStatus::Inferred:
-                return 0;
-            case DispatchStatus::None:
-                return 1;
-            case DispatchStatus::FamilyEstimate:
-                return 2;
-            }
-            return 3;
-        }
-
         /**
          * @brief 指定单个模板实例查询时的首跳边过滤器。
          *
@@ -351,98 +335,6 @@ export namespace cg::graph
                    && cache.contains(store, src, site_file, site_line);
         }
 
-        /** @internal 同深度内对同一对端的一条候选关系。 */
-        struct WalkContribution
-        {
-            cg::db::SymId    other = 0;
-            cg::db::EdgeType via = cg::db::EdgeType::Calls;
-            cg::db::SymId    via_id = 0; // 展开来源（当前 frontier 符号）
-            cg::db::SymId    origin = 0; // 链途经的种子
-            std::int64_t     occurrences = 0;
-            DispatchStatus   status = DispatchStatus::None;
-            double           confidence = 1.0;
-            double           dispatch_confidence = 0.0;
-            std::uint32_t    attrs = 0;
-            bool             has_dispatch = false;
-            std::optional<cg::db::FileId> inst_site_file;
-            int                           inst_site_line = 0;
-        };
-
-        /** @internal 同状态候选的显式决胜：置信度、展开来源、边型。 */
-        [[nodiscard]]
-        inline auto contribution_preferred(
-            const WalkContribution& a,
-            const WalkContribution& b) -> bool
-        {
-            if (a.confidence != b.confidence)
-            {
-                return a.confidence > b.confidence;
-            }
-            if (a.via_id != b.via_id)
-            {
-                return a.via_id < b.via_id;
-            }
-            return static_cast<int>(a.via) < static_cast<int>(b.via);
-        }
-
-        /** @internal 保留同对端更早出现的精确实例站点坐标。 */
-        [[nodiscard]]
-        inline auto earlier_inst_site(
-            std::optional<cg::db::FileId> af,
-            int                           al,
-            std::optional<cg::db::FileId> bf,
-            int bl) -> std::pair<std::optional<cg::db::FileId>, int>
-        {
-            if (!af.has_value())
-            {
-                return {bf, bl};
-            }
-            if (!bf.has_value())
-            {
-                return {af, al};
-            }
-            if (std::pair{*bf, bl} < std::pair{*af, al})
-            {
-                return {bf, bl};
-            }
-            return {af, al};
-        }
-
-        /** @internal 把候选并入当前深度的最佳关系表。 */
-        inline void consider_contribution(
-            std::map<cg::db::SymId, WalkContribution>& best,
-            WalkContribution                           c)
-        {
-            const auto it = best.find(c.other);
-            if (it == best.end())
-            {
-                best.emplace(c.other, c);
-                return;
-            }
-            WalkContribution& cur = it->second;
-            if (status_rank(c.status) < status_rank(cur.status))
-            {
-                cur = c;
-                return;
-            }
-            if (status_rank(c.status) == status_rank(cur.status))
-            {
-                const std::int64_t total = cur.occurrences + c.occurrences;
-                const auto [sf, sl] = earlier_inst_site(
-                    cur.inst_site_file,
-                    cur.inst_site_line,
-                    c.inst_site_file,
-                    c.inst_site_line);
-                if (contribution_preferred(c, cur))
-                {
-                    cur = c;
-                }
-                cur.occurrences = total;
-                cur.inst_site_file = sf;
-                cur.inst_site_line = sl;
-            }
-        }
-
         /**
          * @internal 风险阶梯：score > 120 为 Critical、> 30 为 High、
          * > 8 为 Medium、其余 Low（impact 汇总与 changes 的逐消费者/汇总
@@ -467,7 +359,8 @@ export namespace cg::graph
         }
 
         /**
-         * @brief B 精确模式的深度受限 BFS。
+         * @brief 精确派发模式（有派发证据的调用点用推断目标替代静态家族
+         *        过近似，不与静态边并存）的深度受限 BFS 单趟走查。
          *
          * @internal
          * - 静态 CALLS 边按站点与 `impl_set` 守卫替换（抑制）；
@@ -476,10 +369,12 @@ export namespace cg::graph
          * 家族内”也不漏；
          * - Up 深度 1 的派发目标按方向性 `impl_set(anchor)` 归属：查基类保留
          *   全部 override 调用者，查具体实现不拉入兄弟；
-         * - 同一深度按对端合并候选，状态优先级显式确定，绝不依赖 SQLite 顺序。
+         * - 同一深度按对端合并候选，状态优先级显式确定，绝不依赖 SQLite 顺序；
+         * - allow_candidate 为假时只走非候选关系（精确档间接边仍可见），为真
+         *   时候选档间接边按回退语义降档披露并沿链传播候选标记。
          */
         [[nodiscard]]
-        inline auto bfs_precise(
+        inline auto bfs_precise_pass(
             cg::db::GraphStore&               store,
             const std::vector<cg::db::SymId>& seeds,
             cg::db::SymId                     anchor,
@@ -488,6 +383,7 @@ export namespace cg::graph
             int                               max_depth,
             DispatchMode                      mode,
             const DispatchIndex&              dispatch,
+            bool                              allow_candidate,
             const TemplateInstFilter* inst_filter = nullptr) -> NeighborsResult
         {
             NeighborsResult out;
@@ -526,7 +422,9 @@ export namespace cg::graph
                     /*expand_records=*/outgoing && impact_mode);
                 for (const cg::db::SymId cur : frontier)
                 {
-                    const cg::db::SymId  cur_origin = origin.at(cur);
+                    const cg::db::SymId cur_origin = origin.at(cur);
+                    const auto [cur_candidate, cur_candidate_confidence] =
+                        candidate_link_state(reached, cur);
                     const DispatchStatus family_status =
                         cur_origin == anchor ? DispatchStatus::None
                                              : DispatchStatus::FamilyEstimate;
@@ -558,7 +456,7 @@ export namespace cg::graph
                                     continue;
                                 }
                             }
-                            consider_contribution(
+                            consider_walk(
                                 best,
                                 {.other = outgoing ? e.dst : e.src,
                                  .via = type,
@@ -574,7 +472,9 @@ export namespace cg::graph
                                                cg::db::FileId>{e.site_file}
                                          : std::nullopt,
                                  .inst_site_line =
-                                     filter_here ? e.site_line : 0});
+                                     filter_here ? e.site_line : 0},
+                                cur_candidate,
+                                cur_candidate_confidence);
                         }
                     }
                     if (const auto fields_it = pre.fields.find(cur);
@@ -589,7 +489,7 @@ export namespace cg::graph
                             }
                             for (const cg::db::EdgeAggRow& e : uses_it->second)
                             {
-                                consider_contribution(
+                                consider_walk(
                                     best,
                                     {.other = e.other,
                                      .via = cg::db::EdgeType::Uses,
@@ -598,7 +498,9 @@ export namespace cg::graph
                                      .occurrences = e.occurrences_sum,
                                      .status = family_status,
                                      .confidence = e.confidence,
-                                     .attrs = e.attrs});
+                                     .attrs = e.attrs},
+                                    cur_candidate,
+                                    cur_candidate_confidence);
                             }
                         }
                     }
@@ -637,7 +539,7 @@ export namespace cg::graph
                         {
                             continue;
                         }
-                        consider_contribution(
+                        consider_walk(
                             best,
                             {.other = outgoing ? d.dst : d.src,
                              .via = cg::db::EdgeType::VirtualDispatch,
@@ -649,12 +551,24 @@ export namespace cg::graph
                              .dispatch_confidence = d.confidence,
                              .attrs = d.attrs,
                              .has_dispatch = true,
+                             .dispatch_source = DispatchSource::VirtualDispatch,
                              .inst_site_file =
                                  filter_here ? std::optional<
                                                    cg::db::FileId>{d.site_file}
                                              : std::nullopt,
-                             .inst_site_line = filter_here ? d.site_line : 0});
+                             .inst_site_line = filter_here ? d.site_line : 0},
+                            cur_candidate,
+                            cur_candidate_confidence);
                     }
+                    contribute_indirect(
+                        best,
+                        dispatch,
+                        cur,
+                        cur_origin,
+                        outgoing,
+                        allow_candidate ? mode : DispatchMode::Precise,
+                        cur_candidate,
+                        cur_candidate_confidence);
                     // Fallback 只给“已经由静态关系到达”的条目加家族估算标注
                     // （0.4 弱推断与 0.0 标记），绝不把它们当成新的调用关系。
                     if (mode == DispatchMode::Fallback)
@@ -681,7 +595,9 @@ export namespace cg::graph
                                 outgoing ? d.dst : d.src;
                             if (const auto it = best.find(other);
                                 it != best.end()
-                                && it->second.status == DispatchStatus::None)
+                                && it->second.status == DispatchStatus::None
+                                && it->second.indirect_tier
+                                       != IndirectTier::Candidate)
                             {
                                 it->second.status =
                                     DispatchStatus::FamilyEstimate;
@@ -710,6 +626,8 @@ export namespace cg::graph
                         .dispatch_confidence = c.dispatch_confidence,
                         .dispatch_attrs = c.attrs,
                         .dispatch_status = c.status,
+                        .dispatch_source = c.dispatch_source,
+                        .indirect_tier = c.indirect_tier,
                         .inst_site_file = c.inst_site_file,
                         .inst_site_line = c.inst_site_line};
                     reached.emplace(other, entry);
@@ -731,6 +649,76 @@ export namespace cg::graph
                 {
                     return a.depth != b.depth ? a.depth < b.depth : a.id < b.id;
                 });
+            return out;
+        }
+
+        /**
+         * @brief 精确模式的深度受限 BFS。
+         *
+         * @internal
+         * 非候选可达性与候选披露分两趟算：先按关闭候选边的精确规则走完
+         * 同一深度上限，得到全部非候选条目；回退模式再走一趟完整图，只把
+         * 非候选阶段在任何深度都没到达的符号按候选条目补入。候选路径经过
+         * 已有非候选符号时既不改写其条目，也不阻断非候选展开。
+         */
+        [[nodiscard]]
+        inline auto bfs_precise(
+            cg::db::GraphStore&               store,
+            const std::vector<cg::db::SymId>& seeds,
+            cg::db::SymId                     anchor,
+            Direction                         dir,
+            bool                              impact_mode,
+            int                               max_depth,
+            DispatchMode                      mode,
+            const DispatchIndex&              dispatch,
+            const TemplateInstFilter* inst_filter = nullptr) -> NeighborsResult
+        {
+            NeighborsResult out = bfs_precise_pass(
+                store,
+                seeds,
+                anchor,
+                dir,
+                impact_mode,
+                max_depth,
+                mode,
+                dispatch,
+                /*allow_candidate=*/false,
+                inst_filter);
+            if (mode != DispatchMode::Fallback)
+            {
+                return out;
+            }
+            NeighborsResult candidate = bfs_precise_pass(
+                store,
+                seeds,
+                anchor,
+                dir,
+                impact_mode,
+                max_depth,
+                mode,
+                dispatch,
+                /*allow_candidate=*/true,
+                inst_filter);
+            std::unordered_set<cg::db::SymId> accepted;
+            accepted.reserve(out.entries.size());
+            for (const NeighborEntry& e : out.entries)
+            {
+                accepted.insert(e.id);
+            }
+            for (NeighborEntry& e : candidate.entries)
+            {
+                if (accepted.insert(e.id).second)
+                {
+                    out.entries.push_back(std::move(e));
+                }
+            }
+            std::ranges::sort(
+                out.entries,
+                [](const NeighborEntry& a, const NeighborEntry& b)
+                {
+                    return a.depth != b.depth ? a.depth < b.depth : a.id < b.id;
+                });
+            out.truncated = out.truncated || candidate.truncated;
             return out;
         }
 
@@ -1005,6 +993,8 @@ export namespace cg::graph
                                     e.confidence == 0.0
                                         ? DispatchStatus::FamilyEstimate
                                         : DispatchStatus::Inferred;
+                                entry.dispatch_source =
+                                    DispatchSource::VirtualDispatch;
                             }
                             reached.emplace(e.other, entry);
                             origin.emplace(e.other, o);
@@ -1028,6 +1018,8 @@ export namespace cg::graph
                                         e.confidence == 0.0
                                             ? DispatchStatus::FamilyEstimate
                                             : DispatchStatus::Inferred;
+                                    it->second.dispatch_source =
+                                        DispatchSource::VirtualDispatch;
                                 }
                                 else
                                 {

@@ -909,7 +909,7 @@ namespace
     }
 
     /**
-     * @brief 默认 B 精确模式：0.4 双实现候选可见、兄弟目标不互拉、
+     * @brief 默认精确模式：0.4 双实现候选可见、兄弟目标不互拉、
      *        基类仍保留全部 override 调用者，Off 回到纯静态视图。
      */
     void precise_dispatch_default(R& r)

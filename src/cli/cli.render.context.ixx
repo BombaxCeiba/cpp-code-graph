@@ -36,7 +36,9 @@ export namespace cg::cli::render
          *
          * @internal 标签槽 14 列；virtual_dispatch 标签长一格，为它显式补
          *           一个分隔符，不改默认（非派发）情况的字节。入边标签与
-         *           类型名不同（edge_label 的 incoming 侧）。
+         *           类型名不同（edge_label 的 incoming 侧）。非纯静态模式
+         *           下回调注册边与间接调用边使用独立标签，避免被读成普通
+         *           调用；纯静态模式保留边类型原词以维持旧输出。
          */
         auto context_edges_block_text(
             std::string&                               out,
@@ -49,22 +51,37 @@ export namespace cg::cli::render
             {
                 return;
             }
+            const bool incoming = title == "incoming";
+            const bool off = dispatch_mode == cg::graph::DispatchMode::Off;
             out += std::format("\n{}\n", title);
             for (const cg::graph::ContextEdge& e : edges)
             {
+                std::string label;
+                if (!off && e.callback_registration)
+                {
+                    label = incoming ? "registered by" : "registers";
+                }
+                else if (!off && e.edge.type == cg::db::EdgeType::IndirectCalls)
+                {
+                    label = "indirect call";
+                }
+                else
+                {
+                    label = std::string{edge_label(e.edge.type, incoming)};
+                }
                 // virtual_dispatch 比 14 列的标签槽长一个字符；
                 // 为它显式补一个分隔符，而不改动任何默认
                 // （非派发）情况下的字节。
-                std::string label =
-                    std::string{edge_label(e.edge.type, title == "incoming")};
                 if (e.edge.type == cg::db::EdgeType::VirtualDispatch)
                 {
                     label += ' ';
                 }
-                const std::string note =
-                    dispatch_mode == cg::graph::DispatchMode::Off
-                        ? std::string{}
-                        : dispatch_note(e.dispatch_status, e.edge.confidence);
+                const std::string note = off ? std::string{}
+                                             : dispatch_note(
+                                                   e.dispatch_source,
+                                                   e.indirect_tier,
+                                                   e.dispatch_status,
+                                                   e.edge.confidence);
                 out += std::format(
                     "  {:<14}{:<33} {}{}{}{}\n",
                     label,
@@ -116,12 +133,15 @@ export namespace cg::cli::render
                 entry.set("confidence", e.edge.confidence);
                 if (view.dispatch_mode != cg::graph::DispatchMode::Off)
                 {
-                    entry.set(
-                        "dispatchStatus",
-                        dispatch_status_name(e.dispatch_status));
-                    if (e.dispatch_status == DispatchStatus::Inferred)
+                    dispatch_json_fields(
+                        entry,
+                        e.dispatch_source,
+                        e.indirect_tier,
+                        e.dispatch_status,
+                        e.edge.confidence);
+                    if (e.callback_registration)
                     {
-                        entry.set("dispatchConfidence", e.edge.confidence);
+                        entry.set("callbackRegistration", true);
                     }
                 }
                 if (e.family_origin != 0)
@@ -258,11 +278,11 @@ export namespace cg::cli::render
             // 会把 0 incoming 显示成 “1 static”。
             for (const cg::graph::ContextEdge& e : view.incoming)
             {
-                counts.add(e.dispatch_status);
+                counts.add(e.dispatch_status, e.indirect_tier);
             }
-            // 降噪：无 inferred 且无 family estimate 的符号没有派发故事，
-            // 不再打印统计行（全零行只刷屏）。
-            if (counts.inferred > 0 || counts.family_estimate > 0)
+            // 降噪：无 inferred、无 family estimate 且无候选档披露的符号
+            // 没有派发故事，不再打印统计行（全零行只刷屏）。
+            if (counts.has_story())
             {
                 out += dispatch_summary_text(counts);
             }
@@ -295,7 +315,11 @@ export namespace cg::cli::render
                     m == view.symbol.id ? "  (queried)" : "");
             }
         }
-        out += address_taken_text(store, view.symbol, addr_taken);
+        out += address_taken_text(
+            store,
+            view.symbol,
+            addr_taken,
+            view.dispatch_mode);
         out += dispatch_stale_text(view.dispatch_stale_files);
         return out;
     }
@@ -346,9 +370,9 @@ export namespace cg::cli::render
             // 与文本口径一致：只数 incoming，无派发信号不设对象。
             for (const cg::graph::ContextEdge& e : view.incoming)
             {
-                counts.add(e.dispatch_status);
+                counts.add(e.dispatch_status, e.indirect_tier);
             }
-            if (counts.inferred > 0 || counts.family_estimate > 0)
+            if (counts.has_story())
             {
                 root.set(
                     "dispatch",
@@ -410,7 +434,7 @@ export namespace cg::cli::render
             DispatchCounts counts;
             for (const auto& entry : result.entries)
             {
-                counts.add(entry.dispatch_status);
+                counts.add(entry.dispatch_status, entry.indirect_tier);
             }
             out += dispatch_summary_text(counts);
         }
@@ -473,6 +497,8 @@ export namespace cg::cli::render
             if (dispatch_visible)
             {
                 out += dispatch_note(
+                    entry.dispatch_source,
+                    entry.indirect_tier,
                     entry.dispatch_status,
                     entry.dispatch_confidence);
             }
@@ -496,7 +522,8 @@ export namespace cg::cli::render
         {
             out += unresolved_calls_text(store, result.unresolved_calls);
         }
-        out += address_taken_text(store, target, addr_taken);
+        out +=
+            address_taken_text(store, target, addr_taken, result.dispatch_mode);
         out += dispatch_stale_text(result.dispatch_stale_files);
         return out;
     }
@@ -511,7 +538,9 @@ export namespace cg::cli::render
         GraphStore&                          store,
         std::optional<int>                   top,
         std::span<const cg::db::TypeHintRow> addr_taken,
-        const CallersBlindSpots*             blind = nullptr) -> std::string
+        const CallersBlindSpots*             blind = nullptr,
+        std::span<const cg::db::EdgeRow>     callback_registrars = {})
+        -> std::string
     {
         json::Object root;
         root.set("target", symbol_json(target));
@@ -534,6 +563,12 @@ export namespace cg::cli::render
                 blind->sibling_dispatch_possible);
             reason.set("member_address_taken", blind->member_address_taken);
             root.set("no_callers_reason", std::move(reason));
+            if (!callback_registrars.empty())
+            {
+                root.set(
+                    "callbackRegistrars",
+                    callback_registration_json(store, callback_registrars));
+            }
         }
         if (top.has_value())
         {
@@ -621,14 +656,16 @@ export namespace cg::cli::render
             o.set("occurrences", e.occurrences);
             if (result.dispatch_mode != cg::graph::DispatchMode::Off)
             {
-                o.set(
-                    "dispatchStatus",
-                    dispatch_status_name(e.dispatch_status));
+                dispatch_json_fields(
+                    o,
+                    e.dispatch_source,
+                    e.indirect_tier,
+                    e.dispatch_status,
+                    e.dispatch_confidence);
                 if (e.dispatch_status == DispatchStatus::Inferred)
                 {
-                    o.set("viaType", std::string_view{"virtual_dispatch"});
+                    o.set("viaType", dispatch_source_name(e.dispatch_source));
                     o.set("confidence", e.dispatch_confidence);
-                    o.set("dispatchConfidence", e.dispatch_confidence);
                 }
             }
             entries.add(std::move(o));
@@ -649,7 +686,7 @@ export namespace cg::cli::render
             DispatchCounts counts;
             for (const auto& e : result.entries)
             {
-                counts.add(e.dispatch_status);
+                counts.add(e.dispatch_status, e.indirect_tier);
             }
             root.set(
                 "dispatch",

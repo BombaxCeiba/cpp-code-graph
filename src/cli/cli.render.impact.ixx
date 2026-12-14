@@ -28,6 +28,67 @@ export namespace cg::cli::render
 
     namespace json = cg::util::json;
 
+    namespace detail
+    {
+        /** @brief 影响面结果里某符号的推断来源（无记录给 None）。 */
+        [[nodiscard]]
+        auto impact_source_of(const ImpactResult& result, cg::db::SymId id)
+            -> DispatchSource
+        {
+            const auto it = result.dispatch_source.find(id);
+            return it == result.dispatch_source.end() ? DispatchSource::None
+                                                      : it->second;
+        }
+
+        /** @brief 影响面结果里某符号的间接调用档位（无记录给 None）。 */
+        [[nodiscard]]
+        auto impact_tier_of(const ImpactResult& result, cg::db::SymId id)
+            -> IndirectTier
+        {
+            const auto it = result.indirect_tier.find(id);
+            return it == result.indirect_tier.end() ? IndirectTier::None
+                                                    : it->second;
+        }
+
+        /** @brief 影响面结果里某符号的派发证据状态（无记录给 None）。 */
+        [[nodiscard]]
+        auto impact_status_of(const ImpactResult& result, cg::db::SymId id)
+            -> DispatchStatus
+        {
+            const auto it = result.dispatch_status.find(id);
+            return it == result.dispatch_status.end() ? DispatchStatus::None
+                                                      : it->second;
+        }
+
+        /** @brief 影响面结果里某符号的证据把握（无记录给 0）。 */
+        [[nodiscard]]
+        auto impact_confidence_of(const ImpactResult& result, cg::db::SymId id)
+            -> double
+        {
+            const auto it = result.dispatch_confidence.find(id);
+            return it == result.dispatch_confidence.end() ? 0.0 : it->second;
+        }
+
+        /** @brief 某符号是否为回退模式降档披露的候选档条目。 */
+        [[nodiscard]]
+        auto impact_candidate(const ImpactResult& result, cg::db::SymId id)
+            -> bool
+        {
+            return impact_tier_of(result, id) == IndirectTier::Candidate;
+        }
+
+        /**
+         * @brief 寻路跳的展示把握：正面推断与候选链用证据把握，静态跳用
+         *        边走查把握。
+         */
+        [[nodiscard]]
+        auto trace_hop_confidence(const cg::graph::TraceHop& hop) -> double
+        {
+            return hop.dispatch_confidence > 0.0 ? hop.dispatch_confidence
+                                                 : hop.confidence;
+        }
+    } // namespace detail
+
     /** @brief impact 的文本报告（风险阶梯与逐深度列表；调用点坐标口径）。 */
     [[nodiscard]]
     auto impact_text(
@@ -58,8 +119,22 @@ export namespace cg::cli::render
             {
                 continue;
             }
+            std::int64_t accepted = 0;
+            for (const cg::db::SymId id : level.ids)
+            {
+                if (!detail::impact_candidate(result, id))
+                {
+                    ++accepted;
+                }
+            }
             breakdown +=
-                std::format(", at depth {}: {}", level.depth, level.ids.size());
+                std::format(", at depth {}: {}", level.depth, accepted);
+        }
+        const bool dispatch_visible =
+            result.dispatch_mode != cg::graph::DispatchMode::Off;
+        if (dispatch_visible && result.candidate > 0)
+        {
+            breakdown += std::format(", candidates: {}", result.candidate);
         }
         out += std::format("impacted {} ({})\n", result.impacted, breakdown);
         if (result.family.size() > 1)
@@ -68,8 +143,6 @@ export namespace cg::cli::render
                 "override family merged: {} members (--no-merge excludes)\n",
                 result.family.size());
         }
-        const bool dispatch_visible =
-            result.dispatch_mode != cg::graph::DispatchMode::Off;
         if (dispatch_visible)
         {
             DispatchCounts counts;
@@ -77,11 +150,9 @@ export namespace cg::cli::render
             {
                 for (const cg::db::SymId id : level.ids)
                 {
-                    const auto st = result.dispatch_status.find(id);
                     counts.add(
-                        st == result.dispatch_status.end()
-                            ? DispatchStatus::None
-                            : st->second);
+                        detail::impact_status_of(result, id),
+                        detail::impact_tier_of(result, id));
                 }
             }
             out += dispatch_summary_text(counts);
@@ -120,18 +191,11 @@ export namespace cg::cli::render
                 std::string note;
                 if (dispatch_visible)
                 {
-                    const auto           st = result.dispatch_status.find(id);
-                    const DispatchStatus status =
-                        st == result.dispatch_status.end()
-                            ? DispatchStatus::None
-                            : st->second;
-                    double confidence = 0.0;
-                    if (const auto dc = result.dispatch_confidence.find(id);
-                        dc != result.dispatch_confidence.end())
-                    {
-                        confidence = dc->second;
-                    }
-                    note = dispatch_note(status, confidence);
+                    note = dispatch_note(
+                        detail::impact_source_of(result, id),
+                        detail::impact_tier_of(result, id),
+                        detail::impact_status_of(result, id),
+                        detail::impact_confidence_of(result, id));
                 }
                 // 调用点坐标：链内一跳边的首个站点，回退定义行。
                 std::string where;
@@ -174,7 +238,8 @@ export namespace cg::cli::render
         // 深度前沿信号移至 deeper 注记（三要素定义见 deeper_note）。
         out += std::format("truncated: {}\n", yes_no(cut));
         out += deeper_note(result.truncated);
-        out += address_taken_text(store, target, addr_taken);
+        out +=
+            address_taken_text(store, target, addr_taken, result.dispatch_mode);
         out += dispatch_stale_text(result.dispatch_stale_files);
         return out;
     }
@@ -199,6 +264,11 @@ export namespace cg::cli::render
         root.set("transitive", result.transitive);
         root.set("fanIn", result.fan_in);
         root.set("riskScore", result.risk_score);
+        if (result.dispatch_mode != cg::graph::DispatchMode::Off
+            && result.candidate > 0)
+        {
+            root.set("candidateCount", result.candidate);
+        }
         if (top.has_value())
         {
             root.set("top", static_cast<std::int64_t>(*top));
@@ -248,21 +318,12 @@ export namespace cg::cli::render
                     json::Object obj = symbol_json(*row);
                     if (result.dispatch_mode != cg::graph::DispatchMode::Off)
                     {
-                        const auto st = result.dispatch_status.find(id);
-                        const DispatchStatus status =
-                            st == result.dispatch_status.end()
-                                ? DispatchStatus::None
-                                : st->second;
-                        obj.set("dispatchStatus", dispatch_status_name(status));
-                        if (status == DispatchStatus::Inferred)
-                        {
-                            if (const auto dc =
-                                    result.dispatch_confidence.find(id);
-                                dc != result.dispatch_confidence.end())
-                            {
-                                obj.set("dispatchConfidence", dc->second);
-                            }
-                        }
+                        dispatch_json_fields(
+                            obj,
+                            detail::impact_source_of(result, id),
+                            detail::impact_tier_of(result, id),
+                            detail::impact_status_of(result, id),
+                            detail::impact_confidence_of(result, id));
                     }
                     // callSite = 链内一跳的调用点坐标（缺失时不设字段，
                     // 定义坐标保留在符号对象本体）。
@@ -303,11 +364,9 @@ export namespace cg::cli::render
             {
                 for (const cg::db::SymId id : level.ids)
                 {
-                    const auto st = result.dispatch_status.find(id);
                     dispatch_totals.add(
-                        st == result.dispatch_status.end()
-                            ? DispatchStatus::None
-                            : st->second);
+                        detail::impact_status_of(result, id),
+                        detail::impact_tier_of(result, id));
                 }
             }
             root.set(
@@ -382,15 +441,24 @@ export namespace cg::cli::render
             {
                 const cg::graph::TraceHop& hop = result.hops[i];
                 const std::string_view     kind =
-                    hop.via == cg::db::EdgeType::VirtualDispatch ? "dispatch"
-                                                                 : "calls";
+                    hop.via == cg::db::EdgeType::VirtualDispatch
+                        ? std::string_view{"dispatch"}
+                    : hop.via == cg::db::EdgeType::IndirectCalls
+                        ? std::string_view{"indirect"}
+                        : std::string_view{"calls"};
+                const double shown_confidence =
+                    detail::trace_hop_confidence(hop);
                 out += std::format(
                     "    --{}--> {:<28} {}",
                     kind,
                     row ? row->qualified_name : "?",
                     row ? location_of(*row) : "?");
-                out += dispatch_note(hop.dispatch_status, hop.confidence);
-                counts.add(hop.dispatch_status);
+                out += dispatch_note(
+                    hop.dispatch_source,
+                    hop.indirect_tier,
+                    hop.dispatch_status,
+                    shown_confidence);
+                counts.add(hop.dispatch_status, hop.indirect_tier);
                 out += '\n';
             }
         }
@@ -432,19 +500,20 @@ export namespace cg::cli::render
                 if (dispatch_visible && i > 0)
                 {
                     const cg::graph::TraceHop& h = result.hops[i];
-                    hop.set(
-                        "viaType",
-                        h.via == cg::db::EdgeType::VirtualDispatch
-                            ? std::string_view{"virtual_dispatch"}
-                            : std::string_view{"calls"});
-                    hop.set(
-                        "dispatchStatus",
-                        dispatch_status_name(h.dispatch_status));
-                    if (h.dispatch_status == DispatchStatus::Inferred)
-                    {
-                        hop.set("dispatchConfidence", h.confidence);
-                    }
-                    counts.add(h.dispatch_status);
+                    const std::string_view     via =
+                        h.via == cg::db::EdgeType::Calls
+                            ? std::string_view{"calls"}
+                            : dispatch_source_name(h.dispatch_source);
+                    const double shown_confidence =
+                        detail::trace_hop_confidence(h);
+                    hop.set("viaType", via);
+                    dispatch_json_fields(
+                        hop,
+                        h.dispatch_source,
+                        h.indirect_tier,
+                        h.dispatch_status,
+                        shown_confidence);
+                    counts.add(h.dispatch_status, h.indirect_tier);
                 }
                 hops.add(std::move(hop));
             }

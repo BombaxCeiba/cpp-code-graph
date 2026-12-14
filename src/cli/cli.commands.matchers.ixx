@@ -15,6 +15,7 @@ import std;
 import cg.util;
 import cg.db.schema;
 import cg.db.store;
+import cg.db.query;
 import cg.db.query.lookup;
 import cg.db.query.members;
 import cg.db.query.stats;
@@ -306,6 +307,62 @@ export namespace cg::cli
                 owned.begin(),
                 owned.end()};
             return cg::db::address_taken_hints(store, keys);
+        }
+
+        /**
+         * @brief 目标及其覆盖族成员的回调注册边（按目标读取，去重排序）。
+         *
+         * @internal 复用查询核心的按目标读取接口；注册边证明该目标被
+         *           注册为回调，不构成调用关系。同一注册者同一站点只
+         *           保留一条，按注册者、站点文件、站点行排序。
+         */
+        [[nodiscard]]
+        auto callback_registrar_sites(
+            cg::db::GraphStore&               store,
+            const cg::db::SymbolRow&          target,
+            const std::vector<cg::db::SymId>& family)
+            -> std::vector<cg::db::EdgeRow>
+        {
+            std::vector<cg::db::SymId> targets{target.id};
+            for (const cg::db::SymId id : family)
+            {
+                cg::util::push_unique(targets, id);
+            }
+            std::vector<cg::db::EdgeRow> out;
+            for (const cg::db::SymId id : targets)
+            {
+                for (const cg::db::EdgeRow& e :
+                     cg::db::callback_registrars_of(store, id))
+                {
+                    const bool duplicate = std::ranges::any_of(
+                        out,
+                        [&](const cg::db::EdgeRow& seen)
+                        {
+                            return seen.src == e.src
+                                   && seen.site_file == e.site_file
+                                   && seen.site_line == e.site_line;
+                        });
+                    if (!duplicate)
+                    {
+                        out.push_back(e);
+                    }
+                }
+            }
+            std::ranges::sort(
+                out,
+                [](const cg::db::EdgeRow& a, const cg::db::EdgeRow& b)
+                {
+                    if (a.src != b.src)
+                    {
+                        return a.src < b.src;
+                    }
+                    if (a.site_file != b.site_file)
+                    {
+                        return a.site_file < b.site_file;
+                    }
+                    return a.site_line < b.site_line;
+                });
+            return out;
         }
 
     } // namespace detail

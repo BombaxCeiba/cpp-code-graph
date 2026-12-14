@@ -92,7 +92,8 @@ CREATE TABLE edge_types (
 INSERT INTO edge_types (type_id, name) VALUES
     (0, 'calls'), (1, 'extends'), (2, 'overrides'),
     (3, 'type_alias'), (4, 'friend_of'), (5, 'specializes'),
-    (6, 'uses'), (7, 'virtual_dispatch'), (8, 'callback_reg');
+    (6, 'uses'), (7, 'virtual_dispatch'), (8, 'callback_reg'),
+    (9, 'indirect_calls');
 
 -- --------------------------------------------------------------- files ----
 -- One row per source/header file ever touched by the indexer. The path text
@@ -228,7 +229,9 @@ CREATE TABLE edges (
     attrs        INTEGER NOT NULL DEFAULT 0,   -- bitfield, see §3
     confidence   REAL NOT NULL DEFAULT 1.0,    -- static calls are always 1.0;
                  -- virtual_dispatch edges use 1.0 / 0.7 / 0.4 / 0.0;
-                 -- other deferred edges (e.g. type_alias) use 1.0 / 0.7 / 0.4
+                 -- callback_reg uses 0.7; indirect_calls uses 0.8 (exact) /
+                 -- 0.7 (candidate); other deferred edges (e.g. type_alias)
+                 -- use 1.0 / 0.7 / 0.4
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -351,22 +354,51 @@ CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
 -- "_nearest_converged" suffix (all dynamic types resolved and their nearest
 -- overrides converge to one implementation: lifted to Medium 0.7).
 --
--- Indirect calls (function pointers / member pointers / dependent callees)
--- emit no dispatch edge; their call_sites row has indirect=1 and
--- fallback_reason='indirect_call'.
+-- callback_reg edges (type_id = 8): one row per (registrar function,
+-- callback target, registration site), confidence 0.7. A registrar is not
+-- a caller: these edges never enter callers/callees/impact/trace/changes;
+-- context renders them as their own callback_reg group (text labels
+-- "registered by"/"registers"; JSON callbackRegistration: true), and the
+-- callers zero-caller hint names the registrars.
 --
--- Read-side semantics (query commands, default precise mode): an edge with
--- confidence >= 0.7 (1.0 / 0.7) is evidence; at that (caller, site_file, site_line) the
--- proven target replaces the statically resolved family over-approximation
--- (guarded by the calls edge's virtual bit and the target's implementation
--- set). confidence = 0.4 is a weak inference below the default evidence
--- threshold: it names no dynamic target and does not replace the family
--- approximation. confidence = 0.0 is a family marker, never evidence: it
--- suppresses nothing, adds no fan-in, never participates in path finding, and
--- is shown only with --dispatch-fallback. User-visible states are
--- dispatchStatus = "inferred" | "family_estimate" | "none"; only inferred
--- entries carry dispatchConfidence. --no-dispatch is the byte-identical
--- static view (no virtual_dispatch rows at all).
+-- indirect_calls edges (type_id = 9): one row per (caller function,
+-- resolved target, site). attrs bits 0x30 carry the resolution tier:
+-- indirect_exact (0x10, unique target, confidence 0.8) or
+-- indirect_candidate (0x20, one of a bounded multi-target set, confidence
+-- 0.7). The tier is judged by these attribute bits, never by the numeric
+-- confidence. Read-side semantics: exact edges are first-class inferred
+-- call relations in the default precise mode across callers, callees,
+-- context, impact, trace and changes (including multi-hop walks); candidate
+-- edges are hidden by default and disclosed only with --dispatch-fallback
+-- as downgraded entries (indirectTier = "candidate", dispatchStatus =
+-- "none") that never enter impact/changes impacted/direct/transitive/
+-- fan_in/risk_score. --no-dispatch consumes neither virtual_dispatch nor
+-- indirect_calls edges.
+--
+-- Unresolved indirect calls emit neither a dispatch nor an indirect_calls
+-- edge; their call_sites row has indirect=1 and
+-- fallback_reason='indirect_call'. Resolved indirect calls have no virtual
+-- family, so they emit no virtual_dispatch edge.
+--
+-- Read-side semantics (query commands, default precise mode): a
+-- virtual_dispatch edge with confidence >= 0.7 (1.0 / 0.7) is evidence; at
+-- that (caller, site_file, site_line) the proven target replaces the
+-- statically resolved family over-approximation (guarded by the calls
+-- edge's virtual bit and the target's implementation set). confidence =
+-- 0.4 is a weak inference below the default evidence threshold: it names
+-- no dynamic target and does not replace the family approximation.
+-- confidence = 0.0 is a family marker, never evidence: it suppresses
+-- nothing, adds no fan-in, never participates in path finding, and is shown
+-- only with --dispatch-fallback. User-visible states are dispatchStatus =
+-- "inferred" | "family_estimate" | "none", with dispatchSource =
+-- "virtual_dispatch" | "indirect_calls" when a source applies and
+-- indirectTier = "exact" | "candidate" for indirect edges or candidate
+-- chains. Inferred entries and indirect-tier entries carry
+-- dispatchConfidence; family estimates expose no numeric confidence;
+-- candidate disclosures keep dispatchStatus "none" and are not counted in
+-- risk. The dispatch summary JSON adds indirectExact / indirectCandidate
+-- when nonzero. --no-dispatch is the byte-identical static view (no
+-- virtual_dispatch or indirect_calls rows consumed).
 
 -- ------------------------------------------------------- analysis_slots ----
 -- schema v12: L2 fixed-point terminal state per propagation slot
@@ -647,7 +679,14 @@ template argument count. For `uses`: bits 0-2 hold the declaration-site
 flavor that produced the edge (0 field, 1 param, 2 return, 3 local,
 4 variable); when a parameter and the return type reference the same record
 on one line the site folds (occurrences counts the repeats) and attrs keeps
-the first flavor in walk order (return, then params, then locals).
+the first flavor in walk order (return, then params, then locals). For
+`indirect_calls`: bits 4-5 (`0x10` / `0x20`, mask `0x30`) hold the
+resolution tier — `0x10` unique target (confidence 0.8), `0x20` one of a
+bounded multi-target set (confidence 0.7); queries judge the tier by these
+bits, never by the numeric confidence. For `virtual_dispatch`: bits 0-2
+carry dispatch kind, bit 3 (`0x08`) inferred evidence, bit 4 (`0x10`)
+family-level fallback. `callback_reg` uses no attrs bits (confidence 0.7
+is the contract weight).
 
 Merge rule for attribute bits when the same site row is observed more than
 once (`cg::db::merge_edge_attrs`): only call edges OR the direct-call

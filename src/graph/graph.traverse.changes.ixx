@@ -52,19 +52,24 @@ export namespace cg::graph
             cg::db::EdgeType::Uses};
 
         /**
-         * @brief changes 的 B 精确一步：calls 按站点抑制 + 正面派发入边。
+         * @brief changes 在精确派发模式下的传播一步：有派发证据的调用点用
+         *        推断目标替代静态家族过近似（不与静态边并存），静态调用按
+         *        站点抑制，正面派发入边与精确档间接调用入边作为一等消费者
+         *        关系。
          *
          * @internal
          * - 静态 CALLS 边应用与 Up 走查相同的站点守卫；被替换的引用不再计入。
          * - 正面派发入边 C -> cur 是一等消费者关系（状态 inferred）；0.0 标记
          *   永不加入成员集合。
+         * - 精确档间接调用入边是一等消费者关系；候选档仅在回退模式披露。
          * - override 双向跳仍保留契约传播，标 family estimate。
          */
         [[nodiscard]]
         inline auto changes_step_precise(
             cg::db::GraphStore&  store,
             cg::db::SymId        id,
-            const DispatchIndex& dispatch) -> std::vector<WalkContribution>
+            const DispatchIndex& dispatch,
+            DispatchMode         mode) -> std::vector<WalkContribution>
         {
             std::vector<WalkContribution> out;
             for (const cg::db::EdgeRow& e : cg::db::edges_of(
@@ -138,9 +143,96 @@ export namespace cg::graph
                      .confidence = e.confidence,
                      .dispatch_confidence = e.confidence,
                      .attrs = e.attrs,
-                     .has_dispatch = true});
+                     .has_dispatch = true,
+                     .dispatch_source = DispatchSource::VirtualDispatch});
+            }
+            for (const std::size_t idx : dispatch.indirect_incoming(id))
+            {
+                const DispatchEdgeRow& e = dispatch.indirect_edge(idx);
+                const IndirectTier tier = visible_indirect_tier(e.attrs, mode);
+                if (tier == IndirectTier::None)
+                {
+                    continue;
+                }
+                out.push_back(indirect_contribution(e, tier, e.src, id, 0));
             }
             return out;
+        }
+
+        /** @internal 精确传播单趟走查的产物：按最短深度到达的消费者。 */
+        struct ChangesPrecisePass
+        {
+            std::unordered_map<cg::db::SymId, ChangesEntry> reached;
+            bool                                            truncated = false;
+        };
+
+        /**
+         * @brief changes 精确传播的单趟走查。
+         *
+         * @internal mode 决定间接调用档位可见性：非候选趟传 Precise，只走
+         * 非候选关系；回退趟传 Fallback，候选档间接边沿链降档传播。
+         */
+        [[nodiscard]]
+        inline auto changes_precise_pass(
+            cg::db::GraphStore&                      store,
+            const std::vector<cg::db::SymId>&        seeds,
+            const std::unordered_set<cg::db::SymId>& seed_set,
+            int                                      depth,
+            DispatchMode                             mode,
+            const DispatchIndex& dispatch) -> ChangesPrecisePass
+        {
+            ChangesPrecisePass                               pass;
+            std::unordered_map<cg::db::SymId, cg::db::SymId> origin;
+            std::vector<cg::db::SymId>                       frontier{seeds};
+            std::unordered_set<cg::db::SymId>                visited{seed_set};
+            for (const cg::db::SymId s : seeds)
+            {
+                origin.emplace(s, s);
+            }
+            for (int d = 1; d <= depth && !frontier.empty(); ++d)
+            {
+                std::map<cg::db::SymId, WalkContribution> best;
+                for (const cg::db::SymId cur : frontier)
+                {
+                    const auto [cur_candidate, cur_candidate_confidence] =
+                        candidate_link_state(pass.reached, cur);
+                    for (const WalkContribution& c :
+                         changes_step_precise(store, cur, dispatch, mode))
+                    {
+                        consider_walk(
+                            best,
+                            c,
+                            cur_candidate,
+                            cur_candidate_confidence);
+                    }
+                }
+                std::vector<cg::db::SymId> next;
+                for (auto& [other, c] : best)
+                {
+                    if (!visited.insert(other).second)
+                    {
+                        continue;
+                    }
+                    const cg::db::SymId seed = origin.at(c.via_id);
+                    pass.reached.emplace(
+                        other,
+                        ChangesEntry{
+                            .id = other,
+                            .depth = d,
+                            .seed = seed,
+                            .via_id = c.via_id,
+                            .dispatch_status = c.status,
+                            .via_type = c.via,
+                            .dispatch_confidence = c.dispatch_confidence,
+                            .dispatch_source = c.dispatch_source,
+                            .indirect_tier = c.indirect_tier});
+                    origin.emplace(other, seed);
+                    next.push_back(other);
+                }
+                frontier = std::move(next);
+                pass.truncated = !frontier.empty();
+            }
+            return pass;
         }
 
         /**
@@ -208,16 +300,9 @@ export namespace cg::graph
             }
         }
 
-        std::unordered_map<cg::db::SymId, ChangesEntry>  reached;
-        std::unordered_map<cg::db::SymId, cg::db::SymId> origin;
-        std::vector<cg::db::SymId>                       frontier{out.seeds};
-        std::unordered_set<cg::db::SymId>                visited{seed_set};
-        for (const cg::db::SymId s : out.seeds)
-        {
-            origin.emplace(s, s);
-        }
-        std::optional<detail::DispatchIndex> dispatch;
-        const bool                           precise =
+        std::unordered_map<cg::db::SymId, ChangesEntry> reached;
+        std::optional<detail::DispatchIndex>            dispatch;
+        const bool                                      precise =
             mode == DispatchMode::Precise || mode == DispatchMode::Fallback;
         if (precise)
         {
@@ -229,11 +314,49 @@ export namespace cg::graph
             // Additive 旧模式不构造索引（vd 边直读库），标注从同一 meta 取。
             out.dispatch_stale_files = detail::dispatch_stale_count(store);
         }
-        for (int d = 1; d <= depth && !frontier.empty(); ++d)
+        if (precise)
         {
-            std::vector<cg::db::SymId> next;
-            if (!precise)
+            detail::ChangesPrecisePass pass = detail::changes_precise_pass(
+                store,
+                out.seeds,
+                seed_set,
+                depth,
+                DispatchMode::Precise,
+                *dispatch);
+            reached = std::move(pass.reached);
+            out.truncated = pass.truncated;
+            if (mode == DispatchMode::Fallback)
             {
+                detail::ChangesPrecisePass candidate =
+                    detail::changes_precise_pass(
+                        store,
+                        out.seeds,
+                        seed_set,
+                        depth,
+                        DispatchMode::Fallback,
+                        *dispatch);
+                for (auto& [id, entry] : candidate.reached)
+                {
+                    if (!reached.contains(id))
+                    {
+                        reached.emplace(id, std::move(entry));
+                    }
+                }
+                out.truncated = out.truncated || candidate.truncated;
+            }
+        }
+        else
+        {
+            std::unordered_map<cg::db::SymId, cg::db::SymId> origin;
+            std::vector<cg::db::SymId>        frontier{out.seeds};
+            std::unordered_set<cg::db::SymId> visited{seed_set};
+            for (const cg::db::SymId s : out.seeds)
+            {
+                origin.emplace(s, s);
+            }
+            for (int d = 1; d <= depth && !frontier.empty(); ++d)
+            {
+                std::vector<cg::db::SymId> next;
                 for (const cg::db::SymId cur : frontier)
                 {
                     for (const cg::db::EdgeAggRow& e :
@@ -254,50 +377,25 @@ export namespace cg::graph
                         }
                     }
                 }
+                frontier = std::move(next);
+                out.truncated = !frontier.empty();
             }
-            else
-            {
-                std::map<cg::db::SymId, detail::WalkContribution> best;
-                for (const cg::db::SymId cur : frontier)
-                {
-                    for (const detail::WalkContribution& c :
-                         detail::changes_step_precise(store, cur, *dispatch))
-                    {
-                        detail::consider_contribution(best, c);
-                    }
-                }
-                for (auto& [other, c] : best)
-                {
-                    if (!visited.insert(other).second)
-                    {
-                        continue;
-                    }
-                    const cg::db::SymId seed = origin.at(c.via_id);
-                    reached.emplace(
-                        other,
-                        ChangesEntry{
-                            .id = other,
-                            .depth = d,
-                            .seed = seed,
-                            .via_id = c.via_id,
-                            .dispatch_status = c.status,
-                            .via_type = c.via,
-                            .dispatch_confidence = c.dispatch_confidence});
-                    origin.emplace(other, seed);
-                    next.push_back(other);
-                }
-            }
-            frontier = std::move(next);
-            out.truncated = !frontier.empty();
         }
 
         out.consumers.reserve(reached.size());
         for (auto& [id, entry] : reached)
         {
             entry.fan_in = fan_in_of(store, id, precise ? &*dispatch : nullptr);
-            const std::int64_t score =
-                (entry.depth == 1 ? 3 : 1) + entry.fan_in;
-            entry.risk = detail::risk_from_score(score);
+            if (entry.indirect_tier == IndirectTier::Candidate)
+            {
+                entry.risk = Risk::Unknown;
+            }
+            else
+            {
+                const std::int64_t score =
+                    (entry.depth == 1 ? 3 : 1) + entry.fan_in;
+                entry.risk = detail::risk_from_score(score);
+            }
             out.consumers.push_back(entry);
         }
         std::ranges::sort(
@@ -305,16 +403,22 @@ export namespace cg::graph
             [](const ChangesEntry& a, const ChangesEntry& b)
             { return a.depth != b.depth ? a.depth < b.depth : a.id < b.id; });
 
+        std::int64_t accepted = 0;
         for (const ChangesEntry& e : out.consumers)
         {
+            if (e.indirect_tier == IndirectTier::Candidate)
+            {
+                ++out.candidate;
+                continue;
+            }
+            ++accepted;
             if (e.depth == 1)
             {
                 ++out.direct;
                 out.fan_in += e.fan_in;
             }
         }
-        out.transitive =
-            static_cast<std::int64_t>(out.consumers.size()) - out.direct;
+        out.transitive = accepted - out.direct;
         out.risk_score = 3 * out.direct + out.transitive + out.fan_in;
         if (out.direct == 0)
         {

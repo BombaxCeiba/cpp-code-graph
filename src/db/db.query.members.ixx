@@ -188,6 +188,25 @@ namespace cg::db
         return edges_of(store, sym, false, EdgeType::Extends);
     }
 
+    /**
+     * @brief 以 target 为回调目标的 callback_reg 注册边（按目标读取注册者）。
+     *
+     * @param store  图数据库句柄。
+     * @param target 回调目标符号编号。
+     * @return 指向 target 的回调注册边行；每行的 src 是注册动作所在函数，
+     *         site_file/site_line 是注册调用点。注册者不是调用者，这些边
+     *         只用于上下文分组与零调用者提示，不参与调用走查。
+     */
+    export auto callback_registrars_of(GraphStore& store, SymId target)
+        -> std::vector<EdgeRow>
+    {
+        return edges_of(
+            store,
+            target,
+            /*outgoing=*/false,
+            EdgeType::CallbackReg);
+    }
+
     /** @brief 成员行带上来源标注：own 或继承自哪个基类。 */
     export struct MemberRow
     {

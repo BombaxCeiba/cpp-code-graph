@@ -6351,6 +6351,1735 @@ namespace
         "cli.index_summary_template_budget_render",
         &index_summary_template_budget_render};
 
+    using JsonView = std::optional<json::ValueView>;
+
+    /** @brief 取 JSON 对象成员；对象缺失或不是对象时返回空。 */
+    [[nodiscard]]
+    auto json_member(JsonView object, std::string_view key) -> JsonView
+    {
+        if (!object.has_value() || !object->is_object())
+        {
+            return std::nullopt;
+        }
+        return object->get(key);
+    }
+
+    /** @brief JSON 对象某成员是否为期望字符串。 */
+    [[nodiscard]]
+    auto json_string_equals(
+        JsonView         object,
+        std::string_view key,
+        std::string_view want) -> bool
+    {
+        const JsonView value = json_member(object, key);
+        return value.has_value() && value->is_string()
+               && value->as_string() == want;
+    }
+
+    /** @brief JSON 对象某成员是否为期望整数。 */
+    [[nodiscard]]
+    auto json_int_equals(
+        JsonView         object,
+        std::string_view key,
+        std::int64_t     want) -> bool
+    {
+        const JsonView value = json_member(object, key);
+        return value.has_value() && value->is_number()
+               && value->as_int() == want;
+    }
+
+    /** @brief JSON 对象某成员是否为期望布尔值。 */
+    [[nodiscard]]
+    auto json_bool_equals(JsonView object, std::string_view key, bool want)
+        -> bool
+    {
+        const JsonView value = json_member(object, key);
+        return value.has_value() && value->is_bool()
+               && value->as_bool() == want;
+    }
+
+    /** @brief JSON 对象是否带有某成员。 */
+    [[nodiscard]]
+    auto json_has_member(JsonView object, std::string_view key) -> bool
+    {
+        return json_member(object, key).has_value();
+    }
+
+    /** @brief 在 JSON 数组里按 qualified_name 找条目。 */
+    [[nodiscard]]
+    auto json_find_named(JsonView array, std::string_view name) -> JsonView
+    {
+        if (!array.has_value() || !array->is_array())
+        {
+            return std::nullopt;
+        }
+        for (std::size_t i = 0; i < array->size(); ++i)
+        {
+            const JsonView item = array->at(i);
+            if (json_string_equals(item, "qualified_name", name))
+            {
+                return item;
+            }
+        }
+        return std::nullopt;
+    }
+
+    /** @brief 合成渲染语料的符号编号集合。 */
+    struct CliQuerySeed
+    {
+        db::FileId  file = 0;
+        std::string stem;
+        db::SymId   chain_a = 0;
+        db::SymId   chain_c = 0;
+        db::SymId   chain_d = 0;
+        db::SymId   chain_e = 0;
+        db::SymId   exact_src = 0;
+        db::SymId   exact_static = 0;
+        db::SymId   exact_dst = 0;
+        db::SymId   cand_src = 0;
+        db::SymId   cand_static = 0;
+        db::SymId   cand_dst = 0;
+        db::SymId   pure_src = 0;
+        db::SymId   pure_dst = 0;
+        db::SymId   cb_reg = 0;
+        db::SymId   cb_target = 0;
+        std::string cb_target_key;
+    };
+
+    /** @brief 写入合成语料的函数符号行。 */
+    [[nodiscard]]
+    auto put_cli_fn_symbol(
+        db::GraphStore&    store,
+        const db::FileId   file,
+        const std::string& stem,
+        const std::string& name,
+        int                line) -> db::SymId
+    {
+        return store.upsert_symbol(
+            {.unique_key = std::format("function||{}|{}", name, stem),
+             .kind = db::SymbolKind::Function,
+             .name = name,
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = file,
+             .line = line,
+             .col = 1});
+    }
+
+    /** @brief 写入合成语料的一条边。 */
+    void put_cli_edge(
+        db::GraphStore&  store,
+        const db::FileId file,
+        db::SymId        from,
+        db::SymId        to,
+        db::EdgeType     type,
+        int              line,
+        std::uint32_t    attrs = 0,
+        double           confidence = 1.0)
+    {
+        store.upsert_edge(
+            {.src = from,
+             .dst = to,
+             .type = type,
+             .site_file = file,
+             .site_line = line,
+             .attrs = attrs,
+             .confidence = confidence});
+    }
+
+    /**
+     * @brief 准备渲染与命令行用例共用的合成图：精确多跳链、精确/静态
+     *        混合目标、候选/静态混合目标、纯候选目标、回调注册目标与
+     *        普通零调用者目标各一组，隔离成独立符号。
+     */
+    [[nodiscard]]
+    auto seed_cli_query_fixture(db::GraphStore& store) -> CliQuerySeed
+    {
+        CliQuerySeed seed;
+        seed.stem = "e:/synthetic/cli_indirect_fixture.cpp";
+        seed.file = store.upsert_file(seed.stem);
+        seed.chain_a =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "chain_a", 1);
+        seed.chain_c =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "chain_c", 10);
+        seed.chain_d =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "chain_d", 20);
+        seed.chain_e =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "chain_e", 30);
+        seed.exact_src =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "exact_src", 40);
+        seed.exact_static =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "exact_static", 50);
+        seed.exact_dst =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "exact_dst", 60);
+        seed.cand_src =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "cand_src", 70);
+        seed.cand_static =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "cand_static", 80);
+        seed.cand_dst =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "cand_dst", 90);
+        seed.pure_src =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "pure_src", 100);
+        seed.pure_dst =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "pure_dst", 110);
+        seed.cb_reg =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "cb_reg", 120);
+        seed.cb_target =
+            put_cli_fn_symbol(store, seed.file, seed.stem, "cb_target", 130);
+        (void)
+            put_cli_fn_symbol(store, seed.file, seed.stem, "plain_target", 140);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.chain_a,
+            seed.chain_c,
+            db::EdgeType::IndirectCalls,
+            200,
+            db::edge_attrs::indirect_exact,
+            0.8);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.chain_c,
+            seed.chain_d,
+            db::EdgeType::IndirectCalls,
+            210,
+            db::edge_attrs::indirect_exact,
+            0.8);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.chain_d,
+            seed.chain_e,
+            db::EdgeType::Calls,
+            220);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.exact_src,
+            seed.exact_dst,
+            db::EdgeType::IndirectCalls,
+            230,
+            db::edge_attrs::indirect_exact,
+            0.8);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.exact_static,
+            seed.exact_dst,
+            db::EdgeType::Calls,
+            231);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.cand_src,
+            seed.cand_dst,
+            db::EdgeType::IndirectCalls,
+            240,
+            db::edge_attrs::indirect_candidate,
+            0.7);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.cand_static,
+            seed.cand_dst,
+            db::EdgeType::Calls,
+            241);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.pure_src,
+            seed.pure_dst,
+            db::EdgeType::IndirectCalls,
+            250,
+            db::edge_attrs::indirect_candidate,
+            0.7);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.cb_reg,
+            seed.cb_target,
+            db::EdgeType::CallbackReg,
+            101,
+            0,
+            0.7);
+        seed.cb_target_key =
+            cg::db::get_symbol(store, seed.cb_target)->unique_key;
+        store.upsert_type_hint(
+            {.owner_id = seed.cb_reg,
+             .var_name = "#addr",
+             .file_id = seed.file,
+             .line = 55,
+             .col = 1,
+             .type_keys = std::span<const std::string>{},
+             .source = 6,
+             .confidence = 3,
+             .fallback_reason = "",
+             .param_index = -1,
+             .related_var = "",
+             .related_key = seed.cb_target_key});
+        return seed;
+    }
+
+    /** @brief 在临时目录下建出查询用配置库文件路径（仅建目录）。 */
+    [[nodiscard]]
+    auto cli_query_db_path(const std::filesystem::path& root)
+        -> std::filesystem::path
+    {
+        const std::filesystem::path cfg_dir = root / "main";
+        std::error_code             ec;
+        std::filesystem::create_directories(cfg_dir, ec);
+        return cfg_dir / "ccg.db";
+    }
+
+    /**
+     * @brief 六个查询渲染的精确档间接调用契约：来源标记、把握、JSON
+     *        字段、多跳传播、风险分与直接计数、调用点坐标。
+     */
+    void indirect_query_render_contract(R& r)
+    {
+        db::GraphStore     store{":memory:"};
+        const CliQuerySeed seed = seed_cli_query_fixture(store);
+        const auto         row_d = db::get_symbol(store, seed.chain_d);
+        cg::test::check(r, row_d.has_value(), "fixture target exists");
+
+        const cg::graph::NeighborsResult nb =
+            cg::graph::callers(store, seed.chain_d, 2);
+        const std::string nt = cg::cli::render::neighbors_text(
+            true,
+            *row_d,
+            nb,
+            store,
+            std::nullopt,
+            {});
+        cg::test::check(
+            r,
+            nt.find("[indirect call 0.80]") != std::string::npos
+                && nt.find(
+                       "dispatch: 2 inferred (2 via indirect calls), 0 "
+                       "family estimate, 0 static")
+                       != std::string::npos,
+            "callers marks exact indirect hops with source and confidence");
+        const std::string nj = cg::cli::render::neighbors_json(
+            true,
+            *row_d,
+            2,
+            nb,
+            store,
+            std::nullopt,
+            {});
+        const json::Document ndoc = json::Document::parse(nj);
+        const JsonView       n_entries = ndoc.root().get("entries");
+        const JsonView       c_entry = json_find_named(n_entries, "chain_c");
+        const JsonView       a_entry = json_find_named(n_entries, "chain_a");
+        cg::test::check(
+            r,
+            n_entries.has_value() && n_entries->size() == 2
+                && json_string_equals(c_entry, "dispatchStatus", "inferred")
+                && json_string_equals(
+                    c_entry,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(c_entry, "indirectTier", "exact")
+                && json_string_equals(c_entry, "viaType", "indirect_calls")
+                && json_int_equals(c_entry, "depth", 1)
+                && json_string_equals(
+                    a_entry,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_int_equals(a_entry, "depth", 2),
+            "callers JSON carries indirect source/tier across two hops");
+        cg::test::check(
+            r,
+            c_entry.has_value()
+                && json_has_member(c_entry, "dispatchConfidence")
+                && nj.find("\"dispatchConfidence\":0.8") != std::string::npos
+                && json_int_equals(
+                    ndoc.root().get("dispatch"),
+                    "indirectExact",
+                    2),
+            "callers JSON exact indirect confidence and summary count");
+
+        const cg::graph::ContextView ctx = cg::graph::context(
+            store,
+            seed.chain_d,
+            false,
+            cg::graph::DispatchMode::Precise);
+        const std::string ctext = cg::cli::render::context_text(store, ctx, {});
+        cg::test::check(
+            r,
+            ctext.find("\n  indirect call") != std::string::npos
+                && ctext.find("[indirect call 0.80]") != std::string::npos
+                && ctext.find("\n  indirect_calls") == std::string::npos,
+            "context labels exact indirect edges separately from calls");
+        const json::Document cdoc = json::Document::parse(
+            cg::cli::render::context_json(ctx, store, {}));
+        const JsonView c_group =
+            json_member(cdoc.root().get("incoming"), "indirect_calls");
+        cg::test::check(
+            r,
+            c_group.has_value() && c_group->size() == 1
+                && json_string_equals(
+                    c_group->at(0),
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(c_group->at(0), "indirectTier", "exact")
+                && json_string_equals(
+                    c_group->at(0),
+                    "dispatchStatus",
+                    "inferred"),
+            "context JSON groups indirect_calls with exact metadata");
+
+        const cg::graph::ImpactResult imp = cg::graph::impact(
+            store,
+            seed.chain_d,
+            cg::graph::Direction::Up,
+            2,
+            false,
+            cg::graph::DispatchMode::Precise);
+        const std::string it = cg::cli::render::impact_text(
+            *row_d,
+            cg::graph::Direction::Up,
+            imp,
+            store,
+            std::nullopt,
+            {});
+        cg::test::check(
+            r,
+            imp.direct == 1 && imp.impacted == 2 && imp.fan_in == 1
+                && imp.risk_score == 5
+                && it.find("impacted 2 (direct: 1, at depth 2: 1)")
+                       != std::string::npos
+                && it.find("score    5 (3*direct 1 + transitive 1 + fan-in 1)")
+                       != std::string::npos
+                && it.find("[indirect call 0.80]") != std::string::npos,
+            "impact counts exact indirect edges in direct/risk/fan-in");
+        const json::Document idoc = json::Document::parse(
+            cg::cli::render::impact_json(
+                *row_d,
+                cg::graph::Direction::Up,
+                2,
+                imp,
+                store,
+                std::nullopt,
+                {}));
+        const JsonView i_levels = idoc.root().get("byDepth");
+        const JsonView i_c = i_levels.has_value() && i_levels->size() >= 1
+                                 ? json_find_named(
+                                       json_member(i_levels->at(0), "symbols"),
+                                       "chain_c")
+                                 : JsonView{};
+        const JsonView i_a = i_levels.has_value() && i_levels->size() >= 2
+                                 ? json_find_named(
+                                       json_member(i_levels->at(1), "symbols"),
+                                       "chain_a")
+                                 : JsonView{};
+        cg::test::check(
+            r,
+            json_int_equals(idoc.root(), "direct", 1)
+                && json_int_equals(idoc.root(), "riskScore", 5)
+                && json_string_equals(i_c, "dispatchSource", "indirect_calls")
+                && json_string_equals(i_c, "indirectTier", "exact")
+                && json_string_equals(i_a, "dispatchSource", "indirect_calls")
+                && json_int_equals(json_member(i_c, "callSite"), "line", 210)
+                && json_int_equals(json_member(i_a, "callSite"), "line", 200)
+                && json_int_equals(
+                    idoc.root().get("dispatch"),
+                    "indirectExact",
+                    2),
+            "impact JSON keeps exact indirect counts and hop sites");
+
+        const cg::graph::TraceResult tr = cg::graph::trace(
+            store,
+            seed.chain_a,
+            seed.chain_e,
+            10,
+            cg::graph::DispatchMode::Precise);
+        const auto row_a = db::get_symbol(store, seed.chain_a);
+        const auto row_e = db::get_symbol(store, seed.chain_e);
+        cg::test::check(
+            r,
+            tr.found && row_a.has_value() && row_e.has_value(),
+            "trace finds the mixed indirect/direct chain");
+        const std::string tt =
+            cg::cli::render::trace_text(*row_a, *row_e, tr, store);
+        cg::test::check(
+            r,
+            tt.find("--indirect-->") != std::string::npos
+                && tt.find("[indirect call 0.80]") != std::string::npos
+                && tt.find("--calls-->") != std::string::npos
+                && tt.find(
+                       "dispatch: 2 inferred (2 via indirect calls), 0 "
+                       "family estimate, 1 static")
+                       != std::string::npos,
+            "trace marks indirect hops and summary counts separately");
+        const json::Document tdoc = json::Document::parse(
+            cg::cli::render::trace_json(*row_a, *row_e, tr, store));
+        const JsonView t_hops = tdoc.root().get("hops");
+        cg::test::check(
+            r,
+            t_hops.has_value() && t_hops->size() == 4
+                && json_string_equals(
+                    t_hops->at(1),
+                    "viaType",
+                    "indirect_calls")
+                && json_string_equals(
+                    t_hops->at(1),
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(t_hops->at(1), "indirectTier", "exact")
+                && json_string_equals(
+                    t_hops->at(2),
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(t_hops->at(3), "viaType", "calls")
+                && json_string_equals(t_hops->at(3), "dispatchStatus", "none")
+                && !json_has_member(t_hops->at(3), "dispatchSource"),
+            "trace JSON distinguishes indirect and static hops");
+
+        const std::array<db::SymId, 1> seeds{seed.chain_d};
+        const cg::graph::ChangesResult ch = cg::graph::changes(
+            store,
+            seeds,
+            2,
+            cg::graph::DispatchMode::Precise);
+        cg::cli::render::ChangesInputs cin;
+        cin.depth = 2;
+        cin.result = ch;
+        const std::string cht = cg::cli::render::changes_text(cin, store);
+        cg::test::check(
+            r,
+            ch.direct == 1 && ch.transitive == 1 && ch.fan_in == 1
+                && ch.risk_score == 5
+                && cht.find("consumers 2 (direct 1, transitive 1)")
+                       != std::string::npos
+                && cht.find("[indirect call 0.80]") != std::string::npos,
+            "changes treats exact indirect callers as consumers");
+        const json::Document chdoc =
+            json::Document::parse(cg::cli::render::changes_json(cin, store));
+        const JsonView ch_c =
+            json_find_named(chdoc.root().get("consumers"), "chain_c");
+        cg::test::check(
+            r,
+            json_int_equals(chdoc.root(), "direct", 1)
+                && json_int_equals(chdoc.root(), "riskScore", 5)
+                && json_string_equals(ch_c, "dispatchSource", "indirect_calls")
+                && json_string_equals(ch_c, "indirectTier", "exact")
+                && json_string_equals(ch_c, "dispatchStatus", "inferred")
+                && json_string_equals(ch_c, "viaType", "indirect_calls"),
+            "changes JSON marks exact indirect consumers");
+    }
+
+    const cg::test::Registrar reg_indirect_render{
+        "cli.render.indirect_exact_queries",
+        &indirect_query_render_contract};
+
+    /** @brief 在影响面 JSON 的 byDepth 第 index 层里按名字找条目。 */
+    [[nodiscard]]
+    auto json_impact_symbol(
+        JsonView         by_depth,
+        std::size_t      index,
+        std::string_view name) -> JsonView
+    {
+        if (!by_depth.has_value() || !by_depth->is_array()
+            || index >= by_depth->size())
+        {
+            return std::nullopt;
+        }
+        return json_find_named(
+            json_member(by_depth->at(index), "symbols"),
+            name);
+    }
+
+    /**
+     * @brief 候选档间接调用的邻域与影响面渲染：默认隐藏且不计风险，
+     *        回退模式带降档标记并计入候选计数但不进风险分。
+     */
+    void indirect_candidate_query_render_contract(R& r)
+    {
+        db::GraphStore     store{":memory:"};
+        const CliQuerySeed seed = seed_cli_query_fixture(store);
+        const auto         row_cand = db::get_symbol(store, seed.cand_dst);
+        const auto         row_pure = db::get_symbol(store, seed.pure_dst);
+        cg::test::check(
+            r,
+            row_cand.has_value() && row_pure.has_value(),
+            "candidate fixture targets exist");
+
+        const cg::graph::NeighborsResult nb_default =
+            cg::graph::callers(store, seed.cand_dst, 2);
+        const std::string nt_default = cg::cli::render::neighbors_text(
+            true,
+            *row_cand,
+            nb_default,
+            store,
+            std::nullopt,
+            {});
+        const json::Document njd = json::Document::parse(
+            cg::cli::render::neighbors_json(
+                true,
+                *row_cand,
+                2,
+                nb_default,
+                store,
+                std::nullopt,
+                {}));
+        cg::test::check(
+            r,
+            nb_default.entries.size() == 1
+                && nt_default.find("cand_src") == std::string::npos
+                && nt_default.find("candidate") == std::string::npos
+                && nt_default.find("[indirect") == std::string::npos
+                && njd.root().get("entries")->size() == 1
+                && !json_has_member(
+                    njd.root().get("entries")->at(0),
+                    "indirectTier"),
+            "default precise hides candidate indirect edges");
+
+        const cg::graph::NeighborsResult nb_fb = cg::graph::callers(
+            store,
+            seed.cand_dst,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const std::string nt_fb = cg::cli::render::neighbors_text(
+            true,
+            *row_cand,
+            nb_fb,
+            store,
+            std::nullopt,
+            {});
+        const json::Document fbd = json::Document::parse(
+            cg::cli::render::neighbors_json(
+                true,
+                *row_cand,
+                2,
+                nb_fb,
+                store,
+                std::nullopt,
+                {}));
+        const JsonView fb_entry =
+            json_find_named(fbd.root().get("entries"), "cand_src");
+        cg::test::check(
+            r,
+            nb_fb.entries.size() == 2
+                && nt_fb.find("cand_src") != std::string::npos
+                && nt_fb.find("[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && nt_fb.find(
+                       "dispatch: 0 inferred, 0 family estimate, 1 "
+                       "static, 1 indirect candidate downgraded (not "
+                       "counted)")
+                       != std::string::npos
+                && json_string_equals(fb_entry, "dispatchStatus", "none")
+                && json_string_equals(
+                    fb_entry,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(fb_entry, "indirectTier", "candidate")
+                && json_has_member(fb_entry, "dispatchConfidence")
+                && !json_has_member(fb_entry, "viaType")
+                && json_int_equals(
+                    fbd.root().get("dispatch"),
+                    "indirectCandidate",
+                    1),
+            "fallback discloses candidate indirect callers with downgrade mark");
+
+        const cg::graph::NeighborsResult pure_fb = cg::graph::callers(
+            store,
+            seed.pure_dst,
+            1,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const std::string pure_text = cg::cli::render::neighbors_text(
+            true,
+            *row_pure,
+            pure_fb,
+            store,
+            std::nullopt,
+            {});
+        cg::test::check(
+            r,
+            pure_fb.entries.size() == 1
+                && pure_fb.entries.front().indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && pure_text.find(
+                       "[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && pure_text.find("1 indirect candidate downgraded")
+                       != std::string::npos,
+            "fallback adds entries reachable only through candidate edges");
+
+        const cg::graph::ImpactResult imp_default = cg::graph::impact(
+            store,
+            seed.cand_dst,
+            cg::graph::Direction::Up,
+            2,
+            false,
+            cg::graph::DispatchMode::Precise);
+        const cg::graph::ImpactResult imp_fb = cg::graph::impact(
+            store,
+            seed.cand_dst,
+            cg::graph::Direction::Up,
+            2,
+            false,
+            cg::graph::DispatchMode::Fallback);
+        const std::string imp_fb_text = cg::cli::render::impact_text(
+            *row_cand,
+            cg::graph::Direction::Up,
+            imp_fb,
+            store,
+            std::nullopt,
+            {});
+        const json::Document imp_fbd = json::Document::parse(
+            cg::cli::render::impact_json(
+                *row_cand,
+                cg::graph::Direction::Up,
+                2,
+                imp_fb,
+                store,
+                std::nullopt,
+                {}));
+        const JsonView imp_fb_src =
+            json_impact_symbol(imp_fbd.root().get("byDepth"), 0, "cand_src");
+        cg::test::check(
+            r,
+            imp_default.candidate == 0 && imp_default.direct == 1
+                && imp_default.impacted == 1 && imp_fb.direct == 1
+                && imp_fb.impacted == 1 && imp_fb.candidate == 1
+                && imp_fb.fan_in == 0 && imp_fb.risk_score == 3
+                && imp_fb_text.find("impacted 1 (direct: 1, candidates: 1)")
+                       != std::string::npos
+                && imp_fb_text.find(
+                       "[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && json_int_equals(imp_fbd.root(), "candidateCount", 1)
+                && json_int_equals(imp_fbd.root(), "direct", 1)
+                && json_int_equals(imp_fbd.root(), "riskScore", 3)
+                && json_string_equals(imp_fb_src, "indirectTier", "candidate")
+                && json_string_equals(
+                    imp_fb_src,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_int_equals(
+                    json_member(imp_fb_src, "callSite"),
+                    "line",
+                    240),
+            "impact candidate disclosure keeps risk and direct counts clean");
+
+        const cg::graph::ImpactResult imp_pure = cg::graph::impact(
+            store,
+            seed.pure_dst,
+            cg::graph::Direction::Up,
+            2,
+            false,
+            cg::graph::DispatchMode::Fallback);
+        const std::string imp_pure_text = cg::cli::render::impact_text(
+            *row_pure,
+            cg::graph::Direction::Up,
+            imp_pure,
+            store,
+            std::nullopt,
+            {});
+        const json::Document imp_pured = json::Document::parse(
+            cg::cli::render::impact_json(
+                *row_pure,
+                cg::graph::Direction::Up,
+                2,
+                imp_pure,
+                store,
+                std::nullopt,
+                {}));
+        cg::test::check(
+            r,
+            imp_pure.direct == 0 && imp_pure.impacted == 0
+                && imp_pure.candidate == 1 && imp_pure.risk_score == 0
+                && imp_pure.risk == cg::graph::Risk::Unknown
+                && imp_pure_text.find("risk     UNKNOWN") != std::string::npos
+                && imp_pure_text.find("impacted 0 (direct: 0, candidates: 1)")
+                       != std::string::npos
+                && json_int_equals(imp_pured.root(), "candidateCount", 1)
+                && json_int_equals(imp_pured.root(), "impactedCount", 0)
+                && json_int_equals(imp_pured.root(), "riskScore", 0)
+                && json_string_equals(imp_pured.root(), "risk", "UNKNOWN"),
+            "pure candidate impact stays UNKNOWN and uncounted");
+    }
+
+    /**
+     * @brief 候选档间接调用的寻路、变更传播与上下文分组：默认不披露，
+     *        回退模式带候选标记且不计入风险。
+     */
+    void indirect_candidate_walk_render_contract(R& r)
+    {
+        db::GraphStore               store{":memory:"};
+        const CliQuerySeed           seed = seed_cli_query_fixture(store);
+        const cg::graph::TraceResult tr_precise = cg::graph::trace(
+            store,
+            seed.pure_src,
+            seed.pure_dst,
+            10,
+            cg::graph::DispatchMode::Precise);
+        const cg::graph::TraceResult tr_fb = cg::graph::trace(
+            store,
+            seed.pure_src,
+            seed.pure_dst,
+            10,
+            cg::graph::DispatchMode::Fallback);
+        const auto row_psrc = db::get_symbol(store, seed.pure_src);
+        const auto row_pdst = db::get_symbol(store, seed.pure_dst);
+        cg::test::check(
+            r,
+            !tr_precise.found && tr_fb.found && row_psrc.has_value()
+                && row_pdst.has_value(),
+            "candidate trace hop only exists in fallback");
+        const std::string tr_text =
+            cg::cli::render::trace_text(*row_psrc, *row_pdst, tr_fb, store);
+        const json::Document trd = json::Document::parse(
+            cg::cli::render::trace_json(*row_psrc, *row_pdst, tr_fb, store));
+        cg::test::check(
+            r,
+            tr_text.find("--indirect-->") != std::string::npos
+                && tr_text.find("[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && tr_text.find(
+                       "dispatch: 0 inferred, 0 family estimate, 0 "
+                       "static, 1 indirect candidate downgraded")
+                       != std::string::npos
+                && trd.root().get("hops")->size() == 2
+                && json_string_equals(
+                    trd.root().get("hops")->at(1),
+                    "viaType",
+                    "indirect_calls")
+                && json_string_equals(
+                    trd.root().get("hops")->at(1),
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(
+                    trd.root().get("hops")->at(1),
+                    "indirectTier",
+                    "candidate"),
+            "trace fallback marks the candidate hop as downgraded");
+
+        const std::array<db::SymId, 1> seeds{seed.cand_dst};
+        const cg::graph::ChangesResult ch_default = cg::graph::changes(
+            store,
+            seeds,
+            2,
+            cg::graph::DispatchMode::Precise);
+        const cg::graph::ChangesResult ch_fb = cg::graph::changes(
+            store,
+            seeds,
+            2,
+            cg::graph::DispatchMode::Fallback);
+        cg::cli::render::ChangesInputs cin;
+        cin.depth = 2;
+        cin.result = ch_fb;
+        const std::string ch_text = cg::cli::render::changes_text(cin, store);
+        const json::Document chd =
+            json::Document::parse(cg::cli::render::changes_json(cin, store));
+        const JsonView ch_src =
+            json_find_named(chd.root().get("consumers"), "cand_src");
+        cg::test::check(
+            r,
+            ch_default.candidate == 0 && ch_default.consumers.size() == 1
+                && ch_fb.direct == 1 && ch_fb.transitive == 0
+                && ch_fb.candidate == 1 && ch_fb.fan_in == 0
+                && ch_fb.risk_score == 3
+                && ch_text.find(
+                       "consumers 2 (direct 1, transitive 0, candidates 1)")
+                       != std::string::npos
+                && ch_text.find("[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && json_int_equals(chd.root(), "candidateCount", 1)
+                && json_int_equals(chd.root(), "riskScore", 3)
+                && json_string_equals(ch_src, "risk", "UNKNOWN")
+                && json_string_equals(ch_src, "dispatchStatus", "none")
+                && json_string_equals(
+                    ch_src,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(ch_src, "indirectTier", "candidate"),
+            "changes fallback discloses candidate consumers without risk");
+
+        const cg::graph::ContextView ctx_precise = cg::graph::context(
+            store,
+            seed.cand_dst,
+            false,
+            cg::graph::DispatchMode::Precise);
+        const cg::graph::ContextView ctx_fb = cg::graph::context(
+            store,
+            seed.cand_dst,
+            false,
+            cg::graph::DispatchMode::Fallback);
+        const std::string ctx_fb_text =
+            cg::cli::render::context_text(store, ctx_fb, {});
+        const json::Document ctx_precised = json::Document::parse(
+            cg::cli::render::context_json(ctx_precise, store, {}));
+        const json::Document ctx_fbd = json::Document::parse(
+            cg::cli::render::context_json(ctx_fb, store, {}));
+        const JsonView ctx_grp =
+            json_member(ctx_fbd.root().get("incoming"), "indirect_calls");
+        cg::test::check(
+            r,
+            !json_member(ctx_precised.root().get("incoming"), "indirect_calls")
+                    .has_value()
+                && ctx_fb_text.find(
+                       "[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && ctx_grp.has_value() && ctx_grp->size() == 1
+                && json_string_equals(
+                    ctx_grp->at(0),
+                    "indirectTier",
+                    "candidate")
+                && json_string_equals(
+                    ctx_grp->at(0),
+                    "dispatchSource",
+                    "indirect_calls"),
+            "context hides candidates by default and marks them in fallback");
+    }
+
+    /**
+     * @brief 纯静态视图与取址证据措辞：Off 不消费间接关系、不打印新
+     *        标注，地址证据行在精确模式与纯静态各用各的措辞。
+     */
+    void indirect_static_off_render_contract(R& r)
+    {
+        db::GraphStore     store{":memory:"};
+        const CliQuerySeed seed = seed_cli_query_fixture(store);
+        const auto         row_exact = db::get_symbol(store, seed.exact_dst);
+        cg::test::check(
+            r,
+            row_exact.has_value(),
+            "static fixture target exists");
+
+        const std::vector<std::string_view> keys{seed.cb_target_key};
+        const auto sites = db::address_taken_hints(store, keys);
+        const auto row_cb = db::get_symbol(store, seed.cb_target);
+        cg::test::check(
+            r,
+            sites.size() == 1 && row_cb.has_value(),
+            "address-taken evidence fixture exists");
+        const std::string addr_precise = cg::cli::render::address_taken_text(
+            store,
+            *row_cb,
+            sites,
+            cg::graph::DispatchMode::Precise);
+        const std::string addr_off = cg::cli::render::address_taken_text(
+            store,
+            *row_cb,
+            sites,
+            cg::graph::DispatchMode::Off);
+        cg::test::check(
+            r,
+            addr_precise.find("address-taken: &cb_target appears at")
+                    != std::string::npos
+                && addr_precise.find(
+                       "unresolved calls through function or member pointers "
+                       "are not visible")
+                       != std::string::npos
+                && addr_off.find("address-taken: &cb_target appears at")
+                       != std::string::npos
+                && addr_off.find(
+                       "calls through function or member pointers are not "
+                       "visible")
+                       != std::string::npos
+                && addr_off.find("unresolved calls through function")
+                       == std::string::npos,
+            "address-taken evidence wording distinguishes static view");
+
+        const cg::graph::NeighborsResult ex_precise =
+            cg::graph::callers(store, seed.exact_dst, 1);
+        const cg::graph::NeighborsResult ex_off = cg::graph::callers(
+            store,
+            seed.exact_dst,
+            1,
+            true,
+            cg::graph::DispatchMode::Off);
+        const std::string ex_off_text = cg::cli::render::neighbors_text(
+            true,
+            *row_exact,
+            ex_off,
+            store,
+            std::nullopt,
+            {});
+        const json::Document ex_offd = json::Document::parse(
+            cg::cli::render::neighbors_json(
+                true,
+                *row_exact,
+                1,
+                ex_off,
+                store,
+                std::nullopt,
+                {}));
+        cg::test::check(
+            r,
+            ex_precise.entries.size() == 2 && ex_off.entries.size() == 1
+                && ex_off_text.find("exact_static") != std::string::npos
+                && ex_off_text.find("exact_src") == std::string::npos
+                && ex_off_text.find("[indirect") == std::string::npos
+                && ex_off_text.find("dispatch:") == std::string::npos
+                && ex_offd.root().get("entries")->size() == 1
+                && json_string_equals(
+                    ex_offd.root().get("entries")->at(0),
+                    "qualified_name",
+                    "exact_static")
+                && !json_has_member(
+                    ex_offd.root().get("entries")->at(0),
+                    "dispatchStatus")
+                && !json_has_member(
+                    ex_offd.root().get("entries")->at(0),
+                    "dispatchSource")
+                && !json_has_member(
+                    ex_offd.root().get("entries")->at(0),
+                    "indirectTier")
+                && !json_has_member(ex_offd.root(), "dispatch"),
+            "no-dispatch callers stay pure static without indirect fields");
+
+        const cg::graph::ImpactResult imp_ex_precise = cg::graph::impact(
+            store,
+            seed.exact_dst,
+            cg::graph::Direction::Up,
+            1,
+            false,
+            cg::graph::DispatchMode::Precise);
+        const cg::graph::ImpactResult imp_ex_off = cg::graph::impact(
+            store,
+            seed.exact_dst,
+            cg::graph::Direction::Up,
+            1,
+            false,
+            cg::graph::DispatchMode::Off);
+        const json::Document imp_ex_offd = json::Document::parse(
+            cg::cli::render::impact_json(
+                *row_exact,
+                cg::graph::Direction::Up,
+                1,
+                imp_ex_off,
+                store,
+                std::nullopt,
+                {}));
+        cg::test::check(
+            r,
+            imp_ex_precise.direct == 2 && imp_ex_precise.fan_in == 0
+                && imp_ex_precise.risk_score == 6 && imp_ex_off.direct == 1
+                && imp_ex_off.fan_in == 0 && imp_ex_off.risk_score == 3
+                && !json_has_member(imp_ex_offd.root(), "dispatch")
+                && !json_has_member(
+                    json_impact_symbol(
+                        imp_ex_offd.root().get("byDepth"),
+                        0,
+                        "exact_static"),
+                    "dispatchSource"),
+            "no-dispatch impact keeps the static direct and risk score");
+
+        const cg::graph::ContextView ctx_off = cg::graph::context(
+            store,
+            seed.chain_d,
+            false,
+            cg::graph::DispatchMode::Off);
+        const std::string ctx_off_text =
+            cg::cli::render::context_text(store, ctx_off, {});
+        const json::Document ctx_offd = json::Document::parse(
+            cg::cli::render::context_json(ctx_off, store, {}));
+        const JsonView ctx_off_grp =
+            json_member(ctx_offd.root().get("incoming"), "indirect_calls");
+        cg::test::check(
+            r,
+            ctx_off_text.find("indirect_calls") != std::string::npos
+                && ctx_off_text.find("[indirect call") == std::string::npos
+                && ctx_off_grp.has_value() && ctx_off_grp->size() == 1
+                && !json_has_member(ctx_off_grp->at(0), "dispatchStatus")
+                && !json_has_member(ctx_off_grp->at(0), "dispatchSource")
+                && !json_has_member(ctx_off_grp->at(0), "indirectTier")
+                && !json_has_member(ctx_offd.root(), "dispatch"),
+            "no-dispatch context keeps raw edge labels without new markers");
+    }
+
+    const cg::test::Registrar reg_indirect_candidate_render{
+        "cli.render.indirect_candidate_queries",
+        &indirect_candidate_query_render_contract};
+    const cg::test::Registrar reg_indirect_candidate_walk{
+        "cli.render.indirect_candidate_walk",
+        &indirect_candidate_walk_render_contract};
+    const cg::test::Registrar reg_indirect_static_off{
+        "cli.render.indirect_static_off",
+        &indirect_static_off_render_contract};
+
+    /**
+     * @brief 命令行开关路径的渲染：默认精确档、回退候选档与纯静态视图。
+     */
+    void indirect_cli_command_modes(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-indirect-modes")};
+        const fs::path db_file = cli_query_db_path(scratch.base / "db");
+        {
+            db::GraphStore store{db_file.string()};
+            (void)seed_cli_query_fixture(store);
+        }
+        const std::string out_dir = (scratch.base / "db").string();
+
+        const CapturedCli ex_def = capture_cli(
+            scratch.base,
+            "ex_def",
+            {"callers", "exact_dst", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ex_def.rc == 0 && ex_def.out.find("exact_src") != std::string::npos
+                && ex_def.out.find("exact_static") != std::string::npos
+                && ex_def.out.find("[indirect call 0.80]") != std::string::npos
+                && ex_def.out.find(
+                       "dispatch: 1 inferred (1 via indirect call), 0 family "
+                       "estimate, 1 static")
+                       != std::string::npos,
+            "default callers command shows exact indirect caller and marker");
+
+        const CapturedCli ex_def_j = capture_cli(
+            scratch.base,
+            "ex_def_j",
+            {"callers",
+             "exact_dst",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ex_def_jd = json::Document::parse(ex_def_j.out);
+        const JsonView       ex_def_src =
+            json_find_named(ex_def_jd.root().get("entries"), "exact_src");
+        cg::test::check(
+            r,
+            ex_def_j.rc == 0 && ex_def_jd.root().get("entries")->size() == 2
+                && json_string_equals(
+                    ex_def_src,
+                    "dispatchSource",
+                    "indirect_calls")
+                && json_string_equals(ex_def_src, "indirectTier", "exact")
+                && json_string_equals(ex_def_src, "dispatchStatus", "inferred")
+                && json_has_member(ex_def_src, "dispatchConfidence"),
+            "default callers JSON exposes indirect source and confidence");
+
+        const CapturedCli ex_off = capture_cli(
+            scratch.base,
+            "ex_off",
+            {"callers",
+             "exact_dst",
+             "--no-dispatch",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const CapturedCli ex_off_j = capture_cli(
+            scratch.base,
+            "ex_off_j",
+            {"callers",
+             "exact_dst",
+             "--no-dispatch",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ex_off_jd = json::Document::parse(ex_off_j.out);
+        cg::test::check(
+            r,
+            ex_off.rc == 0
+                && ex_off.out.find("exact_static") != std::string::npos
+                && ex_off.out.find("exact_src") == std::string::npos
+                && ex_off.out.find("[indirect") == std::string::npos
+                && ex_off.out.find("dispatch:") == std::string::npos
+                && ex_off_j.rc == 0
+                && ex_off_jd.root().get("entries")->size() == 1
+                && !json_has_member(
+                    ex_off_jd.root().get("entries")->at(0),
+                    "dispatchSource")
+                && !json_has_member(ex_off_jd.root(), "dispatch"),
+            "no-dispatch callers command matches the pure static view");
+
+        const CapturedCli cand_def = capture_cli(
+            scratch.base,
+            "cand_def",
+            {"callers", "cand_dst", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            cand_def.rc == 0
+                && cand_def.out.find("cand_static") != std::string::npos
+                && cand_def.out.find("cand_src") == std::string::npos
+                && cand_def.out.find("candidate") == std::string::npos
+                && cand_def.out.find("[indirect") == std::string::npos,
+            "default callers command hides candidate indirect callers");
+
+        const CapturedCli cand_fb = capture_cli(
+            scratch.base,
+            "cand_fb",
+            {"callers",
+             "cand_dst",
+             "--dispatch-fallback",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const CapturedCli cand_fb_j = capture_cli(
+            scratch.base,
+            "cand_fb_j",
+            {"callers",
+             "cand_dst",
+             "--dispatch-fallback",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document cand_fbd = json::Document::parse(cand_fb_j.out);
+        const JsonView       cand_fb_entry =
+            json_find_named(cand_fbd.root().get("entries"), "cand_src");
+        cg::test::check(
+            r,
+            cand_fb.rc == 0 && cand_fb.out.find("cand_src") != std::string::npos
+                && cand_fb.out.find(
+                       "[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && cand_fb.out.find("1 indirect candidate downgraded")
+                       != std::string::npos
+                && json_string_equals(
+                    cand_fb_entry,
+                    "indirectTier",
+                    "candidate")
+                && json_string_equals(cand_fb_entry, "dispatchStatus", "none")
+                && json_int_equals(
+                    cand_fbd.root().get("dispatch"),
+                    "indirectCandidate",
+                    1),
+            "fallback callers command discloses candidate with downgrade mark");
+
+        const CapturedCli imp_fb_j = capture_cli(
+            scratch.base,
+            "imp_fb_j",
+            {"impact",
+             "cand_dst",
+             "--direction",
+             "up",
+             "--depth",
+             "2",
+             "--dispatch-fallback",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document imp_fbd = json::Document::parse(imp_fb_j.out);
+        cg::test::check(
+            r,
+            imp_fb_j.rc == 0
+                && json_int_equals(imp_fbd.root(), "candidateCount", 1)
+                && json_int_equals(imp_fbd.root(), "direct", 1)
+                && json_int_equals(imp_fbd.root(), "riskScore", 3)
+                && json_string_equals(
+                    json_impact_symbol(
+                        imp_fbd.root().get("byDepth"),
+                        0,
+                        "cand_src"),
+                    "indirectTier",
+                    "candidate"),
+            "fallback impact JSON keeps candidate count outside risk");
+
+        const CapturedCli imp_ex_def = capture_cli(
+            scratch.base,
+            "imp_ex_def",
+            {"impact",
+             "exact_dst",
+             "--direction",
+             "up",
+             "--depth",
+             "1",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const CapturedCli imp_ex_off = capture_cli(
+            scratch.base,
+            "imp_ex_off",
+            {"impact",
+             "exact_dst",
+             "--direction",
+             "up",
+             "--depth",
+             "1",
+             "--no-dispatch",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document imp_ex_defd =
+            json::Document::parse(imp_ex_def.out);
+        const json::Document imp_ex_offd =
+            json::Document::parse(imp_ex_off.out);
+        cg::test::check(
+            r,
+            imp_ex_def.rc == 0 && imp_ex_off.rc == 0
+                && json_int_equals(imp_ex_defd.root(), "direct", 2)
+                && json_int_equals(imp_ex_defd.root(), "fanIn", 0)
+                && json_int_equals(imp_ex_defd.root(), "riskScore", 6)
+                && json_int_equals(imp_ex_offd.root(), "direct", 1)
+                && json_int_equals(imp_ex_offd.root(), "fanIn", 0)
+                && json_int_equals(imp_ex_offd.root(), "riskScore", 3)
+                && !json_has_member(imp_ex_offd.root(), "dispatch"),
+            "impact command exact offset vanishes under no-dispatch");
+
+        const CapturedCli ctx_def = capture_cli(
+            scratch.base,
+            "ctx_def",
+            {"context", "chain_d", "-o", out_dir, "--config", "main"});
+        const CapturedCli ctx_off = capture_cli(
+            scratch.base,
+            "ctx_off",
+            {"context",
+             "chain_d",
+             "--no-dispatch",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        cg::test::check(
+            r,
+            ctx_def.rc == 0 && ctx_off.rc == 0
+                && ctx_def.out.find("\n  indirect call") != std::string::npos
+                && ctx_def.out.find("[indirect call 0.80]") != std::string::npos
+                && ctx_off.out.find("\n  indirect_calls") != std::string::npos
+                && ctx_off.out.find("[indirect call") == std::string::npos,
+            "context command separates indirect label from static raw view");
+
+        const CapturedCli tr_fb = capture_cli(
+            scratch.base,
+            "tr_fb",
+            {"trace",
+             "pure_src",
+             "pure_dst",
+             "--dispatch-fallback",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const CapturedCli tr_def = capture_cli(
+            scratch.base,
+            "tr_def",
+            {"trace",
+             "pure_src",
+             "pure_dst",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        cg::test::check(
+            r,
+            tr_fb.rc == 0
+                && tr_fb.out.find("--indirect-->") != std::string::npos
+                && tr_fb.out.find(
+                       "[indirect call candidate 0.70 · not counted]")
+                       != std::string::npos
+                && tr_def.rc == 1
+                && tr_def.err.find("no path from pure_src to pure_dst")
+                       != std::string::npos,
+            "trace command follows candidate hop only with fallback");
+    }
+
+    const cg::test::Registrar reg_indirect_cli_modes{
+        "cli.commands.indirect_dispatch_modes",
+        &indirect_cli_command_modes};
+
+    /**
+     * @brief 回退模式影响面叠加 --exclude-glob：重算计数时区分候选档条目，
+     *        通配项不匹配、只过滤候选条目、只过滤静态条目三种情况下计数与
+     *        列表一致。
+     */
+    void impact_fallback_exclude_glob_cli(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-impact-glob")};
+        const fs::path db_file = cli_query_db_path(scratch.base / "db");
+        {
+            db::GraphStore    store{db_file.string()};
+            const std::string target_stem = "e:/synthetic/glob_target.cpp";
+            const db::FileId  target_file = store.upsert_file(target_stem);
+            const db::SymId   target = put_cli_fn_symbol(
+                store,
+                target_file,
+                target_stem,
+                "glob_target",
+                1);
+            const std::string cand_stem = "e:/synthetic/glob_cand/cand.cpp";
+            const db::FileId  cand_file = store.upsert_file(cand_stem);
+            const db::SymId   cand = put_cli_fn_symbol(
+                store,
+                cand_file,
+                cand_stem,
+                "glob_cand_src",
+                10);
+            const std::string static_stem =
+                "e:/synthetic/glob_static/static.cpp";
+            const db::FileId static_file = store.upsert_file(static_stem);
+            const db::SymId  stat = put_cli_fn_symbol(
+                store,
+                static_file,
+                static_stem,
+                "glob_static_src",
+                20);
+            put_cli_edge(
+                store,
+                cand_file,
+                cand,
+                target,
+                db::EdgeType::IndirectCalls,
+                100,
+                db::edge_attrs::indirect_candidate,
+                0.7);
+            put_cli_edge(
+                store,
+                static_file,
+                stat,
+                target,
+                db::EdgeType::Calls,
+                110);
+        }
+        const std::string out_dir = (scratch.base / "db").string();
+        const CapturedCli no_match = capture_cli(
+            scratch.base,
+            "no_match",
+            {"impact",
+             "glob_target",
+             "--direction",
+             "up",
+             "--depth",
+             "1",
+             "--dispatch-fallback",
+             "--exclude-glob",
+             "none_match/**",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document no_match_d = json::Document::parse(no_match.out);
+        cg::test::check(
+            r,
+            no_match.rc == 0
+                && json_int_equals(no_match_d.root(), "impactedCount", 1)
+                && json_int_equals(no_match_d.root(), "direct", 1)
+                && json_int_equals(no_match_d.root(), "transitive", 0)
+                && json_int_equals(no_match_d.root(), "candidateCount", 1)
+                && json_int_equals(no_match_d.root(), "riskScore", 3)
+                && no_match_d.root()
+                           .get("byDepth")
+                           ->at(0)
+                           ->get("symbols")
+                           ->size()
+                       == 2,
+            "unused exclude-glob keeps fallback candidate counts consistent");
+
+        const CapturedCli cand_only = capture_cli(
+            scratch.base,
+            "cand_only",
+            {"impact",
+             "glob_target",
+             "--direction",
+             "up",
+             "--depth",
+             "1",
+             "--dispatch-fallback",
+             "--exclude-glob",
+             "glob_cand/**",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document cand_only_d = json::Document::parse(cand_only.out);
+        cg::test::check(
+            r,
+            cand_only.rc == 0
+                && json_int_equals(cand_only_d.root(), "impactedCount", 1)
+                && json_int_equals(cand_only_d.root(), "direct", 1)
+                && json_int_equals(cand_only_d.root(), "transitive", 0)
+                && !json_has_member(cand_only_d.root(), "candidateCount")
+                && json_int_equals(cand_only_d.root(), "riskScore", 3)
+                && cand_only_d.root()
+                           .get("byDepth")
+                           ->at(0)
+                           ->get("symbols")
+                           ->size()
+                       == 1
+                && json_impact_symbol(
+                       cand_only_d.root().get("byDepth"),
+                       0,
+                       "glob_static_src")
+                       .has_value()
+                && !json_impact_symbol(
+                        cand_only_d.root().get("byDepth"),
+                        0,
+                        "glob_cand_src")
+                        .has_value(),
+            "exclude-glob filtering the candidate drops candidate count only");
+
+        const CapturedCli static_only = capture_cli(
+            scratch.base,
+            "static_only",
+            {"impact",
+             "glob_target",
+             "--direction",
+             "up",
+             "--depth",
+             "1",
+             "--dispatch-fallback",
+             "--exclude-glob",
+             "glob_static/**",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document static_only_d =
+            json::Document::parse(static_only.out);
+        cg::test::check(
+            r,
+            static_only.rc == 0
+                && json_int_equals(static_only_d.root(), "impactedCount", 0)
+                && json_int_equals(static_only_d.root(), "direct", 0)
+                && json_int_equals(static_only_d.root(), "transitive", 0)
+                && json_int_equals(static_only_d.root(), "candidateCount", 1)
+                && json_int_equals(static_only_d.root(), "riskScore", 3)
+                && static_only_d.root()
+                           .get("byDepth")
+                           ->at(0)
+                           ->get("symbols")
+                           ->size()
+                       == 1
+                && json_impact_symbol(
+                       static_only_d.root().get("byDepth"),
+                       0,
+                       "glob_cand_src")
+                       .has_value(),
+            "exclude-glob filtering static entries keeps candidate count "
+            "separate");
+    }
+
+    const cg::test::Registrar reg_impact_fallback_glob{
+        "cli.commands.impact_fallback_exclude_glob",
+        &impact_fallback_exclude_glob_cli};
+
+    /**
+     * @brief 零调用者提示的新文案、取址证据行与回调注册提示；context
+     *        独立分组回调注册边且不把注册者当调用者。
+     */
+    void zero_callers_callback_hint_cli(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{
+            fs::absolute(fs::temp_directory_path() / "ccg-cli-callback-hint")};
+        const fs::path db_file = cli_query_db_path(scratch.base / "db");
+        CliQuerySeed   seed;
+        {
+            db::GraphStore store{db_file.string()};
+            seed = seed_cli_query_fixture(store);
+        }
+        const std::string out_dir = (scratch.base / "db").string();
+
+        const CapturedCli zero = capture_cli(
+            scratch.base,
+            "zero",
+            {"callers", "cb_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            zero.rc == 1
+                && zero.out.find(
+                       "unresolved indirect calls through function/member "
+                       "pointers (still not visible)")
+                       != std::string::npos
+                && zero.out.find("never indexed") == std::string::npos
+                && zero.out.find("address-taken: &cb_target appears at")
+                       != std::string::npos
+                && zero.out.find("cli_indirect_fixture.cpp:55")
+                       != std::string::npos
+                && zero.out.find(
+                       "unresolved calls through function or member pointers "
+                       "are not visible")
+                       != std::string::npos
+                && zero.out.find(
+                       "callback registration: registered as a callback by "
+                       "cb_reg")
+                       != std::string::npos
+                && zero.out.find("cli_indirect_fixture.cpp:101")
+                       != std::string::npos,
+            "zero callers text names unresolved indirect calls, evidence and "
+            "callback registration");
+
+        const CapturedCli zero_off = capture_cli(
+            scratch.base,
+            "zero_off",
+            {"callers",
+             "cb_target",
+             "--no-dispatch",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        cg::test::check(
+            r,
+            zero_off.rc == 1
+                && zero_off.out.find(
+                       "indirect calls through function/member pointers "
+                       "(never indexed)")
+                       != std::string::npos
+                && zero_off.out.find("still not visible") == std::string::npos
+                && zero_off.out.find(
+                       "calls through function or member pointers are not "
+                       "visible")
+                       != std::string::npos
+                && zero_off.out.find("unresolved calls through function")
+                       == std::string::npos
+                && zero_off.out.find("callback registration:")
+                       == std::string::npos
+                && zero_off.out.find("registered as a callback")
+                       == std::string::npos,
+            "no-dispatch zero callers restores the pre-dispatch wording and "
+            "omits the callback hint");
+        const CapturedCli zero_off_j = capture_cli(
+            scratch.base,
+            "zero_off_j",
+            {"callers",
+             "cb_target",
+             "--no-dispatch",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document zero_off_jd =
+            json::Document::parse(zero_off_j.out);
+        cg::test::check(
+            r,
+            zero_off_j.rc == 1
+                && !json_has_member(zero_off_jd.root(), "callbackRegistrars"),
+            "no-dispatch zero callers JSON omits callbackRegistrars");
+
+        const CapturedCli zero_j = capture_cli(
+            scratch.base,
+            "zero_j",
+            {"callers",
+             "cb_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document zd = json::Document::parse(zero_j.out);
+        const JsonView       reason = zd.root().get("no_callers_reason");
+        const JsonView       regs = zd.root().get("callbackRegistrars");
+        const JsonView       taken = zd.root().get("addressTaken");
+        cg::test::check(
+            r,
+            zero_j.rc == 1 && json_int_equals(zd.root(), "total", 0)
+                && json_bool_equals(reason, "pointer_calls_invisible", true)
+                && json_bool_equals(reason, "sibling_dispatch_possible", false)
+                && json_bool_equals(reason, "member_address_taken", true)
+                && regs.has_value() && regs->size() == 1
+                && json_int_equals(regs->at(0), "uid", seed.cb_reg)
+                && json_string_equals(regs->at(0), "qualified_name", "cb_reg")
+                && json_int_equals(regs->at(0), "line", 101)
+                && json_has_member(regs->at(0), "confidence")
+                && taken.has_value() && taken->size() == 1
+                && json_int_equals(taken->at(0), "line", 55),
+            "zero callers JSON carries callback registrars and evidence");
+
+        const CapturedCli plain = capture_cli(
+            scratch.base,
+            "plain",
+            {"callers", "plain_target", "-o", out_dir, "--config", "main"});
+        const CapturedCli plain_j = capture_cli(
+            scratch.base,
+            "plain_j",
+            {"callers",
+             "plain_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document pjd = json::Document::parse(plain_j.out);
+        cg::test::check(
+            r,
+            plain.rc == 1
+                && plain.out.find(
+                       "unresolved indirect calls through function/member "
+                       "pointers (still not visible)")
+                       != std::string::npos
+                && plain.out.find("callback registration:") == std::string::npos
+                && plain.out.find("address-taken:") == std::string::npos
+                && plain_j.rc == 1
+                && !json_has_member(pjd.root(), "callbackRegistrars")
+                && !json_has_member(pjd.root(), "addressTaken"),
+            "zero callers without callback registration omits the hint");
+
+        const CapturedCli ctx_text = capture_cli(
+            scratch.base,
+            "ctx_text",
+            {"context", "cb_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_text.rc == 0
+                && ctx_text.out.find("\n  registered by") != std::string::npos
+                && ctx_text.out.find("cb_reg") != std::string::npos
+                && ctx_text.out.find("cli_indirect_fixture.cpp:101")
+                       != std::string::npos
+                && ctx_text.out.find("callback_reg") == std::string::npos,
+            "context text shows callback registration as its own relation");
+
+        const CapturedCli ctx_json = capture_cli(
+            scratch.base,
+            "ctx_json",
+            {"context",
+             "cb_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ctxd = json::Document::parse(ctx_json.out);
+        const JsonView       in_cb =
+            json_member(ctxd.root().get("incoming"), "callback_reg");
+        cg::test::check(
+            r,
+            ctx_json.rc == 0 && in_cb.has_value() && in_cb->size() == 1
+                && json_int_equals(in_cb->at(0), "uid", seed.cb_reg)
+                && json_bool_equals(in_cb->at(0), "callbackRegistration", true)
+                && json_int_equals(in_cb->at(0), "line", 101)
+                && json_string_equals(in_cb->at(0), "dispatchStatus", "none")
+                && !json_has_member(in_cb->at(0), "dispatchSource")
+                && !json_has_member(in_cb->at(0), "indirectTier")
+                && !json_member(ctxd.root().get("outgoing"), "callback_reg")
+                        .has_value(),
+            "context JSON groups callback_reg entries with registration flag");
+
+        const CapturedCli ctx_reg = capture_cli(
+            scratch.base,
+            "ctx_reg",
+            {"context", "cb_reg", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_reg.rc == 0
+                && ctx_reg.out.find("\n  registers") != std::string::npos
+                && ctx_reg.out.find("cb_target") != std::string::npos
+                && ctx_reg.out.find("callback_reg") == std::string::npos,
+            "context outgoing callback registration reads as registers");
+    }
+
+    const cg::test::Registrar reg_zero_callers_callback{
+        "cli.commands.zero_callers_callback_hint",
+        &zero_callers_callback_hint_cli};
+
 } // namespace
 
 // NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit

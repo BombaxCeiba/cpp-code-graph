@@ -14,8 +14,16 @@ confidence + fallback) when it does not. Query commands use that evidence by
 default (precise mode): confidence >= 0.7 evidence (1.0 / 0.7) replaces the
 override-family over-approximation at the call site; 0.4 weak inference and
 0.0 markers are not evidence, and results without proven evidence are
-labelled family estimates. `--no-dispatch` is the byte-identical static
-upper-bound view.
+labelled family estimates. Query commands also consume two resolved edge
+classes: exact-tier indirect calls (`indirect_calls`, confidence 0.8) are
+first-class inferred call relations in the six query commands and the
+hook-reused summaries; multi-target candidates (confidence 0.7) are
+disclosed only as downgraded entries under `--dispatch-fallback` and never
+enter risk scores or direct counts; callback registrations (`callback_reg`)
+are not call relations and appear only as their own group in `context` and
+in the zero-caller hint. `--no-dispatch` is the byte-identical static
+upper-bound view that consumes neither `virtual_dispatch` nor
+`indirect_calls` edges.
 Out of scope (recorded for later, do not build): FTS/process/community
 overlays, PDG/taint, detect-changes, incremental watch mode, MCP/serve.
 
@@ -442,6 +450,17 @@ the top-level unit.
 | `friend_of` | friend fn/class → granting record | |
 | `specializes` | explicit/partial specialization → primary template | only if the §6 probe proves clean; otherwise not emitted in v1 |
 | `uses` | declaring symbol → referenced record | declared-type references: the field's own type, a function's parameter/return types, and locals/namespace-scope variables in its body (the function owns those). Canonicalized: cv/ref/pointer/array stripped, typedefs resolved, specializations folded onto the primary template, template arguments walked (std::vector<Widget> → Widget). External records (std, system headers) create no edge; incomplete project types defer by name. attrs bits 0-2: site flavor (field/param/return/local/variable). Powers record-level impact (§5 note in CLI.md) |
+| `virtual_dispatch` | caller → concrete override target | virtual-dispatch evidence derived by static type analysis; attrs carry dispatch and inferred bits; confidence 1.0 / 0.7 is positive evidence, 0.4 weak inference, 0.0 a family-level marker; queries consume positive evidence by default (see the dynamic-dispatch section in CLI.md) |
+| `callback_reg` | callback registrar → callback target | platform callback registration contract emitted by the analysis/extraction pipeline, confidence 0.7; a registrar is not a caller: never part of `callers`/`callees`/`impact`/`trace`/`changes`, displayed only as its own edge group in `context`, and named by the zero-caller hint |
+| `indirect_calls` | caller → resolved call target | indirect call relation for function pointers, member pointers, and instance bridges; attrs resolution bits are `indirect_exact` (confidence 0.8, unique target) or `indirect_candidate` (confidence 0.7, one of a bounded multi-target set). Queries judge the tier by attribute bits: exact edges are first-class inferred call relations in multi-hop walks of the six commands by default (`[indirect call 0.80]` in text; JSON `dispatchSource: "indirect_calls"`, `indirectTier: "exact"`, `dispatchConfidence`); candidates are disclosed only under `--dispatch-fallback` with a downgrade mark propagated along the chain and never enter risk scores or direct counts; unresolved indirect calls stay only in `call_sites` (`indirect=1`, `fallback_reason=indirect_call`) and emit no edge |
+
+Query consumption rules: indirect call edges and static `calls` edges are
+different sources and never replace each other; existing deduplication and
+merge rules apply to the same pair and site. Candidate indirect chains are
+disclosed only as downgraded entries in fallback mode. Callback
+registration edges never impersonate call relations. Tier judgment,
+candidate filtering, and annotation vocabulary each have one implementation
+shared by the query core and the renderers.
 
 File relationships are NOT edges (files are not symbols): DEFINES is implied
 by `symbols.file_id`; includes live in their own tiny `includes` table

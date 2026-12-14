@@ -6825,6 +6825,932 @@ namespace
         }
     }
 
+    /** @brief 写入一条带属性位与把握的边。 */
+    void put_typed_edge(
+        db::GraphStore&  store,
+        const db::FileId f,
+        db::SymId        from,
+        db::SymId        to,
+        db::EdgeType     type,
+        int              line,
+        std::uint32_t    attrs = 0,
+        double           confidence = 1.0)
+    {
+        store.upsert_edge(
+            {.src = from,
+             .dst = to,
+             .type = type,
+             .site_file = f,
+             .site_line = line,
+             .attrs = attrs,
+             .confidence = confidence});
+    }
+
+    /** @brief 写入一条间接调用边（按档位设置属性位与把握）。 */
+    void put_indirect_edge(
+        db::GraphStore&  store,
+        const db::FileId f,
+        db::SymId        from,
+        db::SymId        to,
+        int              line,
+        bool             exact)
+    {
+        put_typed_edge(
+            store,
+            f,
+            from,
+            to,
+            db::EdgeType::IndirectCalls,
+            line,
+            exact ? db::edge_attrs::indirect_exact
+                  : db::edge_attrs::indirect_candidate,
+            exact ? 0.8 : 0.7);
+    }
+
+    /** @brief 写入一条回调注册契约边。 */
+    void put_callback_reg_edge(
+        db::GraphStore&  store,
+        const db::FileId f,
+        db::SymId        registrar,
+        db::SymId        target,
+        int              line)
+    {
+        put_typed_edge(
+            store,
+            f,
+            registrar,
+            target,
+            db::EdgeType::CallbackReg,
+            line,
+            0,
+            0.7);
+    }
+
+    /** @brief 邻居结果里按符号编号取条目（无命中给空）。 */
+    [[nodiscard]]
+    auto neighbor_of(const cg::graph::NeighborsResult& res, db::SymId id)
+        -> const cg::graph::NeighborEntry*
+    {
+        for (const auto& e : res.entries)
+        {
+            if (e.id == id)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    /** @brief 上下文入边里按对端符号编号取边（无命中给空）。 */
+    [[nodiscard]]
+    auto context_incoming_of(
+        const cg::graph::ContextView& view,
+        db::SymId                     other_id) -> const cg::graph::ContextEdge*
+    {
+        for (const auto& e : view.incoming)
+        {
+            if (e.other.id == other_id)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    /** @brief 上下文出边里按对端符号编号取边（无命中给空）。 */
+    [[nodiscard]]
+    auto context_outgoing_of(
+        const cg::graph::ContextView& view,
+        db::SymId                     other_id) -> const cg::graph::ContextEdge*
+    {
+        for (const auto& e : view.outgoing)
+        {
+            if (e.other.id == other_id)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    /** @brief 影响面结果里某符号所在深度（不在结果内给 0）。 */
+    [[nodiscard]]
+    auto impact_depth_of(const cg::graph::ImpactResult& res, db::SymId id)
+        -> int
+    {
+        for (const auto& level : res.by_depth)
+        {
+            for (const db::SymId cur : level.ids)
+            {
+                if (cur == id)
+                {
+                    return level.depth;
+                }
+            }
+        }
+        return 0;
+    }
+
+    /** @brief 变更消费者列表里按符号编号取条目（无命中给空）。 */
+    [[nodiscard]]
+    auto changes_entry_of(const cg::graph::ChangesResult& res, db::SymId id)
+        -> const cg::graph::ChangesEntry*
+    {
+        for (const auto& e : res.consumers)
+        {
+            if (e.id == id)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief 精确档间接调用边默认进入六个查询：连续间接段与直接段混排的
+     *        多跳链 a -> C -> D -> E 在走查、影响面、寻路与变更传播中连通，
+     *        并带间接来源、把握与精确档标注。
+     */
+    void indirect_exact_chain_queries(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/indirect_exact.cpp");
+        const std::string stem = "e:/synthetic/indirect_exact.cpp";
+        const db::SymId   a = put_fn_symbol(store, f, stem, "ie_a", 1);
+        const db::SymId   c = put_fn_symbol(store, f, stem, "ie_c", 10);
+        const db::SymId   d = put_fn_symbol(store, f, stem, "ie_d", 20);
+        const db::SymId   e = put_fn_symbol(store, f, stem, "ie_e", 30);
+        // a 经函数指针调到 C，C 再经函数指针调到 D，D 直接调用 E。
+        put_indirect_edge(store, f, a, c, 100, /*exact=*/true);
+        put_indirect_edge(store, f, c, d, 110, /*exact=*/true);
+        put_call_edge(store, f, d, e, 120);
+
+        const cg::graph::NeighborsResult callers_c =
+            cg::graph::callers(store, c, 1);
+        const cg::graph::NeighborEntry* caller_a = neighbor_of(callers_c, a);
+        cg::test::check(
+            r,
+            caller_a != nullptr && caller_a->depth == 1
+                && caller_a->via == db::EdgeType::IndirectCalls
+                && caller_a->dispatch_status
+                       == cg::graph::DispatchStatus::Inferred
+                && caller_a->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && caller_a->indirect_tier == cg::graph::IndirectTier::Exact
+                && caller_a->confidence == 0.8
+                && caller_a->dispatch_confidence == 0.8,
+            "exact indirect edge is an inferred caller with source and "
+            "confidence");
+        const cg::graph::NeighborsResult callees_a =
+            cg::graph::callees(store, a, 1);
+        const cg::graph::NeighborEntry* callee_c = neighbor_of(callees_a, c);
+        cg::test::check(
+            r,
+            callee_c != nullptr
+                && callee_c->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && callee_c->indirect_tier == cg::graph::IndirectTier::Exact,
+            "exact indirect edge is an inferred callee with indirect source");
+
+        const cg::graph::NeighborsResult callers_d =
+            cg::graph::callers(store, d, 2);
+        cg::test::check(
+            r,
+            depth_in(callers_d, c) == 1 && depth_in(callers_d, a) == 2,
+            "callers depth 2 walks through two consecutive indirect edges");
+        const cg::graph::NeighborsResult callers_e =
+            cg::graph::callers(store, e, 3);
+        cg::test::check(
+            r,
+            depth_in(callers_e, d) == 1 && depth_in(callers_e, c) == 2
+                && depth_in(callers_e, a) == 3,
+            "callers depth 3 mixes static and indirect hops");
+        const cg::graph::NeighborsResult callees_a3 =
+            cg::graph::callees(store, a, 3);
+        cg::test::check(
+            r,
+            depth_in(callees_a3, c) == 1 && depth_in(callees_a3, d) == 2
+                && depth_in(callees_a3, e) == 3,
+            "callees depth 3 walks consecutive indirect hops then a static "
+            "call");
+
+        const cg::graph::ContextView ctx_c = cg::graph::context(store, c, true);
+        const cg::graph::ContextEdge* ctx_in = context_incoming_of(ctx_c, a);
+        const cg::graph::ContextEdge* ctx_out = context_outgoing_of(ctx_c, d);
+        cg::test::check(
+            r,
+            ctx_in != nullptr
+                && ctx_in->edge.type == db::EdgeType::IndirectCalls
+                && ctx_in->dispatch_status
+                       == cg::graph::DispatchStatus::Inferred
+                && ctx_in->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && ctx_in->indirect_tier == cg::graph::IndirectTier::Exact
+                && ctx_in->edge.confidence == 0.8,
+            "context incoming shows exact indirect edge with inference "
+            "metadata");
+        cg::test::check(
+            r,
+            ctx_out != nullptr
+                && ctx_out->edge.type == db::EdgeType::IndirectCalls
+                && ctx_out->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && ctx_out->indirect_tier == cg::graph::IndirectTier::Exact,
+            "context outgoing shows exact indirect edge with inference "
+            "metadata");
+
+        const cg::graph::ImpactResult imp_up_e =
+            cg::graph::impact(store, e, cg::graph::Direction::Up, 3);
+        cg::test::check(
+            r,
+            imp_up_e.direct == 1 && imp_up_e.transitive == 2
+                && imp_up_e.impacted == 3 && imp_up_e.candidate == 0
+                && imp_up_e.fan_in == 1 && imp_up_e.risk_score == 6,
+            "impact counts exact indirect callers and their fan-in in risk");
+        cg::test::check(
+            r,
+            impact_depth_of(imp_up_e, c) == 2
+                && imp_up_e.dispatch_status.at(c)
+                       == cg::graph::DispatchStatus::Inferred
+                && imp_up_e.dispatch_source.at(c)
+                       == cg::graph::DispatchSource::IndirectCalls
+                && imp_up_e.indirect_tier.at(c)
+                       == cg::graph::IndirectTier::Exact
+                && imp_up_e.dispatch_confidence.at(c) == 0.8,
+            "impact up annotates indirect callers with source and confidence");
+        const cg::graph::ImpactResult imp_down_a =
+            cg::graph::impact(store, a, cg::graph::Direction::Down, 3);
+        cg::test::check(
+            r,
+            imp_down_a.direct == 1 && imp_down_a.transitive == 2
+                && imp_down_a.impacted == 3 && imp_down_a.fan_in == 1
+                && imp_down_a.risk_score == 6
+                && impact_depth_of(imp_down_a, e) == 3
+                && imp_down_a.indirect_tier.at(c)
+                       == cg::graph::IndirectTier::Exact,
+            "impact down walks the indirect chain and counts exact fan-in");
+
+        const cg::graph::TraceResult tr = cg::graph::trace(store, a, e, 10);
+        cg::test::check(
+            r,
+            tr.found && tr.chain.size() == 4 && tr.hops.size() == 4
+                && tr.hops[1].id == c
+                && tr.hops[1].via == db::EdgeType::IndirectCalls
+                && tr.hops[1].dispatch_status
+                       == cg::graph::DispatchStatus::Inferred
+                && tr.hops[1].dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && tr.hops[1].indirect_tier == cg::graph::IndirectTier::Exact
+                && tr.hops[1].confidence == 0.8
+                && tr.hops[1].dispatch_confidence == 0.8 && tr.hops[2].id == d
+                && tr.hops[2].via == db::EdgeType::IndirectCalls
+                && tr.hops[3].id == e && tr.hops[3].via == db::EdgeType::Calls
+                && tr.hops[3].dispatch_source
+                       == cg::graph::DispatchSource::None,
+            "trace follows exact indirect hops and marks each hop");
+
+        const std::array<db::SymId, 1> seeds{e};
+        const cg::graph::ChangesResult ch = cg::graph::changes(store, seeds, 3);
+        const cg::graph::ChangesEntry* ch_c = changes_entry_of(ch, c);
+        cg::test::check(
+            r,
+            ch.direct == 1 && ch.transitive == 2 && ch.fan_in == 1
+                && ch.risk_score == 6 && ch.candidate == 0
+                && changes_entry_of(ch, d) != nullptr
+                && changes_entry_of(ch, d)->depth == 1 && ch_c != nullptr
+                && ch_c->depth == 2
+                && ch_c->via_type == db::EdgeType::IndirectCalls
+                && ch_c->dispatch_status == cg::graph::DispatchStatus::Inferred
+                && ch_c->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && ch_c->indirect_tier == cg::graph::IndirectTier::Exact
+                && ch_c->dispatch_confidence == 0.8
+                && changes_entry_of(ch, a) != nullptr
+                && changes_entry_of(ch, a)->depth == 3,
+            "changes propagates through exact indirect callers at depth > 1");
+
+        const std::array<db::SymId, 1> d_seeds{d};
+        const cg::graph::ChangesResult ch_d =
+            cg::graph::changes(store, d_seeds, 1);
+        const cg::graph::ChangesEntry* ch_d_c = changes_entry_of(ch_d, c);
+        cg::test::check(
+            r,
+            ch_d.direct == 1 && ch_d.transitive == 0 && ch_d.fan_in == 1
+                && ch_d.risk_score == 4 && ch_d.candidate == 0
+                && ch_d_c != nullptr && ch_d_c->depth == 1
+                && ch_d_c->via_type == db::EdgeType::IndirectCalls
+                && ch_d_c->dispatch_status
+                       == cg::graph::DispatchStatus::Inferred
+                && ch_d_c->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && ch_d_c->indirect_tier == cg::graph::IndirectTier::Exact,
+            "changes counts exact indirect consumer as direct with fan-in in "
+            "risk score");
+    }
+
+    const cg::test::Registrar reg_indirect_exact_chain{
+        "graph.indirect_exact_chain_queries",
+        &indirect_exact_chain_queries};
+
+    /**
+     * @brief 候选档间接边默认不进入归属与风险；回退模式降档披露并沿链
+     *        传播候选标记，新增仅经候选边到达的条目，但不改变直接计数与
+     *        风险分。
+     */
+    void indirect_candidate_fallback(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/indirect_candidate.cpp");
+        const std::string stem = "e:/synthetic/indirect_candidate.cpp";
+        const db::SymId   mix = put_fn_symbol(store, f, stem, "ic_mix", 1);
+        const db::SymId   acc = put_fn_symbol(store, f, stem, "ic_acc", 2);
+        const db::SymId   cand = put_fn_symbol(store, f, stem, "ic_cand", 3);
+        const db::SymId   ca = put_fn_symbol(store, f, stem, "ic_ca", 10);
+        const db::SymId   cc = put_fn_symbol(store, f, stem, "ic_cc", 20);
+        const db::SymId   cd = put_fn_symbol(store, f, stem, "ic_cd", 30);
+        put_call_edge(store, f, acc, mix, 200);
+        put_indirect_edge(store, f, cand, mix, 210, /*exact=*/false);
+        put_indirect_edge(store, f, ca, cc, 220, /*exact=*/false);
+        put_call_edge(store, f, cc, cd, 230);
+
+        // 默认精确模式：候选边不出现、不进风险。
+        const cg::graph::NeighborsResult def_callers =
+            cg::graph::callers(store, mix, 1);
+        cg::test::check(
+            r,
+            neighbor_of(def_callers, acc) != nullptr
+                && neighbor_of(def_callers, cand) == nullptr
+                && depth_in(cg::graph::callers(store, cc, 1), ca) == 0,
+            "default mode excludes candidate indirect callers");
+        const cg::graph::ImpactResult def_imp =
+            cg::graph::impact(store, mix, cg::graph::Direction::Up, 2);
+        cg::test::check(
+            r,
+            def_imp.direct == 1 && def_imp.impacted == 1
+                && def_imp.transitive == 0 && def_imp.candidate == 0
+                && def_imp.risk_score == 3,
+            "default impact excludes candidate edges from risk and counts");
+        const std::array<db::SymId, 1> mix_seeds{mix};
+        const cg::graph::ChangesResult def_ch =
+            cg::graph::changes(store, mix_seeds, 2);
+        cg::test::check(
+            r,
+            def_ch.direct == 1 && def_ch.transitive == 0
+                && def_ch.candidate == 0 && def_ch.risk_score == 3
+                && changes_entry_of(def_ch, cand) == nullptr,
+            "default changes excludes candidate callers");
+        cg::test::check(
+            r,
+            !cg::graph::trace(store, ca, cc, 10).found
+                && !cg::graph::trace(store, ca, cd, 10).found
+                && context_incoming_of(cg::graph::context(store, cc, true), ca)
+                       == nullptr,
+            "default trace and context omit candidate indirect edges");
+
+        // 回退模式：候选降档披露，能新增条目但风险分与直接计数不变。
+        const cg::graph::NeighborsResult fb_callers = cg::graph::callers(
+            store,
+            mix,
+            1,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborEntry* fb_cand = neighbor_of(fb_callers, cand);
+        cg::test::check(
+            r,
+            neighbor_of(fb_callers, acc) != nullptr && fb_cand != nullptr
+                && fb_cand->via == db::EdgeType::IndirectCalls
+                && fb_cand->dispatch_status == cg::graph::DispatchStatus::None
+                && fb_cand->dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && fb_cand->indirect_tier == cg::graph::IndirectTier::Candidate
+                && fb_cand->confidence == 0.7
+                && fb_cand->dispatch_confidence == 0.7,
+            "fallback discloses candidate caller with downgrade marker");
+        const cg::graph::ImpactResult fb_imp = cg::graph::impact(
+            store,
+            mix,
+            cg::graph::Direction::Up,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        cg::test::check(
+            r,
+            fb_imp.direct == def_imp.direct
+                && fb_imp.risk_score == def_imp.risk_score
+                && fb_imp.impacted == 1 && fb_imp.candidate == 1
+                && impact_depth_of(fb_imp, cand) == 1
+                && fb_imp.indirect_tier.at(cand)
+                       == cg::graph::IndirectTier::Candidate,
+            "fallback candidate entry appears without changing direct count "
+            "or risk score");
+        const cg::graph::ChangesResult fb_ch = cg::graph::changes(
+            store,
+            mix_seeds,
+            2,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::ChangesEntry* fb_ch_cand =
+            changes_entry_of(fb_ch, cand);
+        cg::test::check(
+            r,
+            fb_ch.direct == def_ch.direct
+                && fb_ch.risk_score == def_ch.risk_score && fb_ch.candidate == 1
+                && fb_ch_cand != nullptr
+                && fb_ch_cand->indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && fb_ch_cand->risk == cg::graph::Risk::Unknown,
+            "fallback changes marks candidate consumer outside risk");
+
+        const cg::graph::NeighborsResult fb_callees = cg::graph::callees(
+            store,
+            ca,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborEntry* fb_cc = neighbor_of(fb_callees, cc);
+        const cg::graph::NeighborEntry* fb_cd = neighbor_of(fb_callees, cd);
+        cg::test::check(
+            r,
+            fb_cc != nullptr && fb_cc->depth == 1
+                && fb_cc->indirect_tier == cg::graph::IndirectTier::Candidate
+                && fb_cd != nullptr && fb_cd->depth == 2
+                && fb_cd->via == db::EdgeType::Calls
+                && fb_cd->indirect_tier == cg::graph::IndirectTier::Candidate
+                && fb_cd->dispatch_confidence == 0.7,
+            "fallback callees propagate candidate marker along mixed chain");
+
+        const cg::graph::ImpactResult fb_down = cg::graph::impact(
+            store,
+            ca,
+            cg::graph::Direction::Down,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        cg::test::check(
+            r,
+            fb_down.direct == 0 && fb_down.impacted == 0
+                && fb_down.transitive == 0 && fb_down.candidate == 2
+                && fb_down.risk_score == 0 && impact_depth_of(fb_down, cc) == 1
+                && impact_depth_of(fb_down, cd) == 2,
+            "fallback impact discloses candidate-only chain without counting "
+            "risk or direct");
+        const cg::graph::ImpactResult def_up_cd =
+            cg::graph::impact(store, cd, cg::graph::Direction::Up, 2);
+        const cg::graph::ImpactResult fb_up_cd = cg::graph::impact(
+            store,
+            cd,
+            cg::graph::Direction::Up,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        cg::test::check(
+            r,
+            fb_up_cd.direct == def_up_cd.direct
+                && fb_up_cd.risk_score == def_up_cd.risk_score
+                && fb_up_cd.candidate == 1 && impact_depth_of(fb_up_cd, ca) == 2
+                && impact_depth_of(def_up_cd, ca) == 0,
+            "fallback adds candidate-only transitive entry without changing "
+            "risk");
+
+        const cg::graph::TraceResult fb_tr = cg::graph::trace(
+            store,
+            ca,
+            cd,
+            10,
+            cg::graph::DispatchMode::Fallback);
+        cg::test::check(
+            r,
+            fb_tr.found && fb_tr.chain.size() == 3
+                && fb_tr.hops[1].via == db::EdgeType::IndirectCalls
+                && fb_tr.hops[1].dispatch_source
+                       == cg::graph::DispatchSource::IndirectCalls
+                && fb_tr.hops[1].indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && fb_tr.hops[1].dispatch_confidence == 0.7
+                && fb_tr.hops[2].via == db::EdgeType::Calls
+                && fb_tr.hops[2].indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && fb_tr.hops[2].dispatch_confidence == 0.7,
+            "fallback trace follows candidate chain and propagates marker");
+
+        const cg::graph::ContextView fb_ctx = cg::graph::context(
+            store,
+            cc,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::ContextEdge* fb_ctx_in =
+            context_incoming_of(fb_ctx, ca);
+        cg::test::check(
+            r,
+            fb_ctx_in != nullptr
+                && fb_ctx_in->edge.type == db::EdgeType::IndirectCalls
+                && fb_ctx_in->indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && fb_ctx_in->dispatch_status
+                       == cg::graph::DispatchStatus::None,
+            "fallback context shows candidate indirect edge as downgrade");
+    }
+
+    const cg::test::Registrar reg_indirect_candidate{
+        "graph.indirect_candidate_fallback",
+        &indirect_candidate_fallback};
+
+    /** @brief 纯静态模式不把间接调用边当作调用关系。 */
+    void indirect_no_dispatch_static(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f = store.upsert_file("e:/synthetic/indirect_off.cpp");
+        const std::string stem = "e:/synthetic/indirect_off.cpp";
+        const db::SymId   a = put_fn_symbol(store, f, stem, "io_a", 1);
+        const db::SymId   c = put_fn_symbol(store, f, stem, "io_c", 10);
+        const db::SymId   d = put_fn_symbol(store, f, stem, "io_d", 20);
+        put_indirect_edge(store, f, a, c, 100, /*exact=*/true);
+        put_indirect_edge(store, f, c, d, 110, /*exact=*/true);
+
+        const auto off = cg::graph::DispatchMode::Off;
+        cg::test::check(
+            r,
+            cg::graph::callers(store, c, 1, true, off).entries.empty()
+                && cg::graph::callers(store, d, 1, true, off).entries.empty()
+                && cg::graph::callees(store, a, 1, true, off).entries.empty(),
+            "no-dispatch callers and callees exclude indirect edges");
+        const cg::graph::ImpactResult imp =
+            cg::graph::impact(store, d, cg::graph::Direction::Up, 2, true, off);
+        cg::test::check(
+            r,
+            imp.direct == 0 && imp.impacted == 0 && imp.candidate == 0
+                && imp.risk == cg::graph::Risk::Unknown
+                && imp.dispatch_status.empty(),
+            "no-dispatch impact excludes indirect callers entirely");
+        cg::test::check(
+            r,
+            !cg::graph::trace(store, a, d, 10, off).found,
+            "no-dispatch trace does not follow indirect edges");
+        const std::array<db::SymId, 1> seeds{d};
+        cg::test::check(
+            r,
+            cg::graph::changes(store, seeds, 2, off).consumers.empty(),
+            "no-dispatch changes does not follow indirect edges");
+        const cg::graph::ContextView ctx =
+            cg::graph::context(store, c, true, off);
+        const cg::graph::ContextEdge* ctx_in = context_incoming_of(ctx, a);
+        cg::test::check(
+            r,
+            ctx_in == nullptr
+                || (ctx_in->dispatch_status == cg::graph::DispatchStatus::None
+                    && ctx_in->dispatch_source
+                           == cg::graph::DispatchSource::None
+                    && ctx_in->indirect_tier == cg::graph::IndirectTier::None),
+            "no-dispatch context carries no indirect inference metadata");
+        const auto tier_none = cg::graph::IndirectTier::None;
+        const auto tier_exact = cg::graph::IndirectTier::Exact;
+        const auto tier_cand = cg::graph::IndirectTier::Candidate;
+        const auto mode_off = cg::graph::DispatchMode::Off;
+        const auto mode_precise = cg::graph::DispatchMode::Precise;
+        const auto mode_fallback = cg::graph::DispatchMode::Fallback;
+        const auto mode_additive = cg::graph::DispatchMode::Additive;
+        cg::test::check(
+            r,
+            !cg::graph::indirect_tier_visible(tier_none, mode_off)
+                && !cg::graph::indirect_tier_visible(tier_exact, mode_off)
+                && !cg::graph::indirect_tier_visible(tier_cand, mode_off)
+                && cg::graph::indirect_tier_visible(tier_exact, mode_precise)
+                && !cg::graph::indirect_tier_visible(tier_cand, mode_precise)
+                && cg::graph::indirect_tier_visible(tier_exact, mode_fallback)
+                && cg::graph::indirect_tier_visible(tier_cand, mode_fallback)
+                && !cg::graph::indirect_tier_visible(tier_exact, mode_additive)
+                && !cg::graph::indirect_tier_visible(tier_cand, mode_additive)
+                && !cg::graph::indirect_tier_visible(tier_none, mode_precise),
+            "indirect tier visibility matches the dispatch mode matrix");
+    }
+
+    const cg::test::Registrar reg_indirect_off{
+        "graph.indirect_no_dispatch_static",
+        &indirect_no_dispatch_static};
+
+    /**
+     * @brief 候选档直达边与静态多跳路径并存时，非候选可达性优先：回退模式
+     *        不改写已有非候选条目的深度、档位与计数，只新增本来没有路径的
+     *        候选符号。
+     */
+    void indirect_candidate_coexists_with_static(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/indirect_coexist.cpp");
+        const std::string stem = "e:/synthetic/indirect_coexist.cpp";
+        const db::SymId   x = put_fn_symbol(store, f, stem, "co_x", 1);
+        const db::SymId   a = put_fn_symbol(store, f, stem, "co_a", 10);
+        const db::SymId   b = put_fn_symbol(store, f, stem, "co_b", 20);
+        put_indirect_edge(store, f, a, x, 100, /*exact=*/false);
+        put_call_edge(store, f, a, b, 110);
+        put_call_edge(store, f, b, x, 120);
+
+        const cg::graph::NeighborsResult def_callers =
+            cg::graph::callers(store, x, 2);
+        const cg::graph::NeighborsResult fb_callers = cg::graph::callers(
+            store,
+            x,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborEntry* def_a = neighbor_of(def_callers, a);
+        const cg::graph::NeighborEntry* fb_a = neighbor_of(fb_callers, a);
+        cg::test::check(
+            r,
+            def_a != nullptr && fb_a != nullptr && def_a->depth == 2
+                && fb_a->depth == 2
+                && def_a->indirect_tier == cg::graph::IndirectTier::None
+                && fb_a->indirect_tier == cg::graph::IndirectTier::None
+                && def_a->via == fb_a->via
+                && fb_callers.entries.size() == def_callers.entries.size()
+                && neighbor_of(fb_callers, b) != nullptr
+                && neighbor_of(def_callers, b) != nullptr
+                && neighbor_of(def_callers, b)->depth == 1
+                && neighbor_of(fb_callers, b)->depth == 1,
+            "fallback callers keeps the statically reachable caller depth and "
+            "tier");
+        const cg::graph::NeighborsResult def_callees =
+            cg::graph::callees(store, a, 2);
+        const cg::graph::NeighborsResult fb_callees = cg::graph::callees(
+            store,
+            a,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborEntry* def_x_callee =
+            neighbor_of(def_callees, x);
+        const cg::graph::NeighborEntry* fb_x_callee =
+            neighbor_of(fb_callees, x);
+        cg::test::check(
+            r,
+            def_x_callee != nullptr && fb_x_callee != nullptr
+                && def_x_callee->depth == 2 && fb_x_callee->depth == 2
+                && fb_x_callee->indirect_tier == cg::graph::IndirectTier::None
+                && fb_callees.entries.size() == def_callees.entries.size(),
+            "fallback callees keeps the static multi-hop target instead of "
+            "the candidate shortcut");
+
+        const cg::graph::ImpactResult def_imp =
+            cg::graph::impact(store, x, cg::graph::Direction::Up, 2);
+        const cg::graph::ImpactResult fb_imp = cg::graph::impact(
+            store,
+            x,
+            cg::graph::Direction::Up,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        cg::test::check(
+            r,
+            def_imp.impacted == 2 && def_imp.direct == 1
+                && def_imp.transitive == 1 && def_imp.fan_in == 1
+                && def_imp.risk_score == 5 && def_imp.candidate == 0
+                && fb_imp.impacted == def_imp.impacted
+                && fb_imp.direct == def_imp.direct
+                && fb_imp.transitive == def_imp.transitive
+                && fb_imp.fan_in == def_imp.fan_in
+                && fb_imp.risk_score == def_imp.risk_score
+                && fb_imp.candidate == def_imp.candidate
+                && impact_depth_of(fb_imp, a) == 2
+                && fb_imp.indirect_tier.at(a) == cg::graph::IndirectTier::None
+                && fb_imp.indirect_tier.at(b) == cg::graph::IndirectTier::None,
+            "fallback impact keeps the statically reachable caller counted "
+            "with the default risk score");
+
+        const db::SymId c = put_fn_symbol(store, f, stem, "co_c", 30);
+        put_indirect_edge(store, f, c, x, 130, /*exact=*/false);
+        const cg::graph::ImpactResult fb_imp_more = cg::graph::impact(
+            store,
+            x,
+            cg::graph::Direction::Up,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborsResult fb_callers_more = cg::graph::callers(
+            store,
+            x,
+            2,
+            true,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::NeighborsResult def_callers_more =
+            cg::graph::callers(store, x, 2);
+        const cg::graph::NeighborEntry* more_c =
+            neighbor_of(fb_callers_more, c);
+        cg::test::check(
+            r,
+            def_callers_more.entries.size() == 2
+                && fb_callers_more.entries.size() == 3 && more_c != nullptr
+                && more_c->depth == 1
+                && more_c->indirect_tier == cg::graph::IndirectTier::Candidate
+                && neighbor_of(fb_callers_more, a) != nullptr
+                && neighbor_of(fb_callers_more, a)->depth == 2
+                && neighbor_of(fb_callers_more, a)->indirect_tier
+                       == cg::graph::IndirectTier::None
+                && fb_imp_more.impacted == def_imp.impacted
+                && fb_imp_more.direct == def_imp.direct
+                && fb_imp_more.transitive == def_imp.transitive
+                && fb_imp_more.fan_in == def_imp.fan_in
+                && fb_imp_more.risk_score == def_imp.risk_score
+                && fb_imp_more.candidate == 1
+                && impact_depth_of(fb_imp_more, c) == 1
+                && impact_depth_of(fb_imp_more, a) == 2
+                && fb_imp_more.indirect_tier.at(c)
+                       == cg::graph::IndirectTier::Candidate,
+            "fallback adds only the candidate-only symbol while keeping "
+            "coexisting static entries intact");
+    }
+
+    const cg::test::Registrar reg_indirect_coexist{
+        "graph.indirect_candidate_coexists_with_static",
+        &indirect_candidate_coexists_with_static};
+
+    /**
+     * @brief changes 中候选档直达与静态多跳并存：默认与回退两个模式下已有
+     *        消费者的条目和汇总数字一致，只有缺少非候选路径的消费者才新增
+     *        为候选。
+     */
+    void changes_candidate_coexists_with_static(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/changes_coexist.cpp");
+        const std::string stem = "e:/synthetic/changes_coexist.cpp";
+        const db::SymId   x = put_fn_symbol(store, f, stem, "ch_x", 1);
+        const db::SymId   a = put_fn_symbol(store, f, stem, "ch_a", 10);
+        const db::SymId   b = put_fn_symbol(store, f, stem, "ch_b", 20);
+        put_indirect_edge(store, f, a, x, 100, /*exact=*/false);
+        put_call_edge(store, f, a, b, 110);
+        put_call_edge(store, f, b, x, 120);
+        const std::array<db::SymId, 1> seeds{x};
+
+        const cg::graph::ChangesResult def =
+            cg::graph::changes(store, seeds, 2);
+        const cg::graph::ChangesResult fb = cg::graph::changes(
+            store,
+            seeds,
+            2,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::ChangesEntry* def_a = changes_entry_of(def, a);
+        const cg::graph::ChangesEntry* fb_a = changes_entry_of(fb, a);
+        cg::test::check(
+            r,
+            def.direct == 1 && def.transitive == 1 && def.fan_in == 1
+                && def.risk_score == 5 && def.candidate == 0
+                && fb.direct == def.direct && fb.transitive == def.transitive
+                && fb.fan_in == def.fan_in && fb.risk_score == def.risk_score
+                && fb.candidate == def.candidate && def_a != nullptr
+                && fb_a != nullptr && def_a->depth == 2 && fb_a->depth == 2
+                && fb_a->seed == def_a->seed && fb_a->via_id == def_a->via_id
+                && fb_a->via_type == def_a->via_type
+                && fb_a->dispatch_status == def_a->dispatch_status
+                && fb_a->dispatch_source == def_a->dispatch_source
+                && fb_a->dispatch_confidence == def_a->dispatch_confidence
+                && fb_a->indirect_tier == cg::graph::IndirectTier::None
+                && fb_a->fan_in == def_a->fan_in && fb_a->risk == def_a->risk
+                && fb.consumers.size() == def.consumers.size(),
+            "fallback changes keeps the statically reachable consumer entry "
+            "and summary identical to default");
+
+        const db::SymId c = put_fn_symbol(store, f, stem, "ch_c", 30);
+        put_indirect_edge(store, f, c, x, 130, /*exact=*/false);
+        const cg::graph::ChangesResult fb_more = cg::graph::changes(
+            store,
+            seeds,
+            2,
+            cg::graph::DispatchMode::Fallback);
+        const cg::graph::ChangesResult def_more =
+            cg::graph::changes(store, seeds, 2);
+        const cg::graph::ChangesEntry* fb_more_a = changes_entry_of(fb_more, a);
+        const cg::graph::ChangesEntry* fb_more_c = changes_entry_of(fb_more, c);
+        cg::test::check(
+            r,
+            def_more.consumers.size() == 2 && fb_more.consumers.size() == 3
+                && fb_more_a != nullptr && fb_more_a->depth == 2
+                && fb_more_a->indirect_tier == cg::graph::IndirectTier::None
+                && fb_more_a->risk == def_a->risk && fb_more_c != nullptr
+                && fb_more_c->depth == 1
+                && fb_more_c->indirect_tier
+                       == cg::graph::IndirectTier::Candidate
+                && fb_more_c->risk == cg::graph::Risk::Unknown
+                && fb_more.direct == def_more.direct
+                && fb_more.transitive == def_more.transitive
+                && fb_more.fan_in == def_more.fan_in
+                && fb_more.risk_score == def_more.risk_score
+                && fb_more.candidate == 1,
+            "fallback changes adds only the candidate-only consumer and keeps "
+            "the static consumer outside candidate tiering");
+    }
+
+    const cg::test::Registrar reg_changes_coexist{
+        "graph.changes_candidate_coexists_with_static",
+        &changes_candidate_coexists_with_static};
+
+    /**
+     * @brief 回调注册边不是调用关系：不进入走查、影响面、寻路与变更；
+     *        context 分组展示并带注册标记；可按目标读取注册者。
+     */
+    void callback_registration_not_calls(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/callback_reg_query.cpp");
+        const std::string stem = "e:/synthetic/callback_reg_query.cpp";
+        const db::SymId   reg1 = put_fn_symbol(store, f, stem, "cb_reg1", 1);
+        const db::SymId   reg2 = put_fn_symbol(store, f, stem, "cb_reg2", 2);
+        const db::SymId target = put_fn_symbol(store, f, stem, "cb_target", 10);
+        put_callback_reg_edge(store, f, reg1, target, 101);
+        put_callback_reg_edge(store, f, reg2, target, 102);
+
+        cg::test::check(
+            r,
+            cg::graph::callers(store, target, 1).entries.empty()
+                && cg::graph::callers(
+                       store,
+                       target,
+                       1,
+                       true,
+                       cg::graph::DispatchMode::Fallback)
+                       .entries.empty()
+                && cg::graph::callees(store, reg1, 1).entries.empty(),
+            "callback registration is not a callers/callees relation");
+        const cg::graph::ImpactResult imp_up =
+            cg::graph::impact(store, target, cg::graph::Direction::Up, 2);
+        const cg::graph::ImpactResult imp_down =
+            cg::graph::impact(store, reg1, cg::graph::Direction::Down, 2);
+        cg::test::check(
+            r,
+            imp_up.direct == 0 && imp_up.impacted == 0 && imp_up.fan_in == 0
+                && imp_up.risk == cg::graph::Risk::Unknown
+                && imp_down.direct == 0 && imp_down.impacted == 0,
+            "callback registration does not enter impact or fan-in");
+        cg::test::check(
+            r,
+            !cg::graph::trace(store, reg1, target, 10).found
+                && !cg::graph::trace(
+                        store,
+                        reg1,
+                        target,
+                        10,
+                        cg::graph::DispatchMode::Fallback)
+                        .found,
+            "callback registration is not a trace hop");
+        const std::array<db::SymId, 1> seeds{target};
+        cg::test::check(
+            r,
+            cg::graph::changes(store, seeds, 2).consumers.empty(),
+            "callback registration is not a changes consumer");
+        const cg::graph::ContextView ctx_target =
+            cg::graph::context(store, target, true);
+        const cg::graph::ContextEdge* in1 =
+            context_incoming_of(ctx_target, reg1);
+        const cg::graph::ContextEdge* in2 =
+            context_incoming_of(ctx_target, reg2);
+        const cg::graph::ContextView ctx_reg =
+            cg::graph::context(store, reg1, true);
+        const cg::graph::ContextEdge* out =
+            context_outgoing_of(ctx_reg, target);
+        cg::test::check(
+            r,
+            in1 != nullptr && in2 != nullptr
+                && in1->edge.type == db::EdgeType::CallbackReg
+                && in2->edge.type == db::EdgeType::CallbackReg
+                && in1->callback_registration && in2->callback_registration
+                && in1->dispatch_status == cg::graph::DispatchStatus::None
+                && in1->dispatch_source == cg::graph::DispatchSource::None
+                && in1->indirect_tier == cg::graph::IndirectTier::None
+                && !ctx_target.incoming.empty()
+                && ctx_target.incoming.front().edge.type
+                       == db::EdgeType::CallbackReg,
+            "context groups callback_reg edges and marks them as registration");
+        cg::test::check(
+            r,
+            out != nullptr && out->edge.type == db::EdgeType::CallbackReg
+                && out->callback_registration,
+            "context outgoing exposes registration edge to target");
+
+        const std::vector<db::EdgeRow> regs =
+            db::callback_registrars_of(store, target);
+        bool has_reg1 = false;
+        bool has_reg2 = false;
+        for (const db::EdgeRow& e : regs)
+        {
+            has_reg1 =
+                has_reg1
+                || (e.src == reg1 && e.site_line == 101 && e.confidence == 0.7);
+            has_reg2 = has_reg2 || (e.src == reg2 && e.site_line == 102);
+        }
+        cg::test::check(
+            r,
+            regs.size() == 2 && has_reg1 && has_reg2
+                && db::callback_registrars_of(store, reg1).empty(),
+            "callback registrars are readable by target with site metadata");
+    }
+
+    const cg::test::Registrar reg_callback_reg_query{
+        "graph.callback_registration_not_calls",
+        &callback_registration_not_calls};
+
     const cg::test::Registrar reg_uses_attrs_wave{
         "graph.uses_attrs_first_write_in_both_wave_modes",
         &uses_attrs_first_write_in_both_wave_modes};

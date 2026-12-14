@@ -268,8 +268,9 @@ export namespace cg::cli::render
      * @internal 候选前驱 = {被查询符号} ∪ 覆盖族 ∪ 结果集内全部符号；对
      * 条目 X 取它与某个更浅层候选之间（up：X 的出边，X 调用更浅者；down：
      * X 的入边）的首条边行。类型集 = {Calls, Extends, Uses}，非 Off 模式
-     * 追加 VirtualDispatch（Off 的 walk 不含派发边，口径保持纯净）。
-     * 找不到 → 空返回，调用方回退定义行——宁可少一行坐标也不展示链外边。
+     * 追加 VirtualDispatch 与 IndirectCalls（Off 的 walk 不含派发与间接
+     * 调用关系，口径保持纯净）。找不到 → 空返回，调用方回退定义行——
+     * 宁可少一行坐标也不展示链外边。
      */
     [[nodiscard]]
     auto impact_site_of(
@@ -285,10 +286,13 @@ export namespace cg::cli::render
             EdgeType::Calls,
             EdgeType::Extends,
             EdgeType::Uses,
-            EdgeType::VirtualDispatch};
+            EdgeType::VirtualDispatch,
+            EdgeType::IndirectCalls};
         for (const EdgeType type : types)
         {
-            if (type == EdgeType::VirtualDispatch && !dispatch_walked)
+            if ((type == EdgeType::VirtualDispatch
+                 || type == EdgeType::IndirectCalls)
+                && !dispatch_walked)
             {
                 continue;
             }
@@ -315,18 +319,20 @@ export namespace cg::cli::render
     }
 
     /**
-     * @brief 取址证据的展示行（消费簇 1
-     * 契约；外场反馈要求成员指针调用的盲区不再沉默）。
+     * @brief 取址证据的展示行：取址发生过不代表存在调用关系。
      *
-     * 证据行存在时输出 "&符号 出现于 file:line（+N 处）"与"经函数/成员
-     * 指针的调用不可见"——它解释 callers/impact 为什么看不见这类使用，
-     * 不是新增的调用边。空证据返回空串（不刷屏）。
+     * 证据行存在时输出 "&符号 出现于 file:line（+N 处）"与指针调用
+     * 盲区的说明，解释 callers/impact 为何看不见这类使用，不是新增的
+     * 调用边。纯静态模式保留原有措辞（该视图不消费间接调用关系）；
+     * 其余模式明确只有解析不出的间接调用不可见，已解析的精确档间接
+     * 调用会出现在查询结果里。空证据返回空串。
      */
     [[nodiscard]]
     auto address_taken_text(
         cg::db::GraphStore&                  store,
         const SymbolRow&                     target,
-        std::span<const cg::db::TypeHintRow> sites) -> std::string
+        std::span<const cg::db::TypeHintRow> sites,
+        cg::graph::DispatchMode              mode) -> std::string
     {
         if (sites.empty())
         {
@@ -342,13 +348,19 @@ export namespace cg::cli::render
                 sites.size() - 1,
                 sites.size() > 2 ? "s" : "");
         }
+        const std::string_view tail =
+            mode == cg::graph::DispatchMode::Off
+                ? std::string_view{"calls through function or member pointers "
+                                   "are not visible\n"}
+                : std::string_view{"unresolved calls through function or "
+                                   "member pointers are not visible\n"};
         return std::format(
-            "address-taken: &{} appears at {}:{}{}; calls through function "
-            "or member pointers are not visible\n",
+            "address-taken: &{} appears at {}:{}{}; {}",
             target.qualified_name,
             file ? file->path : std::string{"?"},
             first.line,
-            more);
+            more,
+            tail);
     }
 
     /** @brief 取址证据的 JSON 数组（file/line 站点对；空证据返回空数组）。 */
@@ -364,6 +376,59 @@ export namespace cg::cli::render
             const auto   file = store.file(r.file_id);
             o.set("file", file ? file->path : std::string{"?"});
             o.set("line", static_cast<std::int64_t>(r.line));
+            arr.add(std::move(o));
+        }
+        return arr;
+    }
+
+    /**
+     * @brief 零调用者提示里追加的回调注册说明行。
+     *
+     * @param store      图数据库句柄。
+     * @param registrars 指向被查目标的回调注册边（src = 注册者，站点 =
+     *                   注册调用点）；空集返回空串。
+     * @return 一行"被某某注册为回调"的说明；无注册边时为空串。
+     */
+    [[nodiscard]]
+    auto callback_registration_text(
+        GraphStore&              store,
+        std::span<const EdgeRow> registrars) -> std::string
+    {
+        if (registrars.empty())
+        {
+            return {};
+        }
+        std::vector<std::string> entries;
+        entries.reserve(registrars.size());
+        for (const EdgeRow& e : registrars)
+        {
+            entries.push_back(
+                std::format(
+                    "{} ({}:{})",
+                    detail::closure_symbol_name(store, e.src),
+                    detail::cycle_file_path(store, e.site_file),
+                    e.site_line));
+        }
+        return std::format(
+            "callback registration: registered as a callback by {}\n",
+            cg::util::join(entries, ", "));
+    }
+
+    /** @brief 回调注册说明的 JSON 数组（空集返回空数组）。 */
+    [[nodiscard]]
+    auto callback_registration_json(
+        GraphStore&              store,
+        std::span<const EdgeRow> registrars) -> json::Array
+    {
+        json::Array arr;
+        for (const EdgeRow& e : registrars)
+        {
+            json::Object o;
+            o.set("uid", e.src);
+            o.set("qualified_name", detail::closure_symbol_name(store, e.src));
+            o.set("file", detail::cycle_file_path(store, e.site_file));
+            o.set("line", static_cast<std::int64_t>(e.site_line));
+            o.set("confidence", e.confidence);
             arr.add(std::move(o));
         }
         return arr;
@@ -427,15 +492,62 @@ export namespace cg::cli::render
     }
 
     using cg::graph::DispatchMode;
+    using cg::graph::DispatchSource;
     using cg::graph::DispatchStatus;
+    using cg::graph::IndirectTier;
 
     /** @brief callers 零结果时的盲区三要素（置信标注）。 */
     struct CallersBlindSpots
     {
-        bool pointer_calls_invisible = true; // 机制性盲区：恒真
+        // 机制性盲区：解析不出的间接调用仍不可见，恒真。
+        bool pointer_calls_invisible = true;
         bool sibling_dispatch_possible = false;
         bool member_address_taken = false;
     };
+
+    /**
+     * @brief 零调用者提示的完整文本：主句、取址证据行与回调注册说明。
+     *
+     * @param store       图数据库句柄。
+     * @param target      被查符号。
+     * @param blind       三类假零路径的实查结论。
+     * @param addr_taken  取址证据站点（可空）。
+     * @param registrars  指向目标的回调注册边（可空）。
+     * @param mode        当前派发策略（纯静态视图保留原有主句、取址证据
+     *                    措辞，且不追加回调注册说明）。
+     * @return 直接打印到标准输出的提示文本。
+     */
+    [[nodiscard]]
+    auto callers_zero_text(
+        GraphStore&                          store,
+        const SymbolRow&                     target,
+        const CallersBlindSpots&             blind,
+        std::span<const cg::db::TypeHintRow> addr_taken,
+        std::span<const EdgeRow>             registrars,
+        DispatchMode                         mode) -> std::string
+    {
+        const std::string_view blind_text =
+            mode == DispatchMode::Off
+                ? std::string_view{"indirect calls through function/member "
+                                   "pointers (never indexed)"}
+                : std::string_view{"unresolved indirect calls through "
+                                   "function/member pointers (still not "
+                                   "visible)"};
+        std::string out = std::format(
+            "no callers found — dead-code candidate unless one of three "
+            "invisible paths applies: {}; virtual dispatch to a sibling "
+            "override (target is virtual: {}, use --no-dispatch for the "
+            "static upper bound); address taken at {} site(s) below\n",
+            blind_text,
+            blind.sibling_dispatch_possible ? "yes" : "no",
+            addr_taken.size());
+        out += address_taken_text(store, target, addr_taken, mode);
+        if (mode != DispatchMode::Off)
+        {
+            out += callback_registration_text(store, registrars);
+        }
+        return out;
+    }
 
     /**
      * @brief 参数类型的逗号连接后缀（限定名后括号内；非函数/未记录为空）。
@@ -530,15 +642,31 @@ export namespace cg::cli::render
                "--depth to expand)\n";
     }
 
-    /** @internal 逐状态的计数（文本头与 JSON 汇总共用）。 */
+    /**
+     * @internal 逐状态的计数（文本头与 JSON 汇总共用）。
+     *
+     * 候选档间接调用链路不计入静态条目：它们单独计数，避免把降档
+     * 披露误报成"静态"关系。
+     */
     struct DispatchCounts
     {
         std::int64_t inferred = 0;
         std::int64_t family_estimate = 0;
         std::int64_t none = 0;
+        std::int64_t indirect_exact = 0;
+        std::int64_t indirect_candidate = 0;
 
-        void add(DispatchStatus status)
+        void add(DispatchStatus status, IndirectTier tier = IndirectTier::None)
         {
+            if (tier == IndirectTier::Candidate)
+            {
+                ++indirect_candidate;
+                return;
+            }
+            if (tier == IndirectTier::Exact)
+            {
+                ++indirect_exact;
+            }
             switch (status)
             {
             case DispatchStatus::Inferred:
@@ -551,6 +679,14 @@ export namespace cg::cli::render
                 ++none;
                 break;
             }
+        }
+
+        /** @brief 是否有可打印的派发故事：正面推断、家族估算或候选披露。 */
+        [[nodiscard]]
+        bool has_story() const
+        {
+            return inferred > 0 || family_estimate > 0
+                   || indirect_candidate > 0;
         }
     };
 
@@ -565,6 +701,38 @@ export namespace cg::cli::render
         case DispatchStatus::FamilyEstimate:
             return "family_estimate";
         case DispatchStatus::None:
+            return "none";
+        }
+        return "none";
+    }
+
+    /** @brief JSON 的 dispatchSource 取值（推断来源的唯一词汇）。 */
+    [[nodiscard]]
+    auto dispatch_source_name(DispatchSource source) -> std::string_view
+    {
+        switch (source)
+        {
+        case DispatchSource::VirtualDispatch:
+            return "virtual_dispatch";
+        case DispatchSource::IndirectCalls:
+            return "indirect_calls";
+        case DispatchSource::None:
+            return "none";
+        }
+        return "none";
+    }
+
+    /** @brief JSON 的 indirectTier 取值（间接调用档位的唯一词汇）。 */
+    [[nodiscard]]
+    auto indirect_tier_name(IndirectTier tier) -> std::string_view
+    {
+        switch (tier)
+        {
+        case IndirectTier::Exact:
+            return "exact";
+        case IndirectTier::Candidate:
+            return "candidate";
+        case IndirectTier::None:
             return "none";
         }
         return "none";
@@ -590,12 +758,42 @@ export namespace cg::cli::render
     /**
      * @brief 单条结果的派发标注。
      *
-     * 用户可见文本禁止出现需要内部上下文的家族回退简写：
-     * 有证据时给数值置信度，没有证据时给自解释的 family estimate。
+     * 用户可见文本禁止出现需要内部上下文的家族回退简写：有证据时给
+     * 数值置信度，没有证据时给自解释的 family estimate。精确档间接
+     * 调用与虚派发推断分开标注；候选档链路明确写出候选与不计入口径。
      */
     [[nodiscard]]
-    auto dispatch_note(DispatchStatus status, double confidence) -> std::string
+    auto dispatch_note(
+        DispatchSource source,
+        IndirectTier   tier,
+        DispatchStatus status,
+        double         confidence) -> std::string
     {
+        if (tier == IndirectTier::Candidate)
+        {
+            const std::string_view kind =
+                source == DispatchSource::VirtualDispatch
+                    ? std::string_view{"dispatch candidate"}
+                : source == DispatchSource::IndirectCalls
+                    ? std::string_view{"indirect call candidate"}
+                    : std::string_view{"candidate path"};
+            if (confidence > 0.0)
+            {
+                return std::format(
+                    "   [{} {:.2f} · not counted]",
+                    kind,
+                    confidence);
+            }
+            return std::format("   [{} · not counted]", kind);
+        }
+        if (source == DispatchSource::IndirectCalls)
+        {
+            if (confidence > 0.0)
+            {
+                return std::format("   [indirect call {:.2f}]", confidence);
+            }
+            return "   [indirect call]";
+        }
         switch (status)
         {
         case DispatchStatus::Inferred:
@@ -609,9 +807,40 @@ export namespace cg::cli::render
     }
 
     /**
+     * @brief 把一条结果的派发/间接标注字段写入 JSON 对象。
+     *
+     * 仅在非纯静态模式下调用。dispatchSource 与 indirectTier 只在有
+     * 推断来源或间接档位时写出；dispatchConfidence 对正面推断与间接
+     * 档位（含候选降档）给出证据把握，家族估计绝不暴露数值。
+     */
+    inline void dispatch_json_fields(
+        json::Object&  obj,
+        DispatchSource source,
+        IndirectTier   tier,
+        DispatchStatus status,
+        double         confidence)
+    {
+        obj.set("dispatchStatus", dispatch_status_name(status));
+        if (source != DispatchSource::None)
+        {
+            obj.set("dispatchSource", dispatch_source_name(source));
+        }
+        if (tier != IndirectTier::None)
+        {
+            obj.set("indirectTier", indirect_tier_name(tier));
+        }
+        if (status == DispatchStatus::Inferred || tier != IndirectTier::None)
+        {
+            obj.set("dispatchConfidence", confidence);
+        }
+    }
+
+    /**
      * @brief 文本头：家族估算自解释行 + 状态计数。
      *
      * 仅当调用方确认模式不是 Off 时调用（Off 必须逐字节保持旧输出）。
+     * 间接调用存在时追加来源与候选降档计数；无间接调用时文本与旧
+     * 格式逐字一致。
      */
     [[nodiscard]]
     auto dispatch_summary_text(const DispatchCounts& counts) -> std::string
@@ -623,12 +852,26 @@ export namespace cg::cli::render
                   "whole override family, may include non-target "
                   "implementations\n";
         }
+        out += std::format("dispatch: {} inferred", counts.inferred);
+        if (counts.indirect_exact > 0)
+        {
+            out += std::format(
+                " ({} via indirect call{})",
+                counts.indirect_exact,
+                counts.indirect_exact == 1 ? "" : "s");
+        }
         out += std::format(
-            "dispatch: {} inferred, {} family estimate, {} static "
-            "(--no-dispatch for the static view)\n",
-            counts.inferred,
+            ", {} family estimate, {} static",
             counts.family_estimate,
             counts.none);
+        if (counts.indirect_candidate > 0)
+        {
+            out += std::format(
+                ", {} indirect candidate{} downgraded (not counted)",
+                counts.indirect_candidate,
+                counts.indirect_candidate == 1 ? "" : "s");
+        }
+        out += " (--no-dispatch for the static view)\n";
         return out;
     }
 
@@ -643,6 +886,14 @@ export namespace cg::cli::render
         o.set("inferred", counts.inferred);
         o.set("familyEstimate", counts.family_estimate);
         o.set("static", counts.none);
+        if (counts.indirect_exact > 0)
+        {
+            o.set("indirectExact", counts.indirect_exact);
+        }
+        if (counts.indirect_candidate > 0)
+        {
+            o.set("indirectCandidate", counts.indirect_candidate);
+        }
         return o;
     }
 

@@ -509,23 +509,30 @@ export namespace cg::cli
             }
             if (up && result.entries.empty())
             {
-                // 零调用者是有效答案而非错误（外场反馈要求）：文本走 stdout
-                // 正常结果形态（无 "ccg: error:" 前缀），--json
-                // 输出完整正常载荷而非 error 对象；退出码维持
-                // 1，以免破坏按码判错的既有脚本。死代码候选
-                // 提示单列“经函数/成员指针调用不可见”——成员指针取址不建
-                // 边之外，这是最常被误读成“没人用”的盲区；有取址证据行时
-                // 附具体站点。
+                // 零调用者是有效答案而非错误：文本走 stdout 正常结果形态
+                // （无 "ccg: error:" 前缀），--json 输出完整正常载荷而非
+                // error 对象；退出码维持 1，以免破坏按码判错的既有脚本。
+                // 提示保留三类假零路径；间接调用只有解析不出的仍不可见，
+                // 目标有回调注册边时追加注册说明。
                 const bool off =
                     inv.dispatch_mode == cg::graph::DispatchMode::Off;
-                // 置信标注（三种假零路径逐项实查）：指针调用是机制性盲区恒真；
-                // sibling 仅虚目标且派发视图在用时可能；取址站点直接查库。
+                // 置信标注（三种假零路径逐项实查）：解析不出的间接调用是
+                // 机制性盲区恒真；sibling 仅虚目标且派发视图在用时可能；
+                // 取址站点直接查库。
                 const render::CallersBlindSpots blind{
                     .pointer_calls_invisible = true,
                     .sibling_dispatch_possible =
                         (target.flags & cg::db::sym_flags::is_virtual) != 0
                         && !off,
                     .member_address_taken = !addr.empty()};
+                std::vector<cg::db::EdgeRow> callback_regs;
+                if (!off)
+                {
+                    callback_regs = detail::callback_registrar_sites(
+                        store,
+                        target,
+                        result.family);
+                }
                 if (inv.json)
                 {
                     std::println(
@@ -538,27 +545,24 @@ export namespace cg::cli
                             store,
                             inv.top,
                             addr,
-                            &blind));
+                            &blind,
+                            callback_regs));
                 }
                 else
                 {
                     const std::string tpl_note = render::template_note_text(
                         result.template_info,
                         "callers");
-                    std::string msg = std::format(
-                        "no callers found — dead-code candidate unless one of "
-                        "three invisible paths applies: indirect calls through "
-                        "function/member pointers (never indexed); virtual "
-                        "dispatch to a sibling override (target is virtual: "
-                        "{}, use --no-dispatch for the static upper bound); "
-                        "address taken at {} site(s) below",
-                        blind.sibling_dispatch_possible ? "yes" : "no",
-                        addr.size());
                     std::print(
-                        "{}{}\n{}",
+                        "{}{}",
                         tpl_note,
-                        msg,
-                        render::address_taken_text(store, target, addr));
+                        render::callers_zero_text(
+                            store,
+                            target,
+                            blind,
+                            addr,
+                            callback_regs,
+                            inv.dispatch_mode));
                 }
                 return 1;
             }
@@ -607,11 +611,11 @@ export namespace cg::cli
                 /*merge_family=*/!inv.no_merge,
                 inv.dispatch_mode);
             // --exclude-glob：结果端剔除（定义路径命中的条目）；impacted/
-            // direct/transitive 随过滤重算（计数与列表同口径），fan_in/
-            // risk_score/risk 保持全量值——影响面的保守上界，过滤只治信噪比。
+            // direct/transitive/candidate 随过滤重算（计数与列表同口径），
+            // fan_in/risk_score/risk 保持全量值——影响面的保守上界，过滤只
+            // 治信噪比。
             if (!inv.exclude_globs.empty())
             {
-                std::int64_t direct = 0;
                 for (cg::graph::ImpactLevel& level : result.by_depth)
                 {
                     std::erase_if(
@@ -624,23 +628,37 @@ export namespace cg::cli
                                        inv.exclude_globs,
                                        row->file);
                         });
-                    if (level.depth == 1)
-                    {
-                        direct = static_cast<std::int64_t>(level.ids.size());
-                    }
                 }
                 std::erase_if(
                     result.by_depth,
                     [](const cg::graph::ImpactLevel& l)
                     { return l.ids.empty(); });
                 std::int64_t impacted = 0;
+                std::int64_t direct = 0;
+                std::int64_t candidate = 0;
                 for (const cg::graph::ImpactLevel& level : result.by_depth)
                 {
-                    impacted += static_cast<std::int64_t>(level.ids.size());
+                    for (const cg::db::SymId id : level.ids)
+                    {
+                        const auto tier = result.indirect_tier.find(id);
+                        if (tier != result.indirect_tier.end()
+                            && tier->second
+                                   == cg::graph::IndirectTier::Candidate)
+                        {
+                            ++candidate;
+                            continue;
+                        }
+                        ++impacted;
+                        if (level.depth == 1)
+                        {
+                            ++direct;
+                        }
+                    }
                 }
                 result.impacted = impacted;
                 result.direct = direct;
                 result.transitive = impacted - direct;
+                result.candidate = candidate;
             }
             // 取址证据（消费簇 1 契约）：只对 up（谁依赖它）有意义——down 是
             // 它依赖别人，不受成员指针调用盲区影响。

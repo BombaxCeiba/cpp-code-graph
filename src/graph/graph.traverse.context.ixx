@@ -30,7 +30,9 @@ export namespace cg::graph
             ContextView&           out,
             const cg::db::EdgeRow& e,
             cg::db::SymId          origin,
-            DispatchStatus         status) -> void
+            DispatchStatus         status,
+            DispatchSource         source = DispatchSource::None,
+            IndirectTier           tier = IndirectTier::None) -> void
         {
             if (auto other = cg::db::get_symbol(store, e.src))
             {
@@ -38,7 +40,11 @@ export namespace cg::graph
                     {.other = std::move(*other),
                      .edge = e,
                      .family_origin = origin,
-                     .dispatch_status = status});
+                     .dispatch_status = status,
+                     .dispatch_source = source,
+                     .indirect_tier = tier,
+                     .callback_registration =
+                         e.type == cg::db::EdgeType::CallbackReg});
             }
         }
 
@@ -53,7 +59,9 @@ export namespace cg::graph
             ContextView&           out,
             const cg::db::EdgeRow& e,
             cg::db::SymId          origin,
-            DispatchStatus         status) -> void
+            DispatchStatus         status,
+            DispatchSource         source = DispatchSource::None,
+            IndirectTier           tier = IndirectTier::None) -> void
         {
             if (auto other = cg::db::get_symbol(store, e.dst))
             {
@@ -61,7 +69,11 @@ export namespace cg::graph
                     {.other = std::move(*other),
                      .edge = e,
                      .family_origin = origin,
-                     .dispatch_status = status});
+                     .dispatch_status = status,
+                     .dispatch_source = source,
+                     .indirect_tier = tier,
+                     .callback_registration =
+                         e.type == cg::db::EdgeType::CallbackReg});
             }
         }
 
@@ -272,11 +284,13 @@ export namespace cg::graph
                              type))
                     {
                         DispatchStatus status = DispatchStatus::None;
+                        DispatchSource source = DispatchSource::None;
                         if (type == cg::db::EdgeType::VirtualDispatch)
                         {
                             status = e.confidence == 0.0
                                          ? DispatchStatus::FamilyEstimate
                                          : DispatchStatus::Inferred;
+                            source = DispatchSource::VirtualDispatch;
                         }
                         else if (origin != 0)
                         {
@@ -287,7 +301,8 @@ export namespace cg::graph
                             out,
                             e,
                             origin,
-                            status);
+                            status,
+                            source);
                     }
                     for (const cg::db::EdgeRow& e : cg::db::edges_of(
                              store,
@@ -296,11 +311,13 @@ export namespace cg::graph
                              type))
                     {
                         DispatchStatus status = DispatchStatus::None;
+                        DispatchSource source = DispatchSource::None;
                         if (type == cg::db::EdgeType::VirtualDispatch)
                         {
                             status = e.confidence == 0.0
                                          ? DispatchStatus::FamilyEstimate
                                          : DispatchStatus::Inferred;
+                            source = DispatchSource::VirtualDispatch;
                         }
                         else if (origin != 0)
                         {
@@ -311,7 +328,8 @@ export namespace cg::graph
                             out,
                             e,
                             origin,
-                            status);
+                            status,
+                            source);
                     }
                 }
             }
@@ -368,7 +386,8 @@ export namespace cg::graph
                                     out,
                                     e,
                                     origin,
-                                    DispatchStatus::Inferred);
+                                    DispatchStatus::Inferred,
+                                    DispatchSource::VirtualDispatch);
                             }
                         }
                         else if (
@@ -379,7 +398,8 @@ export namespace cg::graph
                                 out,
                                 e,
                                 origin,
-                                DispatchStatus::FamilyEstimate);
+                                DispatchStatus::FamilyEstimate,
+                                DispatchSource::VirtualDispatch);
                         }
                     }
                     std::vector<cg::db::EdgeRow> out_rows = cg::db::edges_of(
@@ -411,7 +431,8 @@ export namespace cg::graph
                                 out,
                                 e,
                                 origin,
-                                DispatchStatus::Inferred);
+                                DispatchStatus::Inferred,
+                                DispatchSource::VirtualDispatch);
                         }
                         else if (mode == DispatchMode::Fallback)
                         {
@@ -420,8 +441,93 @@ export namespace cg::graph
                                 out,
                                 e,
                                 origin,
-                                DispatchStatus::FamilyEstimate);
+                                DispatchStatus::FamilyEstimate,
+                                DispatchSource::VirtualDispatch);
                         }
+                    }
+                }
+                continue;
+            }
+            if (type == cg::db::EdgeType::IndirectCalls)
+            {
+                for (const cg::db::SymId member : members)
+                {
+                    const cg::db::SymId origin = member == sym ? 0 : member;
+                    for (const cg::db::EdgeRow& e : cg::db::edges_of(
+                             store,
+                             member,
+                             /*outgoing=*/false,
+                             type))
+                    {
+                        const IndirectTier tier =
+                            visible_indirect_tier(e.attrs, mode);
+                        if (tier == IndirectTier::None)
+                        {
+                            continue;
+                        }
+                        detail::context_push_incoming(
+                            store,
+                            out,
+                            e,
+                            origin,
+                            indirect_dispatch_status(tier),
+                            DispatchSource::IndirectCalls,
+                            tier);
+                    }
+                    for (const cg::db::EdgeRow& e : cg::db::edges_of(
+                             store,
+                             member,
+                             /*outgoing=*/true,
+                             type))
+                    {
+                        const IndirectTier tier =
+                            visible_indirect_tier(e.attrs, mode);
+                        if (tier == IndirectTier::None)
+                        {
+                            continue;
+                        }
+                        detail::context_push_outgoing(
+                            store,
+                            out,
+                            e,
+                            origin,
+                            indirect_dispatch_status(tier),
+                            DispatchSource::IndirectCalls,
+                            tier);
+                    }
+                }
+                continue;
+            }
+            if (type == cg::db::EdgeType::CallbackReg)
+            {
+                for (const cg::db::SymId member : members)
+                {
+                    const cg::db::SymId  origin = member == sym ? 0 : member;
+                    const DispatchStatus status =
+                        origin == 0 ? DispatchStatus::None
+                                    : DispatchStatus::FamilyEstimate;
+                    for (const cg::db::EdgeRow& e :
+                         cg::db::callback_registrars_of(store, member))
+                    {
+                        detail::context_push_incoming(
+                            store,
+                            out,
+                            e,
+                            origin,
+                            status);
+                    }
+                    for (const cg::db::EdgeRow& e : cg::db::edges_of(
+                             store,
+                             member,
+                             /*outgoing=*/true,
+                             type))
+                    {
+                        detail::context_push_outgoing(
+                            store,
+                            out,
+                            e,
+                            origin,
+                            status);
                     }
                 }
                 continue;

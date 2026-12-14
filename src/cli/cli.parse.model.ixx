@@ -109,7 +109,7 @@ export namespace cg::cli
         /**
          * @brief 查询侧的动态派发证据策略。
          *
-         * @internal 默认 Precise（B 精确模式）：confidence >= 0.7（1.0/0.7）
+         * @internal 默认 Precise（精确模式）：confidence >= 0.7（1.0/0.7）
          * 的 virtual_dispatch 证据替换调用点上的家族过近似；0.4 弱推断与
          * 0.0 标记不算证据，按整个 override 家族估算。
          * `--no-dispatch` 回到与引入 dispatch 之前逐字节一致的纯静态视图，

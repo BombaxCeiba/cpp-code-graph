@@ -1068,8 +1068,14 @@ with each edge entry `{uid, kind, qualified_name, file, line, occurrences, confi
 — `file`/`line` are the edge's USE-SITE coordinates, the same source the
 text line prints, not the far symbol's definition location (both come from
 the site row; a missing site yields `"?"`) — plus `familyOrigin` on merged
-rows, below, `dispatchStatus`, below, and a top-level `dispatch` summary
-object in the default mode.
+rows, below, `dispatchStatus` / `dispatchSource` / `indirectTier` /
+`dispatchConfidence` (below), `callbackRegistration: true` on `callback_reg`
+rows, and a top-level `dispatch` summary object in the default mode.
+Callback registration rows print with the distinct labels `registered by`
+(incoming) and `registers` (outgoing); indirect call rows print as
+`indirect call` with their inferred-call marker, so neither is mistaken for
+a plain `calls` edge. In the pure static view (`--no-dispatch`) the raw edge
+type labels (`callback_reg`, `indirect_calls`) and unannotated rows are kept.
 
 #### Override-family merging (context / callers / callees / impact / trace / changes)
 
@@ -1105,14 +1111,19 @@ use this evidence **by default** (precise mode, B semantics):
 - an unresolved site emits ONE family-level 0.0 marker edge (target = the
   statically resolved callee); its capped candidate set lives in
   `call_sites.candidates` and truncation is marked in `fallback_reason`;
-- indirect calls (function pointers / member pointers) emit no dispatch
-  edge and are reported in `call_sites` with `fallback_reason=indirect_call`.
+- unresolved indirect calls (function pointers / member pointers) emit no
+  dispatch edge and are reported in `call_sites` with
+  `fallback_reason=indirect_call`. Resolved indirect calls emit
+  `indirect_calls` edges instead (below); callback registrations emit
+  `callback_reg` edges, which are never call relations.
 
 Markers and machine-readable status (the only user-visible vocabulary):
 
 | evidence | text | JSON `dispatchStatus` |
 |---|---|---|
-| proven target, confidence 1.0 / 0.7 | `[dispatch 1.00]` / `[dispatch 0.70]` | `"inferred"` (plus `dispatchConfidence`) |
+| proven virtual-dispatch target, confidence 1.0 / 0.7 | `[dispatch 1.00]` / `[dispatch 0.70]` | `"inferred"` (plus `dispatchConfidence`) |
+| exact indirect call, confidence 0.8 | `[indirect call 0.80]` | `"inferred"`, `dispatchSource: "indirect_calls"`, `indirectTier: "exact"` (plus `dispatchConfidence`) |
+| candidate indirect chain in fallback mode | `[indirect call candidate 0.70 · not counted]` (direct hop), `[candidate path ... · not counted]` (downstream static hop), `[dispatch candidate ... · not counted]` (downstream virtual hop) | `"none"`, `indirectTier: "candidate"` (plus `dispatchSource` when present and `dispatchConfidence`); excluded from risk/direct counts |
 | no proven dynamic evidence (including a 0.4 weak inference only); whole override family estimate | `[dispatch unknown · family estimate]` | `"family_estimate"` |
 | direct static relation, no dispatch uncertainty | no marker | `"none"` |
 
@@ -1131,8 +1142,13 @@ dispatch: N inferred, M family estimate, K static (--no-dispatch for the static 
 
 JSON carries the same counts as a top-level object:
 `"dispatch":{"mode":"precise","threshold":0.7,"inferred":N,"familyEstimate":M,"static":K}`.
-Only `inferred` entries carry `dispatchConfidence`; a family estimate
-never exposes a numeric confidence (0.0 is a marker, not a measurement).
+When indirect calls are present, the text line adds
+` (X via indirect call)` after `inferred` and
+`, Y indirect candidate(s) downgraded (not counted)` at the end, and the
+JSON object adds `indirectExact` / `indirectCandidate` when nonzero. Only
+`inferred` entries and indirect-tier entries carry `dispatchConfidence`; a
+family estimate never exposes a numeric confidence (0.0 is a marker, not a
+measurement).
 
 Confidence values are `1.0` (high: direct local evidence such as
 `new Impl`), `0.7` (medium: single-type L1/L2 propagation), `0.4` (low:
@@ -1142,6 +1158,53 @@ measured confidence). The default evidence threshold is **0.7**: only
 1.0 / 0.7 replace the family approximation. A 0.4 weak inference does
 not name a dynamic target; the site stays a family estimate. 0.0 markers,
 including the 0.4 sub-threshold rows, never add call relations.
+
+#### Indirect calls and callback registration
+
+Resolved indirect calls (function pointers, member pointers, and instance
+bridges) are stored as `indirect_calls` edges (edge type 9) with two
+attribute-bit tiers (never inferred from the confidence number):
+
+- **exact** (`indirect_exact`, confidence 0.8, unique target): in the
+  default precise mode an exact edge is a first-class inferred call
+  relation, so it participates in multi-hop walks and path finding for
+  `callers`, `callees`, `context`, `impact`, `trace`, and `changes`,
+  together with the impact summaries and change consumers reused by the
+  hooks. Examples: `a` reaches `C` through a function pointer and `C`
+  calls `D`; depth > 1 `callers`/`callees`, `impact`, `trace`, and
+  `changes` all traverse `a -> C -> D`. The hop is marked with
+  `[indirect call 0.80]` in text and resolves to
+  `dispatchStatus: "inferred"`, `dispatchSource: "indirect_calls"`,
+  `indirectTier: "exact"`, `dispatchConfidence: 0.8` in JSON (neighbor and
+  change rows also carry `viaType: "indirect_calls"`; trace hops use
+  `viaType: "indirect_calls"`). Impact direct counts, fan-in, and risk
+  score include exact edges.
+- **candidate** (`indirect_candidate`, confidence 0.7, bounded multi-target):
+  hidden in the default precise mode. Only `--dispatch-fallback` discloses
+  candidates, and every disclosed entry (the candidate edge itself and any
+  downstream entry reachable only through a candidate hop) carries the
+  candidate mark. Direct candidate hops print
+  `[indirect call candidate 0.70 · not counted]`; a downstream static hop
+  prints `[candidate path ... · not counted]` and a downstream virtual hop
+  prints `[dispatch candidate ... · not counted]`. JSON keeps
+  `dispatchStatus: "none"` and `indirectTier: "candidate"` plus the
+  evidence confidence (the chain minimum for downstream entries). Candidate
+  entries never enter impact/changes `impacted`, `direct`, `transitive`,
+  `fan_in`, or `risk_score`; per-consumer risk is `UNKNOWN`. Text output
+  adds `candidates: N` to the impact breakdown / `consumers ... candidates
+  N` to changes, and JSON adds `candidateCount` when nonzero; the dispatch
+  summary line/object also counts `indirectExact` (included in `inferred`)
+  and `indirectCandidate` (downgraded, not counted) when present.
+
+Unresolved indirect calls still emit no `indirect_calls` edge; their
+`call_sites` row keeps `indirect = 1` and `fallback_reason = 'indirect_call'`.
+
+Callback registrations (`callback_reg` edges, edge type 8; registrar
+function -> callback target, confidence 0.7) are not call relations. They
+never appear in `callers`, `callees`, `impact`, `trace`, or `changes`. Only
+`context` displays them, as their own `callback_reg` group (text labels
+`registered by` / `registers`; JSON entries carry `callbackRegistration:
+true`), and the zero-caller `callers` hint names the registrars.
 
 #### Dispatch resolution vocabulary (`call_sites`)
 
@@ -1186,24 +1249,35 @@ observed form.
 
 #### Dispatch CLI switches (context / callers / callees / impact / trace / changes)
 
-- default — precise mode as described above.
+- default — precise mode as described above: positive dispatch evidence
+  and exact-tier indirect calls are consumed; candidate indirect calls and
+  callback registrations are not call relations.
 - `--no-dispatch` — pure static view. This is the conservative upper bound
   (whole override families) and is byte-identical to the pre-dispatch
-  default output; use it when you need to prove you did not miss a caller.
-- `--dispatch-fallback` — precise mode plus sub-threshold markers (0.4 weak
-  inference and 0.0 family markers), displayed as `family_estimate`. For
-  `callers` / `callees` / `impact` it only annotates rows that a static
-  relation already reached; `context` additionally lists sub-threshold
-  edges. In every command the membership set is unchanged — markers never
-  add or remove symbols. Mutually exclusive with `--no-dispatch`.
+  default output; it consumes neither `virtual_dispatch` nor
+  `indirect_calls` edges and prints no new dispatch/indirect markers; use
+  it when you need to prove you did not miss a caller.
+- `--dispatch-fallback` — precise mode plus sub-threshold virtual-dispatch
+  markers (0.4 weak inference and 0.0 family markers), displayed as
+  `family_estimate`, plus downgraded candidate indirect calls. For virtual
+  dispatch, `callers` / `callees` / `impact` still only annotate rows that a
+  static relation already reached and `context` additionally lists
+  sub-threshold edges — the membership set is unchanged. The one exception
+  is candidate indirect edges: fallback discloses them and entries reachable
+  only through them, each carrying a candidate/downgrade mark and excluded
+  from risk scores and direct counts. Mutually exclusive with
+  `--no-dispatch`.
 
-`trace` follows positive dispatch edges as first-class call hops (0.0
-markers never participate in path finding). `changes` adds positive
-dispatch callers as consumers (status `inferred`); override-family
-propagation remains a family estimate. Residual over-approximation:
-`changes` still propagates through override edges in both directions, so a
-sibling's family-estimate consumers can appear when changing a concrete
-implementation.
+`trace` follows positive dispatch edges and exact indirect calls as
+first-class call hops (0.0 markers never participate in path finding;
+candidate indirect hops only participate in fallback and are deferred after
+confirmed hops at the same depth). `changes` adds positive dispatch callers
+and exact indirect callers as consumers (status `inferred`); candidate
+indirect consumers are disclosed only in fallback without entering
+direct/transitive/fan-in/risk; override-family propagation remains a family
+estimate. Residual over-approximation: `changes` still propagates through
+override edges in both directions, so a sibling's family-estimate consumers
+can appear when changing a concrete implementation.
 
 ### ccg members — record member listing (own + inherited)
 
@@ -1285,7 +1359,17 @@ Virtual methods merge their override family by default (rows marked with
 `[family: ...]`; see context). `--no-merge` restores the single-symbol
 view. Positive dispatch evidence replaces the family over-approximation at
 that call site; rows with no evidence are marked as family estimates. Use
-`--no-dispatch` for the static upper bound.
+`--no-dispatch` for the static upper bound. Exact-tier indirect calls are
+also returned by default in both `callers` and `callees` as inferred call
+relations, including as hops of depth > 1 walks; their rows carry
+`[indirect call 0.80]` in text and `dispatchSource: "indirect_calls"`,
+`indirectTier: "exact"`, `dispatchStatus: "inferred"`, and
+`dispatchConfidence` in JSON (`viaType: "indirect_calls"`). Candidate
+indirect calls appear only with `--dispatch-fallback`, marked
+`[indirect call candidate 0.70 · not counted]` (or
+`[candidate path ...]` for downstream rows), with
+`indirectTier: "candidate"` and `dispatchStatus: "none"`;
+`--no-dispatch` returns neither tier.
 
 Depth > 1 can revisit a symbol via several paths; each symbol is listed once
 at its SHORTEST depth, with one `via` origin. Cycles terminate the walk
@@ -1295,13 +1379,20 @@ reported separately as `deeper edges exist: yes
 (listed entries are complete; raise --depth to expand)` (text) or
 `deeperEdgesExist` (JSON), and neither flag affects the exit code. Direct
 callers of nothing → `no callers found — dead-code candidate unless one of
-three invisible paths applies: indirect calls through function/member
-pointers (never indexed); virtual dispatch to a sibling override (target is
-virtual: yes/no, use --no-dispatch for the static upper bound); address
-taken at N site(s) below` (+ the address-taken evidence lines when any),
-exit 1. `--json` mirrors this as a `no_callers_reason` object with the
-three blind-spot booleans (`pointer_calls_invisible`,
-`sibling_dispatch_possible`, `member_address_taken`).
+three invisible paths applies: unresolved indirect calls through
+function/member pointers (still not visible); virtual dispatch to a sibling
+override (target is virtual: yes/no, use --no-dispatch for the static upper
+bound); address taken at N site(s) below` (+ the address-taken evidence
+lines when any, and a `callback registration: registered as a callback by
+...` line when the target has `callback_reg` edges), exit 1. `--json`
+mirrors this as a `no_callers_reason` object with the three blind-spot
+booleans (`pointer_calls_invisible` now means unresolved indirect calls
+remain invisible; `sibling_dispatch_possible`; `member_address_taken`),
+plus a `callbackRegistrars` array (registrar uid, qualified name, site,
+confidence) when callback registrations exist. In the pure static view
+(`--no-dispatch`) the pre-dispatch sentence is kept verbatim
+(`indirect calls through function/member pointers (never indexed)`), and
+neither the callback registration line nor `callbackRegistrars` is emitted.
 
 `callees` with an empty result deliberately keeps the plain error form
 (`ccg: error: no callees found`, exit 1) instead of the dead-code note —
@@ -1365,13 +1456,15 @@ address taken — `&Class::method`, `&free_fn` — the output ends with one
 evidence line:
 
 ```
-address-taken: &ns::sym appears at src/wire.cpp:57 (+2 more sites); calls through function or member pointers are not visible
+address-taken: &ns::sym appears at src/wire.cpp:57 (+2 more sites); unresolved calls through function or member pointers are not visible
 ```
 
-This explains WHY such uses never show up as callers: the evidence row
-only proves the address was taken somewhere; it is never turned into a
-call edge. JSON carries the sites as `"addressTaken":[{"file":...,
-"line":...},...]` (omitted when empty).
+This explains WHY unresolved such uses do not show up as callers: the
+evidence row only proves the address was taken somewhere; it is never
+turned into a call edge. In the pure static view (`--no-dispatch`) the
+historical `calls through function or member pointers are not visible`
+wording is retained. JSON carries the sites as
+`"addressTaken":[{"file":...,"line":...},...]` (omitted when empty).
 
 ### ccg impact — blast radius
 
@@ -1390,18 +1483,30 @@ ccg impact <sym> [--direction up|down] [--depth N] [--top N] [--exclude-glob G] 
   `transitive` keep counting everything found; `truncated` is `yes`
   exactly when a bucket was cut.
 - `--exclude-glob G` (repeatable): drop impacted entries whose defining
-  path matches `G` (§1 path-filter rules); impacted/impacted sub-counts
-  follow the filtered view.
+  path matches `G` (§1 path-filter rules); `impacted` / `direct` /
+  `transitive` follow the filtered view over non-candidate entries, the
+  candidate count is recomputed from the remaining candidate entries, and
+  `fanIn` / `riskScore` stay at the unfiltered upper bound.
 - `--no-merge`: query the symbol alone; virtual methods otherwise report
   the whole override family's blast radius (rows marked, see context).
 - The risk score is computed from the precise dispatch result; family
-  estimates never raise the band. `--no-dispatch` computes the static
-  upper-bound score instead.
+  estimates never raise the band. Exact-tier indirect calls are inferred
+  call relations, so `impacted`, `direct`, `fan_in`, and `risk_score`
+  include them; their rows carry `[indirect call 0.80]` and the
+  `dispatchSource` / `indirectTier` JSON fields. Under
+  `--dispatch-fallback`, candidate indirect entries appear in the listing
+  with `[indirect call candidate ... · not counted]` (or `[candidate path
+  ...]` / `[dispatch candidate ...]` downstream) and are excluded from
+  `impacted`, `direct`, `transitive`, `fan_in`, and `risk_score`; text adds
+  `candidates: N` to the impacted line and JSON adds `candidateCount` when
+  nonzero (candidate entries have `indirectTier: "candidate"` and
+  `dispatchStatus: "none"`). `--no-dispatch` computes the static upper-bound
+  score instead.
 - Coordinates: each listed entry prints the first call site of its
   in-chain one-hop edge (the same call-site vocabulary as
-  `callers`/`callees`/`context`), falling back to the entry's definition
-  line when no site is recorded. The address-taken annotation (above)
-  applies here too.
+  `callers`/`callees`/`context`, including `indirect_calls` hops in
+  non-static modes), falling back to the entry's definition line when no
+  site is recorded. The address-taken annotation (above) applies here too.
 
 ```
 $ ccg impact shape::Circle::area --direction up --depth 3 --top 2
@@ -1481,10 +1586,17 @@ score and band for a symbol.
 ccg trace <a> <b> [--kind K] [--file SUBSTR] [--no-dispatch|--dispatch-fallback] [--json]
 ```
 
-BFS over `calls` edges plus positive `virtual_dispatch` edges (direction
-a→b). Proven dispatch hops are labelled `--dispatch-->`; sub-threshold (0.4/0.0) markers
-never participate in path finding. `--no-dispatch` follows static calls
-only (the pre-dispatch behavior). Prints the hop chain or reports
+BFS over `calls` edges, positive `virtual_dispatch` edges, and exact-tier
+`indirect_calls` edges (direction a→b). Proven dispatch hops are labelled
+`--dispatch-->`, indirect call hops `--indirect-->`; sub-threshold
+(0.4/0.0) markers never participate in path finding. With
+`--dispatch-fallback`, candidate indirect hops are also followed but are
+processed after confirmed hops at the same depth and carry
+`[indirect call candidate ... · not counted]` (or `[candidate path ...]` /
+`[dispatch candidate ...]` on downstream hops). `--no-dispatch` follows
+static calls only (the pre-dispatch behavior). Each visible hop in JSON
+carries `viaType`, `dispatchStatus`, `dispatchSource`, `indirectTier`, and
+`dispatchConfidence` when applicable. Prints the hop chain or reports
 unreachable.
 
 ```
@@ -1526,9 +1638,12 @@ list; ccg maps it onto the graph.
   of a hang. Note the NUL device counts as a console under `_isatty`; ccg
   probes with `GetConsoleMode`, so `ccg changes < NUL` reads an empty list.
 - `--depth N` — upstream propagation depth 1–10, default 3.
-- `--no-dispatch` — static propagation only (the conservative upper bound).
-  `--dispatch-fallback` is accepted for symmetry; 0.0 markers never add
-  consumers.
+- `--no-dispatch` — static propagation only (the conservative upper bound);
+  neither `virtual_dispatch` nor `indirect_calls` edges are consumed.
+  `--dispatch-fallback` adds sub-threshold virtual-dispatch markers (0.0
+  markers never add consumers) and discloses candidate indirect consumers
+  as downgraded entries that do not enter direct, transitive, fan-in, or
+  risk counts.
 
 **Path handling.** Each fed path is normalized exactly like the indexer
 (absolute against the working directory, lexically normal, backslashes →
@@ -1547,15 +1662,24 @@ next `ccg index` run purges them — run `changes` against the pre-reindex
 db to catch a deletion. Consumers propagate upstream over `calls`
 (callers), `extends` (deriving types), `uses` (fields, parameters,
 returns, locals, variables whose declared types reference a changed
-record), and `overrides` in BOTH directions — the override family of a
-changed virtual method are direct consumers. Positive `virtual_dispatch`
-callers are first-class consumers (`dispatchStatus: "inferred"`); the 0.0
-family markers never add consumers. Override-family propagation remains a
-family estimate (`dispatchStatus: "family_estimate"`), so changing a
-concrete override can still list a sibling's family-estimate consumers.
-Consumers are listed at their SHORTEST depth over all seeds; symbols
-defined in the changed files are the change itself and never appear as
-consumers.
+record), `overrides` in BOTH directions, and exact-tier `indirect_calls`
+incoming edges — the override family of a changed virtual method are
+direct consumers. Positive `virtual_dispatch` callers and exact indirect
+callers are first-class consumers (`dispatchStatus: "inferred"`,
+`dispatchSource: "virtual_dispatch"` or `"indirect_calls"`,
+`indirectTier: "exact"`, plus `dispatchConfidence` and
+`viaType: "indirect_calls"` for the indirect case); the 0.0 family markers
+never add consumers. Candidate indirect consumers are disclosed only with
+`--dispatch-fallback`, marked `[indirect call candidate ... · not counted]`
+(or `[candidate path ...]` downstream), with `dispatchStatus: "none"`,
+`indirectTier: "candidate"`, per-consumer risk `UNKNOWN`, and excluded from
+`direct` / `transitive` / `fan_in` / `risk_score`; text lists
+`candidates N` in the consumers line and JSON adds `candidateCount` when
+nonzero. Override-family propagation remains a family estimate
+(`dispatchStatus: "family_estimate"`), so changing a concrete override can
+still list a sibling's family-estimate consumers. Consumers are listed at
+their SHORTEST depth over all seeds; symbols defined in the changed files
+are the change itself and never appear as consumers.
 
 **Risk.** Per consumer: `score = (depth 1 ? 3 : 1) + fan_in` where fan_in
 is the consumer's distinct inbound sources over calls/extends/uses; bands

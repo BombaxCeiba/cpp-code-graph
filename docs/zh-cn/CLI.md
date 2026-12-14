@@ -912,8 +912,14 @@ outgoing
 `{uid, kind, qualified_name, file, line, occurrences, confidence}`
 ——`file`/`line` 是该边的使用点坐标，即文本行打印的同一来源，
 不是远端符号的定义位置（两者都来自站点行；缺站点时给 `"?"`）
-——外加合并行上的 `familyOrigin`（见下文）、`dispatchStatus`
-（见下文）、以及默认模式下顶层的一个 `dispatch` 汇总对象。
+——外加合并行上的 `familyOrigin`（见下文）、`dispatchStatus` /
+`dispatchSource` / `indirectTier` / `dispatchConfidence`（见下文）、
+`callback_reg` 行上的 `callbackRegistration: true`，以及默认模式
+下顶层的一个 `dispatch` 汇总对象。回调注册边用独立标签
+`registered by`（入边）/ `registers`（出边）打印；间接调用边以
+`indirect call` 加推断标记打印，两类都不会被误读为普通 `calls`
+边。纯静态视图（`--no-dispatch`）保留原始边类型标签
+（`callback_reg`、`indirect_calls`）与不带新标注的行。
 
 #### 覆写家族合并（context / callers / callees / impact / trace / changes）
 
@@ -945,14 +951,18 @@ schema v11 存储由静态类型分析推导的 `virtual_dispatch` 边：
 - 未解析的站点发出一条家族级 0.0 标记边（目标 = 静态解析出的
   被调用者）；其封顶后的候选集住在 `call_sites.candidates`，
   截断标记在 `fallback_reason` 中；
-- 间接调用（函数指针/成员指针）不发出派发边，在 `call_sites`
-  中以 `fallback_reason=indirect_call` 报告。
+- 未解析的间接调用（函数指针/成员指针）不发出派发边，在
+  `call_sites` 中以 `fallback_reason=indirect_call` 报告；已解析的
+  间接调用发出 `indirect_calls` 边（见下文）；回调注册边是
+  `callback_reg` 边，绝不构成调用关系。
 
 标记与机器可读状态（仅有的用户可见词表）：
 
 | 证据 | 文本 | JSON `dispatchStatus` |
 |---|---|---|
-| 已证明的目标，置信度 1.0 / 0.7 | `[dispatch 1.00]` / `[dispatch 0.70]` | `"inferred"`（外加 `dispatchConfidence`） |
+| 已证明的虚派发目标，置信度 1.0 / 0.7 | `[dispatch 1.00]` / `[dispatch 0.70]` | `"inferred"`（外加 `dispatchConfidence`） |
+| 精确档间接调用，置信度 0.8 | `[indirect call 0.80]` | `"inferred"`、`dispatchSource: "indirect_calls"`、`indirectTier: "exact"`（外加 `dispatchConfidence`） |
+| 回退模式下的候选档间接调用链路 | `[indirect call candidate 0.70 · not counted]`（直接跳）、`[candidate path ... · not counted]`（下游静态跳）、`[dispatch candidate ... · not counted]`（下游虚派发跳） | `"none"`、`indirectTier: "candidate"`（有来源时另带 `dispatchSource`，并带 `dispatchConfidence`）；不计入风险分与直接计数 |
 | 无已证明的动态证据（包括仅有 0.4 弱推断）；整个覆写家族估计 | `[dispatch unknown · family estimate]` | `"family_estimate"` |
 | 直接静态关系，无派发不确定性 | 无标记 | `"none"` |
 
@@ -970,8 +980,12 @@ dispatch: N inferred, M family estimate, K static (--no-dispatch for the static 
 
 JSON 以一个顶层对象携带同样的计数：
 `"dispatch":{"mode":"precise","threshold":0.7,"inferred":N,"familyEstimate":M,"static":K}`。
-只有 `inferred` 条目携带 `dispatchConfidence`；家族估计绝不暴露
-数字置信度（0.0 是标记，不是测量）。
+存在间接调用时，文本计数行在 `inferred` 后追加
+` (X via indirect call)`，并在末尾追加
+`, Y indirect candidate(s) downgraded (not counted)`；JSON 对象在
+相应计数非零时追加 `indirectExact` / `indirectCandidate`。只有
+`inferred` 条目与间接档位条目携带 `dispatchConfidence`；家族估计
+绝不暴露数字置信度（0.0 是标记，不是测量）。
 
 置信度取值有 `1.0`（高：`new Impl` 之类直接局部证据）、`0.7`
 （中：单类型 L1/L2 传播）、`0.4`（低：多个动态候选、解析歧义）
@@ -979,6 +993,46 @@ JSON 以一个顶层对象携带同样的计数：
 置信度）。默认证据阈值是 **0.7**：只有 1.0 / 0.7 替换家族近似。
 0.4 弱推断不点名动态目标；该站点保持家族估计。0.0 标记——
 包括 0.4 的阈下行——绝不增加调用关系。
+
+#### 间接调用与回调注册
+
+已解析的间接调用（函数指针、成员指针与实例桥）存储为
+`indirect_calls` 边（第 9 种边），按两个属性位区分档位（绝不按
+把握数值猜语义）：
+
+- **精确档**（`indirect_exact`，把握 0.8，目标唯一）：默认精确模式
+  下是一等推断调用关系，参与 `callers`、`callees`、`context`、
+  `impact`、`trace`、`changes` 及其钩子复用的影响面摘要与变更
+  消费者的多跳走查与寻路。例如 `a` 经函数指针调到 `C`、`C` 再调
+  到 `D`，深度大于一的 `callers`/`callees`、`impact`、`trace`、
+  `changes` 都能沿 `a -> C -> D` 连通。文本标注为
+  `[indirect call 0.80]`；JSON 给出 `dispatchStatus: "inferred"`、
+  `dispatchSource: "indirect_calls"`、`indirectTier: "exact"`、
+  `dispatchConfidence: 0.8`（调用者/变更条目另带
+  `viaType: "indirect_calls"`，寻路跳的 `viaType` 同样为
+  `"indirect_calls"`）。影响面的直接计数、扇入与风险分包含精确档。
+- **候选档**（`indirect_candidate`，把握 0.7，有界多目标）：默认
+  精确模式不披露。只有 `--dispatch-fallback` 显式降档披露，且直接
+  候选边与仅经候选边到达的下游条目都带候选标记：直接候选跳打印
+  `[indirect call candidate 0.70 · not counted]`；下游静态跳打印
+  `[candidate path ... · not counted]`，下游虚派发跳打印
+  `[dispatch candidate ... · not counted]`。JSON 保持
+  `dispatchStatus: "none"`、`indirectTier: "candidate"` 并给出证据
+  把握（下游条目沿链取最小）。候选条目不进入影响面/变更的
+  `impacted`、`direct`、`transitive`、`fan_in`、`risk_score`，逐消费者
+  风险为 `UNKNOWN`。文本在影响面 breakdown 追加 `candidates: N`、在
+  变更 consumers 行追加 `candidates N`，JSON 在非零时追加
+  `candidateCount`；派发汇总把精确档（计入 `inferred`）与候选档
+  （降档，不计入）分别计入 `indirectExact` / `indirectCandidate`。
+
+未解析的间接调用不发出 `indirect_calls` 边；其 `call_sites` 行保持
+`indirect = 1`、`fallback_reason = 'indirect_call'`。
+
+回调注册边（`callback_reg`，第 8 种边；注册者函数 → 回调目标，把握
+0.7）不是调用关系：不进入 `callers`、`callees`、`impact`、`trace`、
+`changes`。只有 `context` 按独立的 `callback_reg` 组展示（文本标签
+`registered by` / `registers`；JSON 条目带 `callbackRegistration:
+true`），零调用者 `callers` 提示会点明注册者。
 
 #### 派发解析词表（`call_sites`）
 
@@ -1020,21 +1074,27 @@ CStyleCast 处理（保留操作数的证据，绝不采纳转换目标）是防
 
 #### 派发 CLI 开关（context / callers / callees / impact / trace / changes）
 
-- 默认——如上所述的精确模式。
+- 默认——如上所述的精确模式：消费正向派发证据与精确档间接调用；
+  候选档间接调用与回调注册边不是调用关系。
 - `--no-dispatch` — 纯静态视图。这是保守上界（整个覆写家族），
-  且与派发功能上线前的默认输出逐字节一致；需要证明自己没有
-  漏掉调用者时用它。
-- `--dispatch-fallback` — 精确模式加阈下标记（0.4 弱推断与
-  0.0 家族标记），显示为 `family_estimate`。对 `callers` /
-  `callees` / `impact`，它只注释静态关系已到达的行；`context`
-  额外列出阈下边。在每个命令里成员集合都不变——标记绝不增加
-  或删除符号。与 `--no-dispatch` 互斥。
+  且与派发功能上线前的默认输出逐字节一致；不消费
+  `virtual_dispatch` 与 `indirect_calls` 边，也不打印新的派发/
+  间接标注；需要证明自己没有漏掉调用者时用它。
+- `--dispatch-fallback` — 精确模式加阈下虚派发标记（0.4 弱推断与
+  0.0 家族标记，显示为 `family_estimate`），并降档披露候选档
+  间接调用。对虚派发，`callers` / `callees` / `impact` 仍只注释
+  静态关系已到达的行，`context` 额外列出阈下边——成员集合不变。
+  唯一例外是候选档间接边：回退模式披露这些边及仅经它们到达的
+  条目，每条都带候选/降档标记，不计入风险分与直接计数。与
+  `--no-dispatch` 互斥。
 
-`trace` 把正向派发边当作一等调用跳（0.0 标记绝不参与寻路）。
-`changes` 把正向派发调用者加为消费者（状态 `inferred`）；覆写
-家族传播保持家族估计。残余的过近似：`changes` 仍沿 overrides
-边双向传播，所以改一个具体实现时，兄弟的家族估计消费者可能
-现身。
+`trace` 把正向派发边与精确档间接调用当作一等调用跳（0.0 标记
+绝不参与寻路；候选档间接跳只在回退模式参与，且同深度排在已
+证实跳之后）。`changes` 把正向派发调用者与精确档间接调用者加为
+消费者（状态 `inferred`）；候选档间接消费者只在回退模式披露，
+不进入直接/传递/扇入/风险；覆写家族传播保持家族估计。残余的
+过近似：`changes` 仍沿 overrides 边双向传播，所以改一个具体实现时，
+兄弟的家族估计消费者可能现身。
 
 ### ccg members — 记录成员列举（自有 + 继承）
 
@@ -1111,7 +1171,16 @@ shape::Circle::area  (method, src/shapes/circle.hpp:30)
 虚方法默认合并其覆写家族（行带 `[family: ...]` 标记；见
 context）。`--no-merge` 恢复单符号视图。正向派发证据在该调用
 点替换家族过近似；无证据的行标记为家族估计。要静态上界请用
-`--no-dispatch`。
+`--no-dispatch`。精确档间接调用在 `callers` 与 `callees` 中同样
+默认作为推断调用关系返回，并可作为深度大于一的多跳走查的一跳；
+文本行带 `[indirect call 0.80]`，JSON 带
+`dispatchSource: "indirect_calls"`、`indirectTier: "exact"`、
+`dispatchStatus: "inferred"` 与 `dispatchConfidence`
+（`viaType: "indirect_calls"`）。候选档间接调用只在
+`--dispatch-fallback` 出现，带
+`[indirect call candidate 0.70 · not counted]`（下游行带
+`[candidate path ...]`），JSON 带 `indirectTier: "candidate"` 与
+`dispatchStatus: "none"`；`--no-dispatch` 两档都不返回。
 
 深度 > 1 时可能经多条路径重访同一符号；每个符号列在其最浅
 深度处一次，带一个 `via` 来源。环终止游走（已访问集合）。
@@ -1122,13 +1191,19 @@ context）。`--no-merge` 恢复单符号视图。正向派发证据在该调用
 （文本）或 `deeperEdgesExist`（JSON），两个旗标都不影响退出码。
 没有任何调用者的直接查询 → `no callers found — dead-code
 candidate unless one of
-three invisible paths applies: indirect calls through function/member
-pointers (never indexed); virtual dispatch to a sibling override (target is
-virtual: yes/no, use --no-dispatch for the static upper bound); address
-taken at N site(s) below`（有则附取地址证据行），退出码 1。
+three invisible paths applies: unresolved indirect calls through
+function/member pointers (still not visible); virtual dispatch to a
+sibling override (target is virtual: yes/no, use --no-dispatch for the
+static upper bound); address taken at N site(s) below`（有则附取地址
+证据行；目标有 `callback_reg` 边时另追加一行
+`callback registration: registered as a callback by ...`），退出码 1。
 `--json` 把它镜像为一个带三个盲区布尔量的 `no_callers_reason`
-对象（`pointer_calls_invisible`、`sibling_dispatch_possible`、
-`member_address_taken`）。
+对象（`pointer_calls_invisible` 现在表示解析不出的间接调用仍不可见；
+`sibling_dispatch_possible`；`member_address_taken`），存在回调注册
+边时另带 `callbackRegistrars` 数组（注册者 uid、限定名、站点、
+把握）。纯静态视图（`--no-dispatch`）逐字保留派发功能上线前的主句
+（`indirect calls through function/member pointers (never indexed)`），
+也不输出回调注册说明行与 `callbackRegistrars`。
 
 空结果的 `callees` 刻意保持朴素错误形态
 （`ccg: error: no callees found`，退出码 1）而不是死代码注记——
@@ -1179,11 +1254,13 @@ taken at N site(s) below`（有则附取地址证据行），退出码 1。
 `&free_fn`——输出以一条证据行收尾：
 
 ```
-address-taken: &ns::sym appears at src/wire.cpp:57 (+2 more sites); calls through function or member pointers are not visible
+address-taken: &ns::sym appears at src/wire.cpp:57 (+2 more sites); unresolved calls through function or member pointers are not visible
 ```
 
-这解释了此类使用为何从不显示为调用者：证据行只证明地址在某处
-被取走；它绝不会被变成调用边。JSON 以
+这解释了此类解析不出的使用为何不显示为调用者：证据行只证明地址
+在某处被取走；它绝不会被变成调用边。纯静态视图（`--no-dispatch`）
+保留历史上的 `calls through function or member pointers are not
+visible` 措辞。JSON 以
 `"addressTaken":[{"file":...,"line":...},...]` 携带站点（为空时
 省略）。
 
@@ -1203,15 +1280,27 @@ ccg impact <sym> [--direction up|down] [--depth N] [--top N] [--exclude-glob G] 
   `transitive` 继续统计找到的一切；恰在某桶被截断时
   `truncated` 为 `yes`。
 - `--exclude-glob G`（可重复）：丢弃定义路径命中 `G` 的受影响
-  条目（§1 路径过滤规则）；受影响/受影响子计数跟随过滤后的
-  视图。
+  条目（§1 路径过滤规则）；`impacted` / `direct` / `transitive`
+  按过滤后剩余的非候选条目重算，候选计数按剩余候选条目重算，
+  `fanIn` / `riskScore` 保持未过滤的保守上界。
 - `--no-merge`：只查询符号本身；否则虚方法报告整个覆写家族的
   波及面（行带标记，见 context）。
-- 风险分由精确派发结果计算；家族估计绝不抬高档位。
+- 风险分由精确派发结果计算；家族估计绝不抬高档位。精确档间接
+  调用是推断调用关系，`impacted`、`direct`、`fan_in`、
+  `risk_score` 都包含它们；对应行带 `[indirect call 0.80]` 与
+  JSON 的 `dispatchSource` / `indirectTier` 字段。在
+  `--dispatch-fallback` 下，候选档间接条目带
+  `[indirect call candidate ... · not counted]`（下游行带
+  `[candidate path ...]` / `[dispatch candidate ...]`）出现在列表
+  里，但不计入 `impacted`、`direct`、`transitive`、`fan_in` 与
+  `risk_score`；文本在 impacted 行追加 `candidates: N`，JSON 在
+  非零时追加 `candidateCount`（候选条目带
+  `indirectTier: "candidate"`、`dispatchStatus: "none"`）。
   `--no-dispatch` 改算静态上界分。
 - 坐标：每个列出的条目打印其链内单跳边的第一个调用点（与
-  `callers`/`callees`/`context` 相同的调用点词表），无记录站点
-  时回退到条目的定义行。取地址注解（上文）在这里同样适用。
+  `callers`/`callees`/`context` 相同的调用点词表，非静态模式
+  包含 `indirect_calls` 跳），无记录站点时回退到条目的定义行。
+  取地址注解（上文）在这里同样适用。
 
 ```
 $ ccg impact shape::Circle::area --direction up --depth 3 --top 2
@@ -1280,7 +1369,8 @@ score = 3 * direct + transitive + fan_in
 
 `--json`：
 `{"target":{...},"direction":"up","depth":3,"impactedCount":37,"direct":2,"transitive":35,"fanIn":6,"riskScore":47,"byDepthCounts":[2,9,26],"byDepth":[{"depth":1,"symbols":[...]},...],"risk":"HIGH","truncated":false,"deeperEdgesExist":true}`
-（合并了覆写家族时另加 `"family":[...]`）。
+（合并了覆写家族时另加 `"family":[...]`；回退模式有候选档条目时
+另加 `"candidateCount":N`）。
 
 ### ccg trace — 两符号间最短调用路径
 
@@ -1288,10 +1378,16 @@ score = 3 * direct + transitive + fan_in
 ccg trace <a> <b> [--kind K] [--file SUBSTR] [--no-dispatch|--dispatch-fallback] [--json]
 ```
 
-在 `calls` 边加正向 `virtual_dispatch` 边上做 BFS（方向 a→b）。
-已证明的派发跳标注为 `--dispatch-->`；阈下（0.4/0.0）标记绝不
-参与寻路。`--no-dispatch` 只跟静态调用（派发功能上线前的行为）。
-打印跳链或报告不可达。
+在 `calls` 边、正向 `virtual_dispatch` 边与精确档 `indirect_calls`
+边上做 BFS（方向 a→b）。已证明的派发跳标注为 `--dispatch-->`，
+间接调用跳标注为 `--indirect-->`；阈下（0.4/0.0）标记绝不参与
+寻路。使用 `--dispatch-fallback` 时候选档间接跳也参与寻路，但
+同深度排在已证实跳之后，并带
+`[indirect call candidate ... · not counted]`（下游跳带
+`[candidate path ...]` / `[dispatch candidate ...]`）。
+`--no-dispatch` 只跟静态调用（派发功能上线前的行为）。JSON 的
+可见跳在适用时携带 `viaType`、`dispatchStatus`、`dispatchSource`、
+`indirectTier` 与 `dispatchConfidence`。打印跳链或报告不可达。
 
 ```
 $ ccg trace app::main shape::pi
@@ -1331,8 +1427,10 @@ ccg 与版本控制系统无关：它绝不调用 git 或任何其他版本控�
   是挂起。注意 NUL 设备在 `_isatty` 下算控制台；ccg 用
   `GetConsoleMode` 探测，所以 `ccg changes < NUL` 读到空列表。
 - `--depth N` — 上游传播深度 1–10，默认 3。
-- `--no-dispatch` — 只静态传播（保守上界）。`--dispatch-fallback`
-  出于对称被接受；0.0 标记绝不增加消费者。
+- `--no-dispatch` — 只静态传播（保守上界）；不消费
+  `virtual_dispatch` 与 `indirect_calls` 边。`--dispatch-fallback`
+  加阈下虚派发标记（0.0 标记绝不增加消费者），并披露候选档间接
+  消费者为降档条目，它们不进入直接、传递、扇入与风险计数。
 
 **路径处理。** 每条喂入的路径按与索引器完全相同的方式规范化
 （相对工作目录取绝对、词法规范化、反斜杠 → 正斜杠、盘符
@@ -1349,13 +1447,23 @@ ccg 与版本控制系统无关：它绝不调用 git 或任何其他版本控�
 下一次 `ccg index` 运行清除它们——对着重索引前的库跑
 `changes` 以捕捉删除。消费者沿 `calls`（调用者）、`extends`
 （派生类型）、`uses`（其声明类型引用了变更记录的字段、形参、
-返回、局部、变量）与 `overrides` 双向向上游传播——变更虚方法
-的覆写家族是直接消费者。正向 `virtual_dispatch` 调用者是一等
-消费者（`dispatchStatus: "inferred"`）；0.0 家族标记绝不增加
-消费者。覆写家族传播保持家族估计（`dispatchStatus:
-"family_estimate"`），所以改一个具体覆写仍可能列出兄弟的
-家族估计消费者。消费者按所有种子上的最浅深度列出；定义在
-变更文件中的符号是变更本身，绝不作为消费者出现。
+返回、局部、变量）、`overrides` 双向与精确档 `indirect_calls`
+入边向上游传播——变更虚方法的覆写家族是直接消费者。正向
+`virtual_dispatch` 调用者与精确档间接调用者是一等消费者
+（`dispatchStatus: "inferred"`，`dispatchSource` 为
+`"virtual_dispatch"` 或 `"indirect_calls"`，`indirectTier:
+"exact"`，并带 `dispatchConfidence`；间接调用的 `viaType` 为
+`"indirect_calls"`）；0.0 家族标记绝不增加消费者。候选档间接
+消费者只在 `--dispatch-fallback` 披露，带
+`[indirect call candidate ... · not counted]`（下游行带
+`[candidate path ...]`），JSON 带 `dispatchStatus: "none"`、
+`indirectTier: "candidate"`，逐消费者风险为 `UNKNOWN`，且不计入
+`direct` / `transitive` / `fan_in` / `risk_score`；文本在
+consumers 行列 `candidates N`，JSON 在非零时加 `candidateCount`。
+覆写家族传播保持家族估计（`dispatchStatus: "family_estimate"`），
+所以改一个具体覆写仍可能列出兄弟的家族估计消费者。消费者按所有
+种子上的最浅深度列出；定义在变更文件中的符号是变更本身，绝不
+作为消费者出现。
 
 **风险。** 逐消费者：`score = (depth 1 ? 3 : 1) + fan_in`，
 其中 fan_in 是该消费者在 calls/extends/uses 上的不同入站来源

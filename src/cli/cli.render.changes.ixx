@@ -82,11 +82,16 @@ export namespace cg::cli::render
                 f.known && f.path != f.input ? std::format("  [{}]", f.path)
                                              : std::string{});
         }
+        const bool dispatch_visible =
+            res.dispatch_mode != cg::graph::DispatchMode::Off;
         out += std::format(
-            "consumers {} (direct {}, transitive {})\n",
+            "consumers {} (direct {}, transitive {}{})\n",
             res.consumers.size(),
             res.direct,
-            res.transitive);
+            res.transitive,
+            dispatch_visible && res.candidate > 0
+                ? std::format(", candidates {}", res.candidate)
+                : std::string{});
         out += std::format("risk     {}\n", risk_name(res.risk));
         out += std::format(
             "score    {} (3*direct {} + transitive {} + fan-in {})"
@@ -95,14 +100,12 @@ export namespace cg::cli::render
             res.direct,
             res.transitive,
             res.fan_in);
-        const bool dispatch_visible =
-            res.dispatch_mode != cg::graph::DispatchMode::Off;
         if (dispatch_visible)
         {
             DispatchCounts counts;
             for (const cg::graph::ChangesEntry& e : res.consumers)
             {
-                counts.add(e.dispatch_status);
+                counts.add(e.dispatch_status, e.indirect_tier);
             }
             out += dispatch_summary_text(counts);
         }
@@ -131,7 +134,11 @@ export namespace cg::cli::render
             out += std::format("  risk {}", risk_name(e.risk));
             if (dispatch_visible)
             {
-                out += dispatch_note(e.dispatch_status, e.dispatch_confidence);
+                out += dispatch_note(
+                    e.dispatch_source,
+                    e.indirect_tier,
+                    e.dispatch_status,
+                    e.dispatch_confidence);
             }
             out += '\n';
         }
@@ -203,13 +210,15 @@ export namespace cg::cli::render
             o.set("risk", risk_name(e.risk));
             if (res.dispatch_mode != cg::graph::DispatchMode::Off)
             {
-                o.set(
-                    "dispatchStatus",
-                    dispatch_status_name(e.dispatch_status));
+                dispatch_json_fields(
+                    o,
+                    e.dispatch_source,
+                    e.indirect_tier,
+                    e.dispatch_status,
+                    e.dispatch_confidence);
                 if (e.dispatch_status == DispatchStatus::Inferred)
                 {
-                    o.set("viaType", std::string_view{"virtual_dispatch"});
-                    o.set("dispatchConfidence", e.dispatch_confidence);
+                    o.set("viaType", dispatch_source_name(e.dispatch_source));
                 }
             }
             consumers.add(std::move(o));
@@ -220,6 +229,11 @@ export namespace cg::cli::render
         root.set("fanIn", res.fan_in);
         root.set("riskScore", res.risk_score);
         root.set("risk", risk_name(res.risk));
+        if (res.dispatch_mode != cg::graph::DispatchMode::Off
+            && res.candidate > 0)
+        {
+            root.set("candidateCount", res.candidate);
+        }
         // truncated = 结果被截断（列出 < 找到），无条目上限故恒 false；
         // 前沿信号由 deeperEdgesExist 独立承载（deeper_note 三要素注释）。
         root.set("truncated", false);
@@ -229,7 +243,7 @@ export namespace cg::cli::render
             DispatchCounts counts;
             for (const cg::graph::ChangesEntry& e : res.consumers)
             {
-                counts.add(e.dispatch_status);
+                counts.add(e.dispatch_status, e.indirect_tier);
             }
             root.set(
                 "dispatch",
