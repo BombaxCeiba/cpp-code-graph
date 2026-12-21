@@ -10,6 +10,7 @@ export module cg.clang.bmi.manifest;
 import std;
 import cg.util;
 import cg.util.cstd;
+import cg.clang.loader;
 import cg.clang.compile_db;
 import cg.clang.bmi.model;
 
@@ -199,9 +200,13 @@ export namespace cg::clang
         auto find_scan_deps(const std::string& driver) -> std::string
         {
             namespace fs = std::filesystem;
+#if defined(_WIN32)
+            constexpr auto name = "clang-scan-deps.exe";
+#else
+            constexpr auto name = "clang-scan-deps";
+#endif
             std::error_code ec;
-            const fs::path  beside =
-                fs::path{driver}.parent_path() / "clang-scan-deps.exe";
+            const fs::path beside = fs::path{driver}.parent_path() / name;
             if (fs::is_regular_file(beside, ec))
             {
                 return beside.lexically_normal().generic_string();
@@ -210,14 +215,13 @@ export namespace cg::clang
             {
                 std::stringstream env_stream{*env};
                 std::string       entry;
-                while (std::getline(env_stream, entry, ';'))
+                while (std::getline(env_stream, entry, engine::path_list_separator))
                 {
                     if (entry.empty())
                     {
                         continue;
                     }
-                    const fs::path candidate =
-                        fs::path{entry} / "clang-scan-deps.exe";
+                    const fs::path candidate = fs::path{entry} / name;
                     if (fs::is_regular_file(candidate, ec))
                     {
                         return candidate.lexically_normal().generic_string();

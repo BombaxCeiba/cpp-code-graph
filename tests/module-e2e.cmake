@@ -19,8 +19,8 @@
 # 一个文件的两副面孔（llvm-e2e.cmake 模式）：
 #   从 tests/CMakeLists.txt INCLUDE 进来 -> 注册 ccg_module_e2e
 #   ctest，经 $ENV{ProgramFiles} 探测第二份 libclang。
-#   经 cmake -P module-e2e.cmake <ccg.exe> <source-root> <build-dir>
-#   <work-dir> <vs-libclang-or-dash> 运行。
+#   经 cmake -P module-e2e.cmake <ccg> <source-root> <build-dir>
+#   <work-dir> <vs-libclang-or-dash> [config] [compiler-id] 运行。
 
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     if(MSVC)
@@ -40,6 +40,9 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     set(_vs_libclang "")
     set(_pf_x86_name "ProgramFiles(x86)")
     foreach(_pf "$ENV{ProgramFiles}" "$ENV{${_pf_x86_name}}")
+        if(NOT WIN32 OR _pf STREQUAL "")
+            continue()
+        endif()
         file(GLOB _hits
              "${_pf}/Microsoft Visual Studio/*/*/VC/Tools/Llvm/*/bin/libclang.dll")
         foreach(_h IN LISTS _hits)
@@ -59,7 +62,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
                      "${CMAKE_BINARY_DIR}"
                      "${CMAKE_BINARY_DIR}/test-module-e2e"
                      "${_vs_libclang}"
-                     "$<CONFIG>")
+                     "$<CONFIG>" "${CMAKE_CXX_COMPILER_ID}")
     # AddressSanitizer 构建让这个多进程 e2e 的每个阶段都变慢
     #（全模块树自索引加串行 BMI 依赖
     # 链）以复利系数放大；普通 Debug 树在 2400 秒内轻松
@@ -77,8 +80,8 @@ endif()
 
 if(NOT DEFINED CMAKE_ARGV7)
     message(FATAL_ERROR
-        "module-e2e.cmake: expected <ccg.exe> <source-root> <build-dir> "
-        "<work-dir> <vs-libclang-or-dash>")
+        "module-e2e.cmake: expected <ccg> <source-root> <build-dir> "
+        "<work-dir> <vs-libclang-or-dash> [config] [compiler-id]")
 endif()
 set(exe      "${CMAKE_ARGV3}")
 set(src      "${CMAKE_ARGV4}")
@@ -87,6 +90,8 @@ set(work     "${CMAKE_ARGV6}")
 set(vsdll    "${CMAKE_ARGV7}")
 set(cfg      "${CMAKE_ARGV8}")   # $<CONFIG> at test time ("" if unknown)
 set(cdb      "${build}/compile_commands.json")
+# Ninja 把模块映射文件放在目标文件旁，后缀随工具链变化。
+set(modmap_suffix "\\.o(bj)?\\.modmap")
 
 if(NOT EXISTS "${cdb}")
     message(FATAL_ERROR "module-e2e: no compile_commands.json at ${cdb}")
@@ -94,6 +99,13 @@ endif()
 
 file(REMOVE_RECURSE "${work}")
 file(MAKE_DIRECTORY "${work}")
+include("${CMAKE_CURRENT_LIST_DIR}/ccg-harness.cmake")
+
+# GCC 的 GCM 不是 Clang PCM。只有依赖本次构建产物的探针需要跳过，
+# 后面的独立示例仍用 clang++ 生成 PCM 并验证数据库路由。
+if(NOT WIN32 AND CMAKE_ARGV9 STREQUAL "GNU")
+    message(STATUS "module-e2e: self-index probes skipped (GCC produces GCM, not Clang PCM)")
+else()
 
 # 多配置生成器（Ninja Multi-Config）对每个文件每配置
 # 产出一条 compile_commands.json 条目；只有被测配置的
@@ -127,12 +139,6 @@ if(NOT cfg STREQUAL "")
                        "configuration (${_kept_n} entries)")
     endif()
 endif()
-
-# 运行/断言宏组（ccg_run/expect_rc/expect_out/expect_err/
-# expect_absent/grab_out_count）收纳在同目录 ccg-harness.cmake，
-# 供各闸门脚本共享；expect_absent 守卫无人能开的幽灵分组
-# 标签缺席（stderr 上不得出现探针）。
-include("${CMAKE_CURRENT_LIST_DIR}/ccg-harness.cmake")
 
 message(STATUS "module-e2e: self-index with fed build BMIs")
 ccg_run(index "${src}" --compile-commands "${cdb}" -o "${work}" --config self)
@@ -178,7 +184,7 @@ expect_rc(0 "export-overlay export-namespace symbol queryable (compile_db)")
 message(STATUS "module-e2e: std-mismatch-probe deliberate config-mismatch probe (-std)")
 file(READ "${cdb}" _cdb_text)
 string(REGEX REPLACE
-    "(-std=)c\\+\\+23([^\"]*clang\\.tu\\.ixx\\.obj\\.modmap)"
+    "(-std=)c\\+\\+23([^\"]*clang\\.tu\\.ixx${modmap_suffix})"
     "\\1c++20\\2" _cdb_d2 "${_cdb_text}")
 if(_cdb_d2 STREQUAL "${_cdb_text}")
     message(FATAL_ERROR "module-e2e [std-mismatch-probe]: probe patch did not apply")
@@ -194,19 +200,17 @@ expect_err("axis: -std" "std-mismatch-probe axis named from ccg's own key")
 expect_err("producer -std=c++23" "std-mismatch-probe names the recorded producer std")
 
 message(STATUS "module-e2e: bmi-missing-probe")
-# modmap 路径依赖生成器布局：单配置 Ninja 把它直接放
-# 目标目录下，Ninja Multi-Config 每配置深一层嵌套——
-# 取两种形态的首个命中。
-set(_mm "${build}/src/CMakeFiles/cg_core.dir/clang/clang.tu.ixx.obj.modmap")
-if(NOT EXISTS "${_mm}")
-    file(GLOB _mms "${build}/src/CMakeFiles/cg_core.dir/*/clang/clang.tu.ixx.obj.modmap")
-    list(GET _mms 0 _mm)
+# 从已筛选的编译命令取实际路径，避免多配置树里读到别的配置。
+string(REGEX MATCH "@([^\"@]*clang\\.tu\\.ixx${modmap_suffix})" _mm_arg "${_cdb_text}")
+if(NOT _mm_arg)
+    message(FATAL_ERROR "module-e2e [bmi-missing-probe]: no clang.tu.ixx modmap in ${cdb}")
 endif()
-file(READ "${_mm}" _mm)
+set(_mm_path "${CMAKE_MATCH_1}")
+cmake_path(ABSOLUTE_PATH _mm_path BASE_DIRECTORY "${build}" NORMALIZE)
+file(READ "${_mm_path}" _mm)
 string(REPLACE "cg.util.pcm" "cg.util.GONE.pcm" _mm_gone "${_mm}")
 file(WRITE "${work}/tu_gone.modmap" "${_mm_gone}")
-string(REGEX REPLACE
-    "@[^\"]*clang\\.tu\\.ixx\\.obj\\.modmap"
+string(REPLACE "${_mm_arg}"
     "@${work}/tu_gone.modmap" _cdb_mm "${_cdb_text}")
 if(_cdb_mm STREQUAL "${_cdb_text}")
     message(FATAL_ERROR "module-e2e [bmi-missing-probe]: probe patch did not apply")
@@ -238,6 +242,8 @@ if(NOT vsdll STREQUAL "-" AND NOT vsdll STREQUAL "")
 else()
     message(STATUS "module-e2e: producer-version-probe skipped (no second libclang found)")
 endif()
+
+endif() # Clang PCM self-index probes
 
 # ----------------------------------------------------------------------------
 # no-db-refusal：没有编译数据库的模块树
@@ -402,19 +408,21 @@ int main() { return m5::mid_double(m5::base_value()) == 42 ? 0 : 1; }
     # 驱动器前缀的用户拼写与 json 解析出的 norm_path 拼写做字节比较，
     # 同一安装被判成两个前缀而报 std-bmi-build-failed。前缀从夹具编译
     # 数据库记录的编译器路径推导（不写死机器路径），盘符强制大写复现该拼写。
-    set(_m5comp "")
     file(READ "${m5b}/compile_commands.json" _m5cdb)
-    string(REGEX MATCH "\"command\": \"[^\"]*clang\\+\\+\\.exe" _m5comp "${_m5cdb}")
-    string(REGEX REPLACE "\"command\": \"" "" _m5comp "${_m5comp}")
-    if(_m5comp STREQUAL "")
-        message(STATUS "module-e2e: explicit-root probe skipped (no clang++.exe command in the fixture db)")
+    string(JSON _m5cmd GET "${_m5cdb}" 0 command)
+    separate_arguments(_m5argv NATIVE_COMMAND "${_m5cmd}")
+    list(GET _m5argv 0 _m5comp)
+    if(NOT _m5comp MATCHES "clang\\+\\+(-[0-9.]+)?(\\.exe)?$")
+        message(STATUS "module-e2e: explicit-root probe skipped (no clang++ command in the fixture db)")
     else()
         get_filename_component(_m5bin "${_m5comp}" DIRECTORY)
         get_filename_component(_m5prefix "${_m5bin}" DIRECTORY)
-        string(SUBSTRING "${_m5prefix}" 0 1 _m5drive)
-        string(TOUPPER "${_m5drive}" _m5drive)
-        string(SUBSTRING "${_m5prefix}" 1 -1 _m5rest)
-        set(_m5prefix "${_m5drive}${_m5rest}")
+        if(WIN32)
+            string(SUBSTRING "${_m5prefix}" 0 1 _m5drive)
+            string(TOUPPER "${_m5drive}" _m5drive)
+            string(SUBSTRING "${_m5prefix}" 1 -1 _m5rest)
+            set(_m5prefix "${_m5drive}${_m5rest}")
+        endif()
         set(m5root "${work}/m5root")
         ccg_run(index "${m5}" --compile-commands "${m5b}/compile_commands.json"
                 --llvm-root "${_m5prefix}" -o "${m5root}" --config m5 -v)
@@ -422,7 +430,7 @@ int main() { return m5::mid_double(m5::base_value()) == 42 ? 0 : 1; }
         expect_err("0 TU(s) degraded to tier-1"
                    "db-route-explicit-root no TU degrades under the explicit root")
         expect_absent("std-bmi-build-failed"
-                      "db-route-explicit-root no std-bmi failure for an uppercase-drive root")
+                      "db-route-explicit-root no std-bmi failure for the explicit root")
         file(GLOB _m5root_rel_manifest "${m5root}/Release/bmi-self-*/*/manifest.json")
         if(NOT _m5root_rel_manifest)
             message(FATAL_ERROR
@@ -472,9 +480,9 @@ int main() { return m5::mid_double(m5::base_value()) == 42 ? 0 : 1; }
     #    JSON 字符串内（[^\"]* 穿不过条目的闭引号——裸
     #    .* 在此会跨条目匹配，已实测）。
     string(REGEX REPLACE
-        "(-O3 -DNDEBUG)( [^\"]*mid\\.ixx\\.obj\\.modmap)"
+        "(-O3 -DNDEBUG)( [^\"]*mid\\.ixx${modmap_suffix})"
         "\\1 -DM5_PROBE_X=1\\2" _m5_cdb_rel "${_m5_cdb}")
-    string(REGEX MATCHALL "\-DM5_PROBE_X=1" _m5_hits "${_m5_cdb_rel}")
+    string(REGEX MATCHALL "-DM5_PROBE_X=1" _m5_hits "${_m5_cdb_rel}")
     list(LENGTH _m5_hits _m5_n)
     if(NOT _m5_n EQUAL 1)
         message(FATAL_ERROR
@@ -628,9 +636,9 @@ int main() { return m5::mid_double(m5::base_value()) == 42 ? 0 : 1; }
     #    导入以具名 module-not-found 类降级（绝不
     #    静默混合 LangOpts），且没有别的组被拖下水。
     string(REGEX REPLACE
-        "(-O3 -DNDEBUG)( [^\"]*base\\.ixx\\.obj\\.modmap)"
+        "(-O3 -DNDEBUG)( [^\"]*base\\.ixx${modmap_suffix})"
         "\\1 -fms-extensions\\2" _m6_cdb_b "${_m5_cdb}")
-    string(REGEX MATCHALL "\-fms\-extensions" _m6_hits "${_m6_cdb_b}")
+    string(REGEX MATCHALL "-fms-extensions" _m6_hits "${_m6_cdb_b}")
     list(LENGTH _m6_hits _m6_n)
     if(NOT _m6_n EQUAL 1)
         message(FATAL_ERROR

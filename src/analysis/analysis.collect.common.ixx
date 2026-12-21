@@ -10,7 +10,8 @@ export module cg.analysis.collect.common;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.clang;
+import cg.clang.capi.cursor;
+import cg.clang.capi.type;
 import cg.analysis.model;
 
 export namespace cg::analysis
@@ -28,7 +29,7 @@ export namespace cg::analysis
          * 层从 profile 的 compile_commands 路径推导后传入，本环默认空 =
          * 全登记。
          */
-        std::string generated_root;
+        std::string generated_root{};
     };
 
     namespace collect_detail

@@ -52,6 +52,9 @@ export module cg.msbuild.eval;
 import std;
 import cg.util;
 import cg.util.cstd;
+#if defined(_WIN32)
+import cg.util.cshost;
+#endif
 import cg.msbuild.pipeline; // find_msbuild / enumerate_sln_projects / SlnProject
 
 export namespace cg::msbuild::eval
@@ -352,6 +355,7 @@ namespace cg::msbuild::eval
             return fs::is_regular_file(p, ec);
         }
 
+#if defined(_WIN32)
         /** 讯问子进程（vswhere 回退专用；run_capture 同形态：安静、
          *  捕获 stdout、无 stdin、继承环境）。 */
         struct RunResult
@@ -428,6 +432,7 @@ namespace cg::msbuild::eval
             }
             return first_output_line(r.out);
         }
+#endif
 
         /** active_cfg（"Debug|x64"）拆两段；无 '|' 时整体作配置、平台空。 */
         [[nodiscard]]
@@ -442,6 +447,7 @@ namespace cg::msbuild::eval
             return {active_cfg.substr(0, bar), active_cfg.substr(bar + 1)};
         }
 
+#if defined(_WIN32)
         /** Begin 请求 JSON（json 门面构造；载荷键序对齐垫片侧解析）。 */
         [[nodiscard]]
         auto build_begin_payload(const EvalRequest& req) -> std::string
@@ -648,6 +654,7 @@ namespace cg::msbuild::eval
             }
             return p;
         }
+#endif
 
     } // namespace
 
@@ -672,7 +679,11 @@ namespace cg::msbuild::eval
             }
             cur = cur.parent_path();
         }
+#if defined(_WIN32)
         return vswhere_installation_path();
+#else
+        return {};
+#endif
     }
 
     auto vc_targets_dir_of(const std::string& vs_root) -> std::string
@@ -796,13 +807,14 @@ namespace cg::msbuild::eval
 
     auto evaluate(const EvalRequest& request) -> EvalOutcome
     {
-        namespace cshost = cg::util::cshost;
         EvalOutcome out;
 #if !defined(_WIN32)
+        static_cast<void>(request);
         out.error = "evaluation channel requires the 51-line CLR host "
                     "(Windows only)";
         return out;
 #else
+        namespace cshost = cg::util::cshost;
         std::expected<cshost::CsRef, std::int32_t> opened =
             cshost::try_open_msbuild_eval(
                 plat::widen_utf8(request.assembly_dir));

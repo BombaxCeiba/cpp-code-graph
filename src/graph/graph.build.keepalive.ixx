@@ -9,7 +9,8 @@
 export module cg.graph.build.keepalive;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
 import cg.graph.build.model;
 
 export namespace cg::graph
@@ -186,7 +187,7 @@ export namespace cg::graph
             std::string  holder;
             std::int64_t lease_ms = 0;
             std::int64_t interval_ms = 60'000;
-            std::optional<std::chrono::steady_clock::time_point> next;
+            std::optional<std::chrono::steady_clock::time_point> next = std::nullopt;
         };
 
         /** @brief 事务内租约心跳拍（节流与被偷让位语义见 LeaseBeat）。 */

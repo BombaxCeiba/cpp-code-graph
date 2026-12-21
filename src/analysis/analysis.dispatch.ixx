@@ -17,9 +17,11 @@ export import cg.analysis.dispatch.statics;
 export import cg.analysis.dispatch.dynamics;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
 import cg.analysis.model;
-import cg.analysis.propagate;
+import cg.analysis.propagate.model;
 
 export namespace cg::analysis
 {

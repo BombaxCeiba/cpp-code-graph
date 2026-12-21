@@ -11,10 +11,12 @@ export module cg.graph.build.commitsymbols;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang.compile_db;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.db.store;
+import cg.clang.compile_db.model;
 import cg.clang.tu.argv;
-import cg.extract;
+import cg.extract.model;
 import cg.graph.waveflush;
 import cg.graph.symledger;
 import cg.graph.build.model;
@@ -342,8 +344,7 @@ export namespace cg::graph
         void purge_failed_and_ghost_args_(
             CommitState& st,
             BatchViews&  views,
-            PhaseAOut&   phase_a,
-            LeaseBeat&   beat)
+            PhaseAOut&   phase_a)
         {
             std::vector<StaleTu>&               jobs = st.jobs;
             std::vector<TuResult>&              results = st.results;

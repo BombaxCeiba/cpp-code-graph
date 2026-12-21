@@ -9,11 +9,13 @@
 export module cg.cli.msbuild.channel;
 
 import std;
+#if defined(_WIN32)
 import cg.util;
 import cg.util.cstd;
 import cg.msbuild;
-import cg.cli.parse;
+import cg.cli.parse.model;
 import cg.cli.msbuild.setup;
+#endif
 
 namespace
 {

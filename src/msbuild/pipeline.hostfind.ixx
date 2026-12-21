@@ -12,8 +12,8 @@ module;
 /**
  * @module cg.msbuild.pipeline.hostfind
  *
- * @brief Windows 宿主发现域（_WIN32）：子进程捕获原语、MSBuild 与 cl
- * 的定位、解决方案项目枚举与项目级 cl 解析。
+ * @brief 跨平台解析解决方案与工具集路径。仅 Windows 启动子进程定位
+ * MSBuild 和各项目使用的 cl。
  */
 export module cg.msbuild.pipeline.hostfind;
 
@@ -510,6 +510,7 @@ export namespace cg::msbuild
         }
         return ClInfo{.path = best, .resolution = "vswhere-fallback"};
     }
+#endif // defined(_WIN32)
 
     /**
      * @brief .sln 的一个成员工程（.vcxproj）。
@@ -721,6 +722,7 @@ export namespace cg::msbuild
         std::optional<bool> in_build; ///< Build.0 参与位；nullopt = 无此事实
     };
 
+#if defined(_WIN32)
     /**
      * @brief 逐工程解析 cl：.vcxproj 单条目；.sln 按成员工程逐个求值。
      *
@@ -813,6 +815,7 @@ export namespace cg::msbuild
         }
         return out;
     }
+#endif // defined(_WIN32)
 
     /**
      * @brief CCG_CLWRAP_CL 前缀映射文本（"`<项目目录>`\t`<cl>`" 行，'\n'
@@ -858,5 +861,4 @@ export namespace cg::msbuild
         return end == std::string::npos ? forward : forward.substr(0, end);
     }
 
-#endif // defined(_WIN32)
 } // namespace cg::msbuild

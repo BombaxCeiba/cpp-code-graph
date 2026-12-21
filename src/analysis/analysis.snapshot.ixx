@@ -43,7 +43,7 @@ import std;
 import cg.util;
 import cg.util.platform;
 import cg.util.xxhash;
-import cg.db;
+import cg.db.schema;
 
 export namespace cg::analysis::snap
 {

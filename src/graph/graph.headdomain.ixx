@@ -14,7 +14,7 @@ export module cg.graph.headdomain;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
 import cg.util.instrdigest;
 import cg.graph.headcache;
 

@@ -1,5 +1,5 @@
 # MSBuild 层（cg.msbuild）的模块单元
-ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
+ccg_add_dir_modules(${_ccg_target} "${CMAKE_CURRENT_LIST_DIR}"
     msbuild.ixx
     translate.ixx
     msbuild.tables.ixx

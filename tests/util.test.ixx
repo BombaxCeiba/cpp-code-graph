@@ -6,6 +6,7 @@ export module cg.test.util;
 import std;
 import cg.util;
 import cg.util.cpplex;
+import cg.util.treesit;
 import cg.util.cstd;
 import cg.test.harness;
 
@@ -884,6 +885,12 @@ namespace
     void collapse_dot_segments_cases(R& r)
     {
         using cg::util::collapse_dot_segments;
+        cg::test::check(
+            r,
+            collapse_dot_segments("/proj/src/../inc/a.hpp") == "/proj/inc/a.hpp"
+                && collapse_dot_segments("/dir/../..") == "/"
+                && collapse_dot_segments("/../x.hpp") == "/x.hpp",
+            "absolute POSIX paths retain their root and cannot climb above it");
         cg::test::check(
             r,
             collapse_dot_segments("x:/ccg-fake/proj/src/../inc/animals.hpp")
@@ -2645,10 +2652,7 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main(int argc, char* const* argv)
+extern "C++" int main(int argc, char* const* argv)
 {
     if (argc >= 3 && std::string_view{argv[1]} == "--ccg-test-sleep")
     {

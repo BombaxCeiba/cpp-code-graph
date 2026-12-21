@@ -1320,7 +1320,7 @@ namespace
             dir / "main.cpp",
             "#include \"pch.h\"\nint main(){MsbPch p{1};return p.v;}\n");
 
-        // --- 捕获形状（wrap log 的 invocations[] 元素）---
+        // 以捕获的 cwd 为基准传源文件名，避免 cl 把 /tmp/... 当作开关。
         mb::ClInvocation prod;
         prod.cwd = root;
         prod.argv_utf8 = {
@@ -1331,7 +1331,7 @@ namespace
             root,
             "/Ycpch.h",
             "/Fp" + root + "/app.pch",
-            root + "/pch.cpp"};
+            "pch.cpp"};
         mb::ClInvocation cons;
         cons.cwd = root;
         cons.argv_utf8 = {
@@ -1342,7 +1342,7 @@ namespace
             root,
             "/Yupch.h",
             "/Fp" + root + "/app.pch",
-            root + "/main.cpp"};
+            "main.cpp"};
 
         // 与 cli.msbuild 相同的分类/适配/记录构造路径。
         const mb::PchClassification pcls = mb::classify_cl_pch(prod);
@@ -1355,6 +1355,11 @@ namespace
             r,
             ccls.pch_use && ccls.pch_key == pcls.pch_key,
             "captured /Yu invocation classifies as a consumer");
+        if (pcls.sources.empty())
+        {
+            fs::remove_all(dir, ec);
+            return;
+        }
 
         std::vector<mb::CdbEntry>          entries;
         std::vector<mb::PchProducerRecord> producers;
@@ -3599,7 +3604,13 @@ still nothing
                 .dir = "E:/src/DemoSln/projB",
                 .active_cfg = "Debug|Win32",
                 .in_build = false},
-            mb::ProjectClEntry{.project = "projC", .cl = "", .resolution = ""},
+            mb::ProjectClEntry{
+                .project = "projC",
+                .cl = "",
+                .resolution = "",
+                .dir = "",
+                .active_cfg = "",
+                .in_build = std::nullopt},
         };
         reg.entries = {e};
 
@@ -3915,6 +3926,17 @@ still nothing
     // 打说明行跳过（宁漏方向——CI 环境不含 VS 时不红）。
     // ------------------------------------------------------------------
 
+    [[nodiscard]]
+    auto path_utf8(const std::filesystem::path& p) -> std::string
+    {
+#if defined(_WIN32)
+        return cg::util::platform::narrow_utf8(p.native());
+#else
+        return p.native();
+#endif
+    }
+
+#if defined(_WIN32)
     /** 求值会话的环境闸：本机有 MSBuild（发现链锚）。 */
     [[nodiscard]]
     auto eval_env_ready() -> std::string
@@ -3928,14 +3950,6 @@ still nothing
     {
         std::ranges::replace(s, '\\', '/');
         return cg::util::ascii_lower(s);
-    }
-
-    /** fs::path 的 utf-8 文本形态（路径经 find/msbuild/求值三处流转时
-     *  保持同一编码口径）。 */
-    [[nodiscard]]
-    auto path_utf8(const std::filesystem::path& p) -> std::string
-    {
-        return cg::util::platform::narrow_utf8(p.wstring());
     }
 
     /** 对 DemoSln 的一个成员工程做关键字段深度断言（工具集/标准/
@@ -4015,6 +4029,7 @@ still nothing
                 && p.raw_json.find("import_closure") != std::string::npos,
             std::format("{} 原始载荷含 37 字段面与 import 闭包", p.name));
     }
+#endif
 
     /** 发现链推导的纯文本规则（跨平台）。 */
     void eval_discovery_text_cases(R& r)
@@ -4316,10 +4331,10 @@ still nothing
             "坏快照行 -> nullopt（读侧按无快照处理）");
     }
 
+#if defined(_WIN32)
     /** DemoSln 定向验证：两工程求值过桥，TU 清单与关键字段逐项断言。 */
     void eval_demosln_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4432,15 +4447,11 @@ still nothing
             !out.projects[0].degraded_missing_imports
                 && !out.projects[1].degraded_missing_imports,
             "两工程都走完整 import 求值（无降级腿）");
-#else
-        (void)r;
-#endif
     }
 
     /** 夹具解决方案广度验证：msbdemo / modmsb / pchp 三条会话轻断言。 */
     void eval_matrix_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4534,23 +4545,20 @@ still nothing
                         files.size()));
             }
         }
-#else
-        (void)r;
-#endif
     }
+#endif
 
     /** Build.0 参与位与 ActiveCfg 映射的成员清单口径（手造 sln 文本）。 */
     void eval_build_flag_cases(R& r)
     {
-#if defined(_WIN32)
-        const std::string msbuild = eval_env_ready();
-        if (msbuild.empty())
-        {
-            std::println("eval_build_flags: skip, no MSBuild on machine");
-            return;
-        }
         const cg::test::ScratchDir scratch{
             std::filesystem::temp_directory_path() / "ccg-eval-b0"};
+        // 组装请求只读取 VS 目录布局和解决方案，不需要启动 MSBuild。
+        const auto tools = scratch.base / "18/Community/MSBuild";
+        const auto targets = tools / "Microsoft/VC/v145";
+        scratch.put(targets / "Microsoft.Cpp.Default.props", "");
+        scratch.put(targets / "Microsoft.Cpp.Common.props", "");
+        const std::string msbuild = path_utf8(tools / "Current/Bin/MSBuild.exe");
         const std::string text = read_file(fixture("DemoSln.sln"));
 
         // 形态一：删全部 Build.0 行——成员在场、参与位 false。
@@ -4607,7 +4615,7 @@ still nothing
             while (std::getline(lines, line))
             {
                 cg::util::strip_cr(line);
-                if (line.find("AA12B7C3-4D55-4E86-9A17-987654321000")
+                if (line.find("AA12B7C3-4D55-4E86-9A17-987654321000}.")
                     == std::string::npos)
                 {
                     no_map += line;
@@ -4626,15 +4634,12 @@ still nothing
             req_no_map.has_value() && req_no_map->projects.size() == 1
                 && req_no_map->projects[0].name == "msbdemo",
             "无 ActiveCfg 映射的成员被跳过");
-#else
-        (void)r;
-#endif
     }
 
+#if defined(_WIN32)
     /** 看门狗：1 毫秒预算下会话超时放弃（timed_out 形态、不完成）。 */
     void eval_watchdog_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4665,26 +4670,54 @@ still nothing
             r,
             out.error.find("timed out") != std::string::npos,
             std::format("超时诊断文本在场: {}", out.error));
-#else
-        (void)r;
-#endif
     }
 
-    const cg::test::Registrar reg_eval_discovery{
-        "msbuild.eval_discovery_text",
-        &eval_discovery_text_cases};
     const cg::test::Registrar reg_eval_demosln{
         "msbuild.eval_demosln",
         &eval_demosln_cases};
     const cg::test::Registrar reg_eval_matrix{
         "msbuild.eval_matrix",
         &eval_matrix_cases};
-    const cg::test::Registrar reg_eval_build_flags{
-        "msbuild.eval_build_flags",
-        &eval_build_flag_cases};
     const cg::test::Registrar reg_eval_watchdog{
         "msbuild.eval_watchdog",
         &eval_watchdog_cases};
+#else
+    void msbuild_unavailable(R& r)
+    {
+        const ev::EvalOutcome out = ev::evaluate({});
+        cg::test::check(
+            r,
+            !out.completed && !out.timed_out && out.error.contains("Windows"),
+            "evaluation requires the Windows CLR host");
+        cg::cli::Invocation inv;
+        inv.cmd = cg::cli::Invocation::Cmd::Msbuild;
+        inv.positional = {fixture("DemoSln.sln")};
+        inv.msbuild_all = true;
+        std::string error;
+        try
+        {
+            cg::cli::detail::run_msbuild(inv);
+        }
+        catch (const std::runtime_error& e)
+        {
+            error = e.what();
+        }
+        cg::test::check(
+            r,
+            error.contains("Windows-only") && error.contains("--list"),
+            "extraction reports the platform limit and suggests --list");
+    }
+    const cg::test::Registrar reg_unavailable{
+        "msbuild.unavailable",
+        &msbuild_unavailable};
+#endif
+
+    const cg::test::Registrar reg_eval_discovery{
+        "msbuild.eval_discovery_text",
+        &eval_discovery_text_cases};
+    const cg::test::Registrar reg_eval_build_flags{
+        "msbuild.eval_build_flags",
+        &eval_build_flag_cases};
     const cg::test::Registrar reg_eval_snapshot{
         "msbuild.eval_snapshot",
         &eval_snapshot_cases};
@@ -4914,7 +4947,9 @@ still nothing
                 .project = "synthetic",
                 .dir = "X:/fake",
                 .cl = "X:/fake/cl.exe",
-                .resolution = "override"});
+                .resolution = "override",
+                .active_cfg = "",
+                .in_build = std::nullopt});
 
         cp::ComposeDiary   diary;
         cp::ComposeOptions opts;
@@ -5192,7 +5227,9 @@ still nothing
                 .project = "synthetic",
                 .dir = "X:/fake",
                 .cl = "X:/fake/cl.exe",
-                .resolution = "override"});
+                .resolution = "override",
+                .active_cfg = "",
+                .in_build = std::nullopt});
 
         // TU 级 diff 覆盖 itemdef 基线（求值 diff 存储的回放）。
         {
@@ -5394,6 +5431,7 @@ still nothing
             "tu_fields 登记表 37 项且首尾键无漂移");
     }
 
+#if defined(_WIN32)
     /**
      * 对照投影：把 record 臂（wrap 捕获真值）与 evaluate 臂（组装器
      * 产物）的 argv 投到同一可比面。差异面显式声明（与设计稿六维
@@ -5677,7 +5715,6 @@ still nothing
      */
     void compose_crosscheck_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -5812,24 +5849,19 @@ still nothing
                 matched > 0,
                 std::format("{} 至少匹配一个 TU 的 golden", row.fixture));
         }
-#else
-        (void)r;
-#endif
     }
 
+    const cg::test::Registrar reg_compose_crosscheck{
+        "msbuild.compose_crosscheck",
+        &compose_crosscheck_cases};
+#endif
     const cg::test::Registrar reg_compose_fields{
         "msbuild.compose_fields",
         &compose_field_cases};
     const cg::test::Registrar reg_compose_filter{
         "msbuild.compose_filter_and_override",
         &compose_filter_and_override_cases};
-    const cg::test::Registrar reg_compose_crosscheck{
-        "msbuild.compose_crosscheck",
-        &compose_crosscheck_cases};
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

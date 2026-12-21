@@ -3656,7 +3656,7 @@ const cg::test::Registrar reg_passthrough_registry{
 // ------------------------------------------------ 透传壳闸 ----------------
 
 /** 断言 (caller, dst) 推断边在场且置信度恰等（返回边指针）。 */
-const DEdge* expect_conf_edge(
+static const DEdge* expect_conf_edge(
     R&                        r,
     const std::vector<DEdge>& edges,
     std::string_view          caller,
@@ -3671,7 +3671,7 @@ const DEdge* expect_conf_edge(
 }
 
 /** 断言推断边在场且置信度恰等（在场与置信共用同一标签）。 */
-void expect_conf_edge_labeled(
+static void expect_conf_edge_labeled(
     R&                        r,
     const std::vector<DEdge>& edges,
     std::string_view          caller,
@@ -6684,10 +6684,7 @@ const cg::test::Registrar reg_slot_numbered_roundtrip{
     "analysis.slot.numbered_roundtrip",
     &slot_numbered_roundtrip};
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }
 
 // ------------------------------------------ 重载归属裁决 ------------------
 

@@ -1,10 +1,16 @@
-# 每层各一个 module-only 测试可执行文件；harness 编译进每个之中。
+# 在各测试进程中分别初始化注册表，模块本身只需编译一次。
+if(NOT WIN32)
+    add_library(cg_test_harness STATIC)
+    ccg_module_target(cg_test_harness)
+    ccg_add_modules(cg_test_harness "${CMAKE_CURRENT_SOURCE_DIR}" test_harness.ixx)
+    target_link_libraries(cg_test_harness PUBLIC cg_util)
+endif()
 
-ccg_add_test(cg_test_util util.test.ixx)
+ccg_add_test(cg_test_util cg_util util.test.ixx)
 # shell 查找意图提取层（PreToolUse 四工具监听）：Bash/PowerShell
 # 矩阵（生成表 shell-matrix.inc）、Search 三候选字段直读、预筛与降级链
 # 注入；PowerShell 组经进程内引擎宿主，无引擎环境整组跳过。
-ccg_add_test(cg_test_shellscan shellscan.test.ixx)
+ccg_add_test(cg_test_shellscan cg_util shellscan.test.ixx)
 # shellscan 的 PowerShell 矩阵经进程内引擎宿主走真实 shim，装载是
 # 可执行文件同目录直载，而测试可执行文件与 ccg.exe 分处不同输出
 # 目录：这里镜像 src/ 的 POST_BUILD 摆齐（同一生成目录、同一产线
@@ -29,19 +35,19 @@ endif()
 # 正则匹配层（钩子受限正则路径的引擎）：编译成败与方言边界、全匹配
 # 与部分匹配两种语义、空串试探、与标准库正则的命中集合等价性、步数
 # 上限与移动语义。名字池现场构造，不依赖任何库。
-ccg_add_test(cg_test_regex regex.test.ixx)
+ccg_add_test(cg_test_regex cg_util regex.test.ixx)
 # 符号名表两层扫描（钩子受限正则路径的扫描单元）：两遍各自的命中
 # 集合、空串闸与分开关、步数触限名字的计数、段间与段内截止探针的
 # 干净放弃。名字池现场写进内存库，截止判定注入，不依赖时钟。
-ccg_add_test(cg_test_scan scan.test.ixx)
+ccg_add_test(cg_test_scan cg_core scan.test.ixx)
 # 注入文本的显示截断原语（钩子受限正则路径的超限出口）：分级信封的
 # 首行、名额、字典序前几名、建议行、未判定名字的披露、最坏字节构造
 # 与预算保险丝。名字池现场构造，不碰库。
-ccg_add_test(cg_test_disclose disclose.test.ixx)
+ccg_add_test(cg_test_disclose cg_core disclose.test.ixx)
 # 符号名形态判定与按名装载（钩子查找路径）：限定链分隔位置（模板
 # 实参里的双冒号不是分隔符）、名字能否原样重查、模板实例名整名装载。
 # 判定是纯字符串函数；装载用内存库里现场写入的符号。
-ccg_add_test(cg_test_lookup lookup.test.ixx)
+ccg_add_test(cg_test_lookup cg_core lookup.test.ixx)
 # 崩溃守卫单元测试故意制造非法写入（NULL store）并期望
 # 平台守卫捕获它；ASAN 运行会先拦截 SEGV
 # （默认 handle_segv=1）并在守卫介入前就终止，所以唯独
@@ -58,7 +64,7 @@ set_tests_properties(cg_test_util PROPERTIES ENVIRONMENT
 # 只读映射、原子写与替换、目录压缩）同样按资源计数探针验证，子进程都
 # 是本程序自身；崩溃转储的武装在子进程里做（它挂进程级处理器），父进
 # 程读回计数。
-ccg_add_test(cg_test_handle handle.test.ixx)
+ccg_add_test(cg_test_handle cg_db handle.test.ixx)
 # 钩子摘要积压的存放库（主库旁边可丢弃的小库）的接口测试：读写两条打开
 # 路径与结构处理（版本号比对新旧、垃圾字节、零字节文件）、写记录、认领
 # （至多一次、上限、至多八组、组内取编号最大的行）、放回与删除、清标记
@@ -66,7 +72,7 @@ ccg_add_test(cg_test_handle handle.test.ixx)
 # 事务被拒不回滚不重试、投递计数与认领者记号。临时目录现场建库，不依赖
 # 夹具库；时刻全部由用例给定。绕开接口改库、读写整份文件的助手在
 # hookjournal.raw.ixx，与下面的启动器测试程序共用。
-ccg_add_test(cg_test_hookjournal hookjournal.test.ixx hookjournal.raw.ixx)
+ccg_add_test(cg_test_hookjournal cg_db hookjournal.test.ixx hookjournal.raw.ixx)
 # 搜索前钩子"启动器加工进程"的接口测试，三个模块单元连同共用的裸连接
 # 助手编成一个测试程序：
 # 钩子库里正则查询的票与记录的语句（写票、读票、补写进程号、落记录、认领
@@ -74,16 +80,16 @@ ccg_add_test(cg_test_hookjournal hookjournal.test.ixx hookjournal.raw.ixx)
 # 与三种钩子库故障（经假工作进程注入缝，绝不真的派生）、工作进程的协议、
 # 搜索后钩子的记录分支、分支判定；两者共用的沙盒与公共件。临时目录现场建
 # 库；环境变量经夹具的作用域保存恢复。
-ccg_add_test(cg_test_hook_lookup
+ccg_add_test(cg_test_hook_lookup cg_core
     hook.lookup.test.ixx
     hook.lookup.journal.test.ixx
     hook.lookup.sandbox.ixx
     hookjournal.raw.ixx)
-ccg_add_test(cg_test_db db.test.ixx)
-ccg_add_test(cg_test_clang clang.test.ixx)
-ccg_add_test(cg_test_extract extract.test.ixx)
-ccg_add_test(cg_test_graph graph.test.ixx)
-ccg_add_test(cg_test_cli cli.test.ixx)
+ccg_add_test(cg_test_db cg_db db.test.ixx)
+ccg_add_test(cg_test_clang cg_graph clang.test.ixx)
+ccg_add_test(cg_test_extract cg_extract extract.test.ixx)
+ccg_add_test(cg_test_graph cg_graph graph.test.ixx)
+ccg_add_test(cg_test_cli cg_core cli.test.ixx)
 # PreToolUse 两个正则开关的"回落默认"断言要求进程环境里
 # CCG_PRETOOLUSE_REGEX 与 CCG_PRETOOLUSE_REGEX_PARTIAL 处于未设置或
 # 空值态：ctest 显式置空值压过宿主残留——Windows 环境名查找
@@ -91,11 +97,11 @@ ccg_add_test(cg_test_cli cli.test.ixx)
 # 才不会被先前评测实验留下的环境取值翻转成假红/假绿。
 set_tests_properties(cg_test_cli PROPERTIES ENVIRONMENT
     "CCG_PRETOOLUSE_REGEX=;CCG_PRETOOLUSE_REGEX_PARTIAL=")
-ccg_add_test(cg_test_incr incr.test.ixx)
+ccg_add_test(cg_test_incr cg_core incr.test.ixx)
 # 动态派发分析（schema v8）：三档传播用例（类型线索/函数内
 # 传播/全局不动点）+ 三个具名 demo + 不动点确定性。
-ccg_add_test(cg_test_analysis analysis.test.ixx)
-ccg_add_test(cg_test_msbuild msbuild.test.ixx)
+ccg_add_test(cg_test_analysis cg_graph analysis.test.ixx)
+ccg_add_test(cg_test_msbuild cg_core msbuild.test.ixx)
 # 求值通道定向验证（MsbuildEval 过桥拿结构化元数据）经 51 线垫片走
 # 真实 VS 求值引擎：与 shellscan 同款把 ccg-cshost51.dll 摆到测试可
 # 执行文件旁（同目录直载）；求值面钉 51 线，7 线产物无需拷贝。无 VS
@@ -112,7 +118,7 @@ if(WIN32 AND TARGET cg_cshost_shims)
 endif()
 # 镜像对账：DDL/表模型/围栏两侧常量镜像的逐值断言，
 # 任何一侧漂移此套件先红。
-ccg_add_test(cg_test_schema_mirror schema-mirror.test.ixx)
+ccg_add_test(cg_test_schema_mirror cg_graph schema-mirror.test.ixx)
 # libclang 包装层测试的夹具位置（夹具是解析输入
 # 数据，从不编译）。
 target_compile_definitions(cg_test_clang PRIVATE
@@ -138,7 +144,8 @@ target_compile_definitions(cg_test_cli PRIVATE
 target_compile_definitions(cg_test_incr PRIVATE
     CCG_SAMPLE2_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample2"
     CCG_DISPATCH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dispatch"
-    CCG_BIN_DIR="$<TARGET_FILE_DIR:ccg>")
+    CCG_EXE="$<TARGET_FILE:ccg>")
+add_dependencies(cg_test_incr ccg)
 target_compile_definitions(cg_test_analysis PRIVATE
     CCG_DISPATCH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dispatch")
 # cl 模式适配器的研究日志 golden 与 rsp 夹具（仅数据）。
@@ -288,20 +295,23 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "${_wrap_mods}"
         TIMEOUT 300)
 
+endif()
+
+# clang 驱动器在所有平台上都要并发读取子进程的两个输出流。
+add_executable(ccg_floodstub floodstub.c)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(ccg_floodstub PRIVATE /utf-8)
+endif()
+target_compile_definitions(cg_test_clang PRIVATE
+    CCG_FLOODSTUB_EXE="$<TARGET_FILE:ccg_floodstub>")
+add_dependencies(cg_test_clang ccg_floodstub)
+
+if(WIN32)
     # run_capture 并发闸门：洪水 stub
     # 在它仅有的一行 stdout 之前先向 stderr 写 128 KiB，
     # 顺序先 stdout 后 stderr 的排空会死锁；`--cl <stub>` 通过真实
     # ccg.exe 把横幅探测（第一次 run_capture）引向它。
     # 无 VS 时 SKIPPED（与 ccg_msbuild_e2e 对齐）。
-    add_executable(ccg_floodstub floodstub.c)
-    # 同 ccg_sqlite_smoke：中文注释在 MSVC 下必须显式 /utf-8。
-    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-        target_compile_options(ccg_floodstub PRIVATE /utf-8)
-    endif()
-    # 驱动分区的 run_process 排空闸门放在 clang 单元套件里
-    # （compiler_version 经由同一 runner 走 --version）。
-    target_compile_definitions(cg_test_clang PRIVATE
-        CCG_FLOODSTUB_EXE="$<TARGET_FILE:ccg_floodstub>")
     add_test(NAME ccg_msbuild_capture
              COMMAND ${CMAKE_COMMAND} -P
                      "${CMAKE_CURRENT_SOURCE_DIR}/msbuild-capture.cmake"

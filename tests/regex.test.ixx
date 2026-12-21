@@ -819,7 +819,4 @@ namespace
 
 } // namespace
 
-// 用 module-unit main 是有意为之：项目每个源文件都是具名模块单元；普通
-// TU 的 main 会破坏这项全模块政策。
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module)
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

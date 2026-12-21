@@ -11,7 +11,8 @@ export module cg.analysis.propagate.symbollookup;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
+import cg.db.query.stats;
 import cg.analysis.model;
 
 export namespace cg::analysis

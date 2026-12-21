@@ -16,10 +16,12 @@ export module cg.cli.index;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.cli.parse;
-import cg.cli.render;
+import cg.db.store;
+import cg.clang.compile_db.model;
+import cg.clang.compile_db.load;
+import cg.clang.bmi.manifest;
+import cg.cli.parse.model;
+import cg.cli.parse.usage;
 import cg.cli.runners;
 import cg.cli.layout;
 

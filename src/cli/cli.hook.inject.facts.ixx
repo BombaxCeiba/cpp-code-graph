@@ -8,6 +8,7 @@ export module cg.cli.hook.inject.facts;
 
 import std;
 import cg.util;
+import cg.util.shellscan;
 import cg.db.schema;
 import cg.db.store;
 import cg.db.query.lookup;

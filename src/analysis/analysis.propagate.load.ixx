@@ -11,7 +11,10 @@ export module cg.analysis.propagate.load;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.store;
+import cg.db.query.stats;
 import cg.analysis.model;
 import cg.analysis.snapshot;
 import cg.analysis.propagate.symbits;

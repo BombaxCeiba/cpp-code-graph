@@ -8,9 +8,11 @@ export module cg.cli.update.refresh;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.msbuild;
-import cg.cli.parse;
+import cg.db.schema;
+import cg.db.store;
+import cg.msbuild.pipeline.registry;
+import cg.msbuild.eval;
+import cg.cli.parse.model;
 
 export namespace cg::cli
 {

@@ -118,6 +118,7 @@ export namespace cg::msbuild
         }
 
     } // namespace detail
+#endif // defined(_WIN32)
 
     namespace detail
     {
@@ -136,6 +137,7 @@ export namespace cg::msbuild
                    || lower.find("exited with code") != std::string::npos;
         }
 
+#if defined(_WIN32)
         /**
          * @brief 一路构建输出流的排水钩子：逐字节转发，记录模式先按行
          * 判形再滤噪。
@@ -206,9 +208,11 @@ export namespace cg::msbuild
                 },
             };
         }
+#endif // defined(_WIN32)
 
     } // namespace detail
 
+#if defined(_WIN32)
     /**
      * @brief 一次被包装 Rebuild 的运行结果。
      *

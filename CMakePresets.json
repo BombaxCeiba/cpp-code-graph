@@ -30,6 +30,19 @@
       "binaryDir": "${sourceDir}/build/clang-dev-asan"
     },
     {
+      "name": "gcc-dev",
+      "displayName": "cpp-code-graph 开发构建（Linux、GCC、Ninja Multi-Config）",
+      "description": "用 GCC 和提供 import std 的 libstdc++ 编译。解析源码仍需要 LLVM 的 clang-c 头文件、libclang 和 Clang 工具。",
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "binaryDir": "${sourceDir}/build/gcc-dev",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_CXX_COMPILER": "g++",
+        "CCG_USE_ASAN": "OFF"
+      }
+    },
+    {
       "name": "msvc-base",
       "hidden": true,
       "generator": "Ninja Multi-Config",
@@ -59,6 +72,11 @@
   ],
   "buildPresets": [
     {
+      "name": "gcc-dev",
+      "configurePreset": "gcc-dev",
+      "configuration": "Debug"
+    },
+    {
       "name": "clang-dev",
       "configurePreset": "clang-dev",
       "configuration": "Debug"
@@ -80,6 +98,13 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "gcc-dev",
+      "configurePreset": "gcc-dev",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
     {
       "name": "clang-dev",
       "configurePreset": "clang-dev",

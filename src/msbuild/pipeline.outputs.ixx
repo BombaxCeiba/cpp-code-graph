@@ -1,18 +1,7 @@
-module;
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 /**
  * @module cg.msbuild.pipeline.outputs
  *
- * @brief 声明产物域（_WIN32）：各工具角色的输出旗标表、capture
+ * @brief 声明产物域：各工具角色的输出旗标表、capture
  * 日志的声明产物提取与树外泄漏扫描。
  */
 export module cg.msbuild.pipeline.outputs;
@@ -29,7 +18,6 @@ import cg.msbuild.pipeline.treestate;
 export namespace cg::msbuild
 {
     namespace json = cg::util::json;
-#if defined(_WIN32)
 
     namespace detail
     {
@@ -340,5 +328,4 @@ export namespace cg::msbuild
         return leaks;
     }
 
-#endif // defined(_WIN32)
 } // namespace cg::msbuild

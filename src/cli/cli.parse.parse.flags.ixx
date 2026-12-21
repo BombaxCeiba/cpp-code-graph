@@ -11,8 +11,7 @@ export module cg.cli.parse.parse.flags;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.graph;
+import cg.graph.traverse.model;
 import cg.cli.parse.model;
 import cg.cli.parse.usage;
 import cg.cli.parse.opts;

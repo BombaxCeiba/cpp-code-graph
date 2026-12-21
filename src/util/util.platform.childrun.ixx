@@ -4,18 +4,26 @@ module;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 /**
  * @module cg.util.platform.childrun
  *
- * @brief 配置化子进程捕获原语（仅 Windows）：派生、捕获或透传、等待或到点终止、
- *        收割。
+ * @brief 启动子进程，分别捕获标准输出和错误输出，超时后终止并回收进程。
  */
 export module cg.util.platform.childrun;
 
 import std;
 import cg.util.handle;
+import cg.util.platform.environment;
 import cg.util.platform.exec;
 
 export namespace cg::util::platform
@@ -87,6 +95,15 @@ export namespace cg::util::platform
         DrainTap                                 out_tap;
         DrainTap                                 err_tap;
     };
+#else
+    /// Linux 驱动器直接传原始参数，argv[0] 为程序名。空 cwd 继承当前目录。
+    struct ChildRunSpec
+    {
+        std::vector<std::string>                 argv;
+        std::string                              cwd;
+        std::optional<std::chrono::milliseconds> kill_after;
+    };
+#endif
 
     /**
      * @brief 捕获原语的运行结果。
@@ -104,11 +121,16 @@ export namespace cg::util::platform
         bool        started = false;
         bool        timed_out = false;
         int         exit_code = -1;
+#if defined(_WIN32)
         DWORD       spawn_error = 0;
+#else
+        int         spawn_error = 0; // posix_spawnp 返回的错误号
+#endif
         std::string out;
         std::string err;
     };
 
+#if defined(_WIN32)
     /**
      * @brief 配置化子进程捕获原语：派生 + 捕获（或透传）+ 等待（或到点
      *        终止）+ 收割，四份骨架合一后的唯一实现点。
@@ -330,6 +352,247 @@ export namespace cg::util::platform
         return result;
     }
 
+#else
+    namespace detail
+    {
+        /// 写端不能泄漏到其他子进程，否则读端要等那些进程退出才看到 EOF。
+        [[nodiscard]]
+        inline auto child_pipe() noexcept -> PipePair
+        {
+            int raw[2];
+            if (::pipe2(raw, O_CLOEXEC) != 0)
+            {
+                return {};
+            }
+            return {handle::Owned::adopt(raw[0]), handle::Owned::adopt(raw[1])};
+        }
+
+        /// 工作目录只在子进程里切换。独立进程组让超时终止同时覆盖 clang -cc1。
+        inline auto spawn_driver(
+            pid_t&             pid,
+            char* const*       argv,
+            const std::string& cwd,
+            int                out,
+            int                err) noexcept -> int
+        {
+            posix_spawn_file_actions_t actions;
+            int rc = ::posix_spawn_file_actions_init(&actions);
+            if (rc != 0)
+            {
+                return rc;
+            }
+            posix_spawnattr_t attr;
+            rc = ::posix_spawnattr_init(&attr);
+            if (rc != 0)
+            {
+                ::posix_spawn_file_actions_destroy(&actions);
+                return rc;
+            }
+            rc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+            if (rc == 0)
+            {
+                rc = ::posix_spawnattr_setpgroup(&attr, 0);
+            }
+            if (rc == 0 && !cwd.empty())
+            {
+                rc = ::posix_spawn_file_actions_addchdir_np(
+                    &actions,
+                    cwd.c_str());
+            }
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_adddup2(
+                    &actions,
+                    out,
+                    STDOUT_FILENO);
+            }
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_adddup2(
+                    &actions,
+                    err,
+                    STDERR_FILENO);
+            }
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_addopen(
+                    &actions,
+                    STDIN_FILENO,
+                    "/dev/null",
+                    O_RDONLY,
+                    0);
+            }
+#if defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 34)
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+            }
+#endif
+#endif
+            if (rc == 0)
+            {
+                rc = ::posix_spawnp(
+                    &pid,
+                    argv[0],
+                    &actions,
+                    &attr,
+                    argv,
+                    native_environment());
+            }
+            ::posix_spawnattr_destroy(&attr);
+            ::posix_spawn_file_actions_destroy(&actions);
+            return rc;
+        }
+
+        /// 尚未回收时若超时、读取出错或字符串分配抛异常，终止进程组并回收直接子进程。
+        struct RunningChild
+        {
+            pid_t pid;
+            ~RunningChild()
+            {
+                if (pid > 0)
+                {
+                    ::kill(-pid, SIGKILL);
+                    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR)
+                    {
+                    }
+                }
+            }
+        };
+    } // namespace detail
+
+    /// 每轮每路最多读一块，确保连续输出时仍能检查另一路和超时。
+    [[nodiscard]]
+    inline auto run_child(const ChildRunSpec& spec) -> ChildRunResult
+    {
+        using namespace std::chrono;
+        ChildRunResult   result;
+        detail::PipePair out = detail::child_pipe();
+        detail::PipePair err = detail::child_pipe();
+        if (!out.valid() || !err.valid())
+        {
+            return result;
+        }
+        result.pipes_ok = true;
+        if (spec.argv.empty() || spec.argv.front().empty())
+        {
+            result.spawn_error = EINVAL;
+            return result;
+        }
+        std::vector<char*> argv;
+        argv.reserve(spec.argv.size() + 1);
+        for (const auto& arg : spec.argv)
+        {
+            argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+        pid_t pid = -1;
+        result.spawn_error = detail::spawn_driver(
+            pid,
+            argv.data(),
+            spec.cwd,
+            out.write.get(),
+            err.write.get());
+        if (result.spawn_error != 0)
+        {
+            return result;
+        }
+        detail::RunningChild child{pid};
+        result.started = true;
+        out.write.reset();
+        err.write.reset();
+        const auto deadline = spec.kill_after
+                                  ? steady_clock::now()
+                                        + std::clamp(
+                                            *spec.kill_after,
+                                            milliseconds::zero(),
+                                            milliseconds{0x7fffffff})
+                                  : steady_clock::time_point::max();
+        pollfd     streams[] = {
+            {out.read.get(), POLLIN, 0},
+            {err.read.get(), POLLIN, 0}};
+        std::string* sinks[] = {&result.out, &result.err};
+        for (;;)
+        {
+            // 两路 EOF 后才回收，确保仍有后代持写端时可以安全地终止原进程组。
+            const bool eof = streams[0].fd < 0 && streams[1].fd < 0;
+            if (eof)
+            {
+                int         status = 0;
+                const pid_t done =
+                    ::waitpid(pid, &status, spec.kill_after ? WNOHANG : 0);
+                if (done == pid || (done < 0 && errno == ECHILD))
+                {
+                    child.pid = -1;
+                    if (done == pid && WIFEXITED(status))
+                    {
+                        result.exit_code = WEXITSTATUS(status);
+                    }
+                    else if (done == pid && WIFSIGNALED(status))
+                    {
+                        result.exit_code = 128 + WTERMSIG(status);
+                    }
+                    return result;
+                }
+                if (done < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    return result;
+                }
+            }
+            int wait_ms = -1;
+            if (spec.kill_after)
+            {
+                const auto remaining =
+                    ceil<milliseconds>(deadline - steady_clock::now());
+                if (remaining <= milliseconds::zero())
+                {
+                    result.timed_out = true;
+                    result.exit_code = 128 + SIGKILL;
+                    return result;
+                }
+                // 子进程可能先关掉两路输出再继续运行，此时还需定期检查退出状态。
+                wait_ms = static_cast<int>(remaining.count());
+                if (eof)
+                {
+                    wait_ms = std::min(wait_ms, 2);
+                }
+            }
+            if (::poll(streams, 2, wait_ms) < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                return result;
+            }
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                if (streams[i].revents == 0)
+                {
+                    continue;
+                }
+                char       buffer[16384];
+                const auto n = ::read(streams[i].fd, buffer, sizeof(buffer));
+                if (n > 0)
+                {
+                    sinks[i]->append(buffer, static_cast<std::size_t>(n));
+                }
+                else if (n == 0)
+                {
+                    streams[i].fd = -1;
+                }
+                else if (errno != EINTR)
+                {
+                    return result;
+                }
+            }
+        }
+    }
 #endif // defined(_WIN32)
 
 } // namespace cg::util::platform

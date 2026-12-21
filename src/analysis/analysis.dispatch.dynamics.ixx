@@ -11,9 +11,9 @@
 export module cg.analysis.dispatch.dynamics;
 
 import std;
-import cg.db;
+import cg.db.schema;
 import cg.analysis.model;
-import cg.analysis.propagate;
+import cg.analysis.propagate.model;
 import cg.analysis.dispatch.graph;
 import cg.analysis.dispatch.context;
 import cg.analysis.dispatch.statics;

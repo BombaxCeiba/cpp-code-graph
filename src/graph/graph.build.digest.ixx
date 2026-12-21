@@ -12,10 +12,15 @@ export module cg.graph.build.digest;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.analysis;
-import cg.graph.traverse;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.store;
+import cg.db.query.members;
+import cg.clang.capi.api;
+import cg.clang.driver;
+import cg.clang.compile_db.model;
+import cg.analysis.model;
+import cg.graph.traverse.include;
 import cg.graph.build.files;
 
 export namespace cg::graph

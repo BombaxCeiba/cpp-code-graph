@@ -10,6 +10,7 @@ export module cg.clang.bmi.toolchain;
 import std;
 import cg.util;
 import cg.util.cstd;
+import cg.clang.loader;
 import cg.clang.driver;
 import cg.clang.bmi.model;
 
@@ -59,7 +60,7 @@ export namespace cg::clang
         inline auto driver_prefix_of(const std::string& driver) -> std::string
         {
             namespace fs = std::filesystem;
-            fs::path dir = fs::path{driver}.parent_path();
+            fs::path dir = fs::path{cg::util::to_forward_slashes(driver)}.parent_path();
             if (dir.filename() == "bin")
             {
                 dir = dir.parent_path();
@@ -230,13 +231,18 @@ export namespace cg::clang
             std::error_code   ec;
             std::string       entry;
             std::stringstream env{path_env};
-            while (std::getline(env, entry, ';'))
+#if defined(_WIN32)
+            constexpr auto name = "g++.exe";
+#else
+            constexpr auto name = "g++";
+#endif
+            while (std::getline(env, entry, engine::path_list_separator))
             {
                 if (entry.empty())
                 {
                     continue;
                 }
-                const fs::path candidate = fs::path{entry} / "g++.exe";
+                const fs::path candidate = fs::path{entry} / name;
                 if (fs::is_regular_file(candidate, ec))
                 {
                     return candidate.lexically_normal().generic_string();
@@ -670,7 +676,9 @@ export namespace cg::clang
                 .generic_string());
         for (const std::string& dir : cxx_include_dirs)
         {
-            if (dir == cxx_root)
+            // Clang 报告的搜索目录可能包含 ../ 或指向同一目录的符号链接。
+            std::error_code ec;
+            if (dir == cxx_root || fs::equivalent(dir, cxx_root, ec))
             {
                 StdModuleSource src;
                 src.stdlib_impl = "libstdc++";

@@ -22,6 +22,7 @@ export module cg.test.cli;
 import std;
 import cg.util;
 import cg.util.cstd;
+import cg.util.shellscan;
 import cg.db;
 import cg.clang;
 import cg.analysis;
@@ -3637,8 +3638,6 @@ namespace
             fsn::absolute(fsn::temp_directory_path() / "ccg-cli-nocdb")};
         const fsn::path& base = scratch.base;
         std::error_code  ec;
-        const auto       norm = [](const fsn::path& p)
-        { return cg::util::norm_path(p.lexically_normal().generic_string()); };
 
         // 对带源码却无 cdb 的树，`ccg index` 经 UsageError
         // 退出并携带三条可操作修法。
@@ -8666,7 +8665,4 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

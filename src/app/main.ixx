@@ -11,10 +11,8 @@ import std;
 import cg.cli;
 import cg.util.crashdump;
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) module-unit 的
-// main 是刻意为之：工程每个源文件都是命名模块单元；裸 TU
-// 的 main 会破坏这条全模块策略
-export int main(int argc, char* const* argv)
+// 入口写在模块单元里，但 main 必须属于全局模块。
+extern "C++" int main(int argc, char* const* argv)
 {
     // 崩溃转储防护先于一切 ccg 初始化挂上（仅当 CCG_CRASH_DUMP_DIR
     // 有值时它才武装回调；POSIX 上为空操作）。

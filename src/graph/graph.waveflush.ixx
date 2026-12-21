@@ -11,10 +11,10 @@ export module cg.graph.waveflush;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.extract;
-import cg.analysis;
+import cg.db.schema;
+import cg.clang.compile_db.model;
+import cg.extract.model;
+import cg.analysis.model;
 
 export namespace cg::graph
 {

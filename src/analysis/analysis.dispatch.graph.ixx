@@ -13,8 +13,11 @@
 export module cg.analysis.dispatch.graph;
 
 import std;
-import cg.db;
-import cg.analysis.propagate;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.members;
+import cg.db.query.stats;
+import cg.analysis.propagate.symbits;
 
 export namespace cg::analysis
 {

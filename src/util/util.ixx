@@ -9,12 +9,8 @@
  * 都能建于其上（分层最底层）。cg.util.json（yyjson 门面）、cg.util.platform（OS
  * 探针）、cg.util.handle（操作系统句柄的拥有型封装）、cg.util.ownedptr
  * （带删除器的拥有型指针）、cg.util.guard（硬件故障防护）、cg.util.pool
- * （通用工人池）、cg.util.xxhash（xxh3 门面）、cg.util.treesit
- * （tree-sitter 门面）、cg.util.cshost
- * （C# 对象宿主：Select-String 引擎面与 MSBuild 求值面）、
- * cg.util.msvcswitch（MSVC 模块开关规范拼写清单）与 cg.util.shellscan
- * （shell 查找意图提取层）在此再导出，令伞面 `import cg.util;` 的用法
- * 原样保持可用。
+ * （通用工人池）、cg.util.xxhash（xxh3 门面）和 cg.util.msvcswitch 在此再导出。
+ * shellscan、treesit 和 cshost 由调用方直接导入，改动钩子不应重编索引器。
  */
 export module cg.util;
 
@@ -27,9 +23,6 @@ export import cg.util.ownedptr;
 export import cg.util.guard;
 export import cg.util.pool;
 export import cg.util.xxhash;
-export import cg.util.treesit;
-export import cg.util.cshost;
-export import cg.util.shellscan;
 export import cg.util.msvcswitch;
 
 namespace cg::util
@@ -607,8 +600,8 @@ export namespace cg::util
             }
         }
         const std::size_t      slash = lower.find_last_of("/\\");
-        const std::string_view base =
-            lower.substr(slash == std::string::npos ? 0 : slash + 1);
+        const std::string_view base = std::string_view{lower}.substr(
+            slash == std::string::npos ? 0 : slash + 1);
         return base == "cmakelists.txt";
     }
 
@@ -909,6 +902,7 @@ export namespace cg::util
             return norm;
         }
         const std::string_view        nv{norm};
+        const bool                    rooted = nv.starts_with('/');
         std::vector<std::string_view> stack;
         std::size_t                   start = 0;
         while (start <= nv.size())
@@ -924,7 +918,7 @@ export namespace cg::util
                 {
                     stack.pop_back(); // "x/.." 相消
                 }
-                else
+                else if (!rooted)
                 {
                     stack.push_back(seg); // 前导爬出段存活
                 }
@@ -939,7 +933,8 @@ export namespace cg::util
             }
             start = end + 1;
         }
-        return join(stack, "/");
+        // 切分时会忽略空段，绝对路径的根须单独保留。
+        return rooted ? "/" + join(stack, "/") : join(stack, "/");
     }
 
     /**

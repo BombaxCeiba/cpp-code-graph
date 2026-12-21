@@ -1238,8 +1238,6 @@ namespace
             "capture_exec_timed over 8 rounds");
     }
 
-#if defined(_WIN32)
-
     /** @brief 配置化子进程捕获原语一轮的两个结果：成功派生的那次与派
      *          生失败的那次。 */
     struct RunChildRound
@@ -1253,16 +1251,21 @@ namespace
     [[nodiscard]]
     auto run_run_child_round(const std::filesystem::path& exe) -> RunChildRound
     {
-        const std::wstring missing_exe = plat::widen_utf8(MISSING_EXE);
         plat::ChildRunSpec spec;
+        plat::ChildRunSpec missing;
+#if defined(_WIN32)
+        const std::wstring missing_exe = plat::widen_utf8(MISSING_EXE);
         spec.cmdline = std::format(
             L"\"{}\" {}",
             exe.wstring(),
             plat::widen_utf8(ECHO_ARGS));
         spec.stdin_mode = plat::ChildStdin::EofPipe;
-        plat::ChildRunSpec missing;
         missing.application = missing_exe;
         missing.cmdline = std::format(L"\"{}\" --probe", missing_exe);
+#else
+        spec.argv = {exe.string(), std::string{ECHO_ARGS}};
+        missing.argv = {std::string{MISSING_EXE}, "--probe"};
+#endif
         return {
             .spawned = plat::run_child(spec),
             .missing = plat::run_child(missing)};
@@ -1302,6 +1305,31 @@ namespace
         check_back_to_baseline(r, baseline, after, "run_child over 8 rounds");
     }
 
+#if !defined(_WIN32)
+    void platform_run_child_streams(R& r)
+    {
+        const auto exe = plat::executable_path();
+        const auto parent = std::filesystem::current_path();
+        plat::ChildRunSpec spec;
+        spec.argv = {exe.string(), "--streams", "中文 路径"};
+        spec.cwd = exe.parent_path().string();
+        spec.kill_after = std::chrono::seconds{10};
+        const auto run = plat::run_child(spec);
+        cg::test::check(
+            r,
+            run.started && !run.timed_out && run.exit_code == 23
+                && run.err == std::string(131072, 'x')
+                && run.out == spec.cwd + "\n中文 路径\n"
+                && std::filesystem::current_path() == parent,
+            "run_child preserves argv, child cwd, both streams and exit code");
+        spec.argv = {exe.string(), "--wait"};
+        spec.kill_after = std::chrono::milliseconds{50};
+        const auto timeout = plat::run_child(spec);
+        cg::test::check(r, timeout.started && timeout.timed_out
+                               && timeout.exit_code != 0,
+                        "run_child terminates a child at the deadline");
+    }
+#else
     /** @brief 本测试程序的子进程角色参数：武装崩溃转储两次，把前后的
      *          资源计数打印回来。 */
     constexpr std::string_view ARM_PROBE_ARG = "--crashdump-arm-probe";
@@ -1478,10 +1506,14 @@ namespace
     const cg::test::Registrar REG_PLATFORM_CAPTURE_TIMED{
         "platform.capture_exec_timed_counts",
         &platform_capture_exec_timed_counts};
-#if defined(_WIN32)
     const cg::test::Registrar REG_PLATFORM_RUN_CHILD{
         "platform.run_child_counts",
         &platform_run_child_counts};
+#if !defined(_WIN32)
+    const cg::test::Registrar REG_PLATFORM_STREAMS{
+        "platform.run_child_streams",
+        &platform_run_child_streams};
+#else
     const cg::test::Registrar REG_CRASHDUMP_INSTALL{
         "crashdump.install_counts",
         &crashdump_install_counts};
@@ -1489,10 +1521,7 @@ namespace
 
 } // namespace
 
-// 用 module-unit main 是有意为之：项目每个源文件都是具名模块单元；普通
-// TU 的 main 会破坏这项全模块政策。
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module)
-export int main(int argc, char* const* argv)
+extern "C++" int main(int argc, char* const* argv)
 {
     if (argc >= 2 && std::string_view{argv[1]} == ECHO_ARGS)
     {
@@ -1508,6 +1537,18 @@ export int main(int argc, char* const* argv)
     {
         // 子进程角色：武装崩溃转储，把前后的资源计数打印回去。
         return crashdump_arm_probe(argv[2]);
+    }
+#else
+    if (argc == 3 && std::string_view{argv[1]} == "--streams")
+    {
+        std::cerr << std::string(131072, 'x');
+        std::println("{}\n{}", std::filesystem::current_path().string(), argv[2]);
+        return 23;
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "--wait")
+    {
+        std::this_thread::sleep_for(std::chrono::seconds{5});
+        return 0;
     }
 #endif
     return cg::test::run_all();

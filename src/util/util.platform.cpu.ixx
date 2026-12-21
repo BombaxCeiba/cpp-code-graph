@@ -37,7 +37,8 @@ export namespace cg::util::platform
          * 表示叶号超出该 处理器的最大叶，此时 out 保持调用方给的初值——探测按"无
          *           能力"处理，宁漏勿猜）。
          */
-        inline void cpuid_regs(
+        // GCC 的 cpuid.h 将 __get_cpuid_count 声明为 static，调用留在本单元。
+        void cpuid_regs(
             std::uint32_t leaf,
             std::uint32_t subleaf,
             std::uint32_t (&out)[4])

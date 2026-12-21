@@ -10,6 +10,7 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.util.regex;
+import cg.util.shellscan;
 import cg.db.hookjournal;
 import cg.db.schema;
 import cg.db.store;

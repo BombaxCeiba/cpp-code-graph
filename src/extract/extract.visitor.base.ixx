@@ -9,7 +9,10 @@ export module cg.extract.visitor.base;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.clang;
+import cg.clang.capi.model;
+import cg.clang.capi.cursor;
+import cg.clang.capi.type;
+import cg.clang.capi.instwalk;
 import cg.extract.model;
 import cg.extract.visitor.common;
 

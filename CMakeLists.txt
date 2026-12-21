@@ -22,6 +22,16 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# GCC 16 延迟读取 sqlpp23 和 ranges 实例化时可能崩溃，旧版 ABI 兼容别名
+# 又与标准库迭代器符号冲突。模块生产者和消费者必须使用同一组选项，
+# 否则 CMake 会为 std、sqlpp23 和项目模块再生成一套 BMI。
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16 AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-module-lazy>
+                        $<$<COMPILE_LANGUAGE:CXX>:-fabi-compat-version=0>)
+endif()
+
 # Release 全程序优化：CMake 按工具链自动映射（MSVC=/GL+/LTCG，
 # gcc/clang=-flto），一份声明覆盖三份工具链；仅 Release 生效，dev/asan
 # 等开发构建不受影响。
@@ -57,8 +67,11 @@ endif()
 # compile_commands.json 解析命名模块单元时必须读到各持有
 # 模块的目标产出的 BMI，故 tidy 目标依赖它们，须在每个持有
 # 模块的目标都存在之后登记。
-include("${CMAKE_SOURCE_DIR}/cmake/CcgTidy.cmake")
-ccg_add_tidy_target()
+# clang-tidy 不能读取 GCC 的 GCM，不为 GCC 构建引入这个工具依赖。
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    include("${CMAKE_SOURCE_DIR}/cmake/CcgTidy.cmake")
+    ccg_add_tidy_target()
+endif()
 
 # Doxygen HTML API 文档（可选，默认零感知）：cmake/Docs.cmake 负责发现链与
 # 版本门槛，配置模板在 docs/doxygen/Doxyfile.in。docs 目标不进 ALL，

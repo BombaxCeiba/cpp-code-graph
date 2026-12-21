@@ -24,8 +24,13 @@ export module cg.analysis.external;
 import std;
 import cg.util;
 import sqlpp23.core;
-import cg.db;
-import cg.db.tables;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.store;
+import cg.db.query.lookup;
+import cg.db.query.stats;
+import cg.db.query.dumpkeys;
+import cg.db.tables.sites;
 import cg.analysis.model;
 
 export namespace cg::analysis

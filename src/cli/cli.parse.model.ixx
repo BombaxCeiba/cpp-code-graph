@@ -7,10 +7,8 @@
 export module cg.cli.parse.model;
 
 import std;
-import cg.util;
-import cg.util.cstd;
-import cg.db;
-import cg.graph;
+import cg.db.schema;
+import cg.graph.traverse.model;
 
 export namespace cg::cli
 {

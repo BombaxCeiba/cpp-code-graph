@@ -1,4 +1,5 @@
 module;
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -6,6 +7,7 @@ module;
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
 /**
  * @module cg.clang.driver
@@ -28,10 +30,8 @@ module;
  * 加载引擎缓存（键为 loaded_clang_library_path()）：一个进程内引擎
  * 会在索引收尾之间于静止期切换（按数据库世界观，如 `ccg msbuild
  * --all`），为前一引擎构建的缓存解析绝不能补充经由新引擎的解析。
- * 全局模块片段说明：windows.h 是允许置于全局模块片段的系统头
- * ——驱动器发现需要 Windows 模块 API（哪个
- * DLL 已加载）与窄宽互转（MultiByteToWideChar 的 CP_ACP 面）；子进程
- * 讯问已收敛到 cg.util.platform 的捕获原语 run_child。
+ * Windows 在 API 边界按 CP_ACP 转换。Linux 将原始参数逐项交给
+ * run_child，不经过 shell 或 Windows 命令行转义。
  */
 export module cg.clang.driver;
 
@@ -39,6 +39,7 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.clang.capi;
+import cg.clang.loader;
 
 export namespace cg::clang
 {
@@ -108,6 +109,7 @@ export namespace cg::clang
         [[nodiscard]]
         auto to_wide(std::string_view text) -> std::wstring
         {
+#if defined(_WIN32)
             if (text.empty())
             {
                 return {};
@@ -128,6 +130,10 @@ export namespace cg::clang
                 wide.data(),
                 len);
             return wide;
+#else
+            // 保留 BMI 调用方的宽字符串接口，逐字节往返原始 argv。
+            return cg::util::platform::widen_utf8(text);
+#endif
         }
 
         /**
@@ -156,13 +162,14 @@ export namespace cg::clang
             std::chrono::milliseconds timeout = std::chrono::milliseconds{
                 600'000}) -> ProcResult
         {
+            cg::util::platform::ChildRunSpec spec;
+#if defined(_WIN32)
             std::wstring cmdline = L"\"" + exe + L"\"";
             for (const std::wstring& arg : args)
             {
                 cmdline +=
                     L" " + cg::util::platform::quote_for_command_line(arg);
             }
-            cg::util::platform::ChildRunSpec spec;
             spec.cmdline = std::move(cmdline);
             if (exe.find_first_of(L"/\\") != std::wstring::npos)
             {
@@ -170,8 +177,17 @@ export namespace cg::clang
             }
             spec.cwd = cwd;
             spec.stdin_mode = cg::util::platform::ChildStdin::EofPipe;
+#else
+            spec.argv.reserve(args.size() + 1);
+            spec.argv.push_back(cg::util::platform::narrow_utf8(exe));
+            for (const auto& arg : args)
+            {
+                spec.argv.push_back(cg::util::platform::narrow_utf8(arg));
+            }
+            spec.cwd = cg::util::platform::narrow_utf8(cwd);
+#endif
             spec.kill_after = timeout;
-            const cg::util::platform::ChildRunResult run =
+            cg::util::platform::ChildRunResult run =
                 cg::util::platform::run_child(spec);
             ProcResult result;
             result.started = run.started && run.pipes_ok;
@@ -201,7 +217,7 @@ export namespace cg::clang
                 .generic_string();
         }
 
-        /** @brief dir 下 clang++.exe / clang.exe 中首个存在的候选。 */
+        /** @brief 与引擎发现共用当前平台的驱动器名和优先顺序。 */
         [[nodiscard]]
         auto driver_under(const std::string& dir) -> std::string
         {
@@ -211,7 +227,7 @@ export namespace cg::clang
                 return {};
             }
             std::error_code ec;
-            for (const char* name : {"clang++.exe", "clang.exe"})
+            for (const auto name : engine::discovery_driver_names)
             {
                 const fs::path candidate = fs::path{dir} / name;
                 if (fs::is_regular_file(candidate, ec))
@@ -231,15 +247,13 @@ export namespace cg::clang
         [[nodiscard]]
         auto driver_on_path_from(const std::string& path_env) -> std::string
         {
-            namespace fs = std::filesystem;
             if (path_env.empty())
             {
                 return {};
             }
-            std::error_code   ec;
             std::string       entry;
             std::stringstream env{path_env};
-            while (std::getline(env, entry, ';'))
+            while (std::getline(env, entry, engine::path_list_separator))
             {
                 if (entry.empty())
                 {
@@ -274,7 +288,8 @@ export namespace cg::clang
                 return hit;
             }
             const fs::path base{library_dir};
-            if (base.filename() == "bin" || base.filename() == "lib")
+            if (base.filename() == "bin" || base.filename() == "lib"
+                || base.filename() == "lib64")
             {
                 const fs::path    prefix = base.parent_path();
                 const std::string hit = driver_under(prefix.generic_string());
@@ -1225,11 +1240,19 @@ export namespace cg::clang
         namespace fs = std::filesystem;
         fs::path        exe{compiler};
         std::error_code ec;
+#if defined(_WIN32)
+        constexpr bool search_path = false;
+#else
+        // 编译数据库中的裸名 clang++ 要在记录的工作目录下按 PATH 搜索。
+        const bool search_path = !exe.has_parent_path();
+#endif
         if (exe.is_relative())
         {
             exe = fs::path{work_dir} / exe;
         }
-        const std::string      key = exe.lexically_normal().generic_string();
+        // PATH 里的 clang++ 和当前目录下的 ./clang++ 不一定是同一个文件。
+        const std::string      path = exe.lexically_normal().generic_string();
+        const std::string      key = search_path ? "PATH:" + path : path;
         static std::mutex      mutex;
         const std::scoped_lock lock{mutex};
         static cg::util::StringMap<std::string> cache;
@@ -1238,10 +1261,12 @@ export namespace cg::clang
             return it->second;
         }
         std::string version;
-        if (fs::is_regular_file(exe, ec))
+        if (search_path || fs::is_regular_file(exe, ec))
         {
-            const detail::ProcResult probe =
-                detail::run_process(detail::to_wide(key), {L"--version"});
+            const detail::ProcResult probe = detail::run_process(
+                detail::to_wide(search_path ? compiler : exe.generic_string()),
+                {L"--version"},
+                search_path ? detail::to_wide(work_dir) : std::wstring{});
             if (probe.started && probe.exit_code == 0)
             {
                 const std::size_t nl = probe.out.find('\n');

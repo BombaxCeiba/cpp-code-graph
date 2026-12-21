@@ -361,12 +361,13 @@ export namespace cg::clang
                 argv.emplace_back("/WX-");
             }
             // 记录 argv 已含输入（MSBuild sidecar 的逐字 argv）时不再追加；
-            // GNU cdb 的 loader 丢弃了位置输入，这里补回。
+            // cdb 的 loader 丢弃了位置输入，这里补回。POSIX 绝对路径以 '/'
+            // 开头，要按规范化路径比较，否则 clang-cl 会收到两份输入。
             bool              has_input = false;
             const std::string want = cg::util::norm_path(p.input);
             for (const std::string& a : argv)
             {
-                if (!a.empty() && a[0] != '-' && a[0] != '/'
+                if (!a.empty() && a[0] != '-'
                     && cg::util::norm_path(
                            (std::filesystem::path{p.directory} / a)
                                .lexically_normal()

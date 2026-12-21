@@ -11,10 +11,13 @@ export module cg.cli.config;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.cli.parse;
-import cg.cli.runners;
+import cg.db.schema;
+import cg.db.store;
+import cg.clang.loader;
+import cg.clang.capi.api;
+import cg.cli.parse.model;
+import cg.cli.parse.usage;
+import cg.cli.runners.engine;
 import cg.cli.layout;
 
 export namespace cg::cli

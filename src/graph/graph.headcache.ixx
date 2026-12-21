@@ -41,7 +41,8 @@ export module cg.graph.headcache;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
 import cg.extract.model;
 
 namespace
@@ -89,7 +90,7 @@ export namespace cg::graph::headcache
     inline constexpr std::size_t main_cap = 64;
 
     /** @brief 全缓存载荷预算（字节估计；超预算停止记录，既有条目保留）。 */
-    inline constexpr std::size_t payload_budget = 512u << 20;
+    inline constexpr std::int64_t payload_budget = 512LL << 20;
 
     /**
      * @brief 观测统计快照（启用判定的命中率口径）。
@@ -654,8 +655,8 @@ export namespace cg::graph::headcache
         HeadCache(
             std::string                             epoch,
             const cg::util::StringMap<std::string>* closure_of)
-            : epoch_{std::move(epoch)}, closure_of_{closure_of},
-              row_ver_{row_ver_of(epoch_)}
+            : epoch_{std::move(epoch)}, row_ver_{row_ver_of(epoch_)},
+              closure_of_{closure_of}
         {
         }
 

@@ -11,11 +11,16 @@ export module cg.graph.build.base;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.extract;
-import cg.analysis;
-import cg.graph.traverse;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.clang.compile_db.model;
+import cg.extract.model;
+import cg.extract.visitor.common;
+import cg.analysis.model;
+import cg.analysis.collect.common;
+import cg.graph.traverse.include;
 import cg.graph.waveflush;
 import cg.graph.symledger;
 import cg.graph.headdomain;
@@ -474,13 +479,17 @@ export namespace cg::graph
              *        种子（不过标准库哈希：有的标准库对整数做逐字节的
              *        乘法，慢好几倍）。
              *
-             * 调用运算符在 GCC 编译器下不承诺不抛出，原因见
-             * cg::util::is_gcc。
+             * libstdc++ 在实例化下方的 unordered_map 时就检查哈希器能否抛出。
+             * Clang 此时还没有解析完外层类的条件 noexcept，所以这里直接按
+             * 编译器选择声明，策略与 cg::util::is_gcc 一致。
              */
             struct KeyHash
             {
                 [[nodiscard]]
-                auto operator()(const Key& k) const noexcept(!cg::util::is_gcc)
+                auto operator()(const Key& k) const
+#if !defined(__GNUC__) || defined(__clang__)
+                    noexcept
+#endif
                     -> std::size_t
                 {
                     std::size_t h = cg::util::mix_hash(

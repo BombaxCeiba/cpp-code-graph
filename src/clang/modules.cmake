@@ -1,5 +1,5 @@
 # libclang 包装层（cg.clang）的模块单元
-ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
+ccg_add_dir_modules(${_ccg_target} "${CMAKE_CURRENT_LIST_DIR}"
     clang.loader.ixx
     clang.capi.api.ixx
     clang.capi.model.ixx

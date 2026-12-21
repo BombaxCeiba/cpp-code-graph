@@ -661,7 +661,8 @@ export namespace cg::clang
                 ++j;
                 return;
             }
-            if (!detail::is_cl_flag_token(t) && resolve_arg(t) == main_norm)
+            // POSIX 的绝对输入路径也以 '/' 开头，按主文件路径判定。
+            if (!t.starts_with('-') && resolve_arg(t) == main_norm)
             {
                 ++j; // 条目自身的输入：解析器另行传入
                 return;

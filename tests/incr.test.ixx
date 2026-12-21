@@ -2959,17 +2959,17 @@ namespace
 
         // 子进程硬杀：ccg index 同树同库，贡献记账循环第二个条目前
         // abort（Windows abort 常态码 3；任何非零退出都算命中注入点）。
-        const fs::path ccg_exe =
-            fs::path{std::string_view{CCG_BIN_DIR}} / "ccg.exe";
+        const fs::path ccg_exe{CCG_EXE};
         cg::test::check(
             r,
             fs::exists(ccg_exe),
-            std::format("ccg.exe found at {}", ccg_exe.string()));
+            std::format("ccg found at {}", ccg_exe.string()));
         if (!fs::exists(ccg_exe))
         {
             return;
         }
         cg::util::platform::ChildRunSpec spec;
+#if defined(_WIN32)
         spec.cmdline = std::format(
             L"cmd /c set CCG_TEST_CRASH_IN_CONTRIB=1&& \"{}\" index "
             L"\"{}\" --config vote-crash -o \"{}\" --compile-commands "
@@ -2979,8 +2979,19 @@ namespace
             base.wstring(),
             (tree / "compile_commands.json").wstring());
         spec.cwd = tree.wstring();
+#else
+        const cg::test::EnvScope crash_env{"CCG_TEST_CRASH_IN_CONTRIB"};
+        crash_env.set("1");
+        spec.argv = {ccg_exe.string(), "index", tree.string(), "--config",
+                     "vote-crash", "-o", base.string(), "--compile-commands",
+                     (tree / "compile_commands.json").string()};
+        spec.cwd = tree.string();
+#endif
         const cg::util::platform::ChildRunResult crashed =
             cg::util::platform::run_child(spec);
+#if !defined(_WIN32)
+        crash_env.restore();
+#endif
         cg::test::check(
             r,
             crashed.started && crashed.exit_code != 0,
@@ -11024,7 +11035,4 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

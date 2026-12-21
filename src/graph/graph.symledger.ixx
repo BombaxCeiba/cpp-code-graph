@@ -11,9 +11,12 @@ export module cg.graph.symledger;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.extract;
-import cg.analysis;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.db.query.dumpkeys;
+import cg.extract.model;
+import cg.analysis.model;
 
 export namespace cg::graph
 {

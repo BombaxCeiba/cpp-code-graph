@@ -33,7 +33,8 @@
 export module cg.analysis.propagate;
 
 import std;
-import cg.db;
+import cg.db.store;
+import cg.db.query.stats;
 import cg.analysis.model;
 
 export import cg.analysis.propagate.model;

@@ -77,8 +77,8 @@ export namespace cg::clang
          * 适配层/装载层/PCH/BMI 四处剥离与重放循环曾各自内联这套判定，口径
          * 漂移即吞值或漏吞。判据是三型（刻意不成单函数——各型的旗标世界与
          * 排除面不同）：
-         * 1. cl 型——cl 世界旗标以 '/' 或 '-' 开头（cl 的路径值带盘符，
-         *    不以 '/' 开头），下一 token 不是旗标即为值（输出路径类）；
+         * 1. cl 型——旗标以 '/' 或 '-' 开头，分写的路径值在 POSIX 下也可能
+         *    以 '/' 开头，需和后续旗标区分。
          * 2. cl 头值型——在 cl 型之上再排除源文件扩展（PCH/模块类旗标：值
          *    是头名或产物路径，源文件是解析/重放的输入，绝不吞）；
          * 3. gnu 型——gnu 世界旗标只以 '-' 开头，下一 token 不以 '-' 开头
@@ -99,14 +99,37 @@ export namespace cg::clang
             return token.starts_with('-');
         }
 
-        /** @brief cl 型：位置 i 的下一 token
-         * 存在且不是旗标（输出路径类分写值）。 */
+        /** @brief cl 型：位置 i 后跟分写值，含 POSIX 绝对路径。 */
         [[nodiscard]]
         inline auto cl_value_follows(
             std::span<const std::string> argv,
             std::size_t                  i) -> bool
         {
-            return i + 1 < argv.size() && !is_cl_flag_token(argv[i + 1]);
+            if (i + 1 >= argv.size())
+            {
+                return false;
+            }
+            const auto& value = argv[i + 1];
+            if (!is_cl_flag_token(value))
+            {
+                return true;
+            }
+            namespace fs = std::filesystem;
+            if constexpr (fs::path::preferred_separator == '/')
+            {
+                // /I /tmp/project 与 /Yu /Fp... 不能只凭首字符区分。
+                // 输入可以直接确认，尚未生成的输出则检查非根父目录。
+                if (value.starts_with('/'))
+                {
+                    std::error_code ec;
+                    const fs::path path{value};
+                    const auto parent = path.parent_path();
+                    return fs::exists(path, ec)
+                           || (parent != path.root_path()
+                               && fs::is_directory(parent, ec));
+                }
+            }
+            return false;
         }
 
         /** @brief cl 头值型：cl 型守卫且下一 token

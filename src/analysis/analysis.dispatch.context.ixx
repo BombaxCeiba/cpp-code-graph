@@ -15,9 +15,12 @@ export module cg.analysis.dispatch.context;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.store;
+import cg.db.query.stats;
 import cg.analysis.model;
-import cg.analysis.propagate;
+import cg.analysis.propagate.model;
 import cg.analysis.dispatch.graph;
 
 export namespace cg::analysis

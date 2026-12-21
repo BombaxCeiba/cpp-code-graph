@@ -215,6 +215,21 @@ def feed(proc, body):
 def sandbox_ccg_count(work):
     """沙盒布局下还有没有 ccg 进程在跑（脱离出去的更新与排空）。只数
     命令行里带沙盒路径的。"""
+    if sys.platform.startswith("linux"):
+        root = os.fsencode(os.path.abspath(work))
+        count = 0
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    args = f.read().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue  # 进程已退出，或属于其他用户
+            if os.path.basename(args[0]) == b"ccg" and any(
+                    arg == root or arg.startswith(root + b"/") for arg in args[1:]):
+                count += 1
+        return count
     query = ("(Get-CimInstance Win32_Process -Filter \"Name='ccg.exe'\" | "
              "Where-Object { $_.CommandLine -like '*" + work + "*' } | "
              "Measure-Object).Count")
@@ -859,6 +874,9 @@ def replay_item(item, box, ccg, hook_db):
     res["rc"] = rc
     res["ms"] = ms
     want_raw = item["expect"].encode("utf-8")
+    # 样本来自 Windows。只转换结尾的行分隔符，JSON 正文仍逐字节比较。
+    if os.name != "nt" and want_raw.endswith(b"\r\n"):
+        want_raw = want_raw[:-2] + b"\n"
     if item["compare"] == "digest":
         want_dig, _ = digest_part(want_raw)
         got_dig, got_head = digest_part(out)
@@ -870,7 +888,7 @@ def replay_item(item, box, ccg, hook_db):
             res["got_digest"] = got_dig
     elif want_raw != out:
         res["diffs"].append("stdout differs")
-        res["want_stdout"] = item["expect"]
+        res["want_stdout"] = want_raw.decode("utf-8")
         res["got_stdout"] = out.decode("utf-8", errors="replace")
     # 第一次带标记的提示会脱离派生一次排空；编辑后钩子会脱离派生一次更
     # 新：等它们结束再往下走，与录制时一样。

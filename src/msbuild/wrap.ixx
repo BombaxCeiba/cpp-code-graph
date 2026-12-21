@@ -374,6 +374,7 @@ export namespace cg::msbuild
             value.resize(got);
             return value;
         }
+#endif // defined(_WIN32)
 
         /** @brief capture 表的一行载荷（kind=invocation 或 error）。 */
         struct CaptureRow
@@ -596,6 +597,7 @@ export namespace cg::msbuild
             }
         }
 
+#if defined(_WIN32)
         /**
          * @brief wrap 模式的进程主体（Windows）。返回 ccg.exe 必须传播的子进程
          * 退出码；此处不会返回 nullopt（环境门控已先行通过）。

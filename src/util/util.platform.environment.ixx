@@ -93,9 +93,7 @@ export namespace cg::util::platform
      * 消费面是 Windows 宽字符 API（进程派生、环境变量、路径）；空输入与
      * 转换失败都返回空串（调用方按空值处理，绝不部分转换）。
      *
-     * @internal POSIX 分支是逐字节恒等拓宽——当前全部消费面都在 Windows
-     * 分支内（POSIX 进程派生直接用 char*）；真实的 POSIX 转换需求出现时
-     * 在此接 mbrtowc 家族，消费方代码不变。
+     * @internal POSIX 逐字节拓宽，驱动器沿用宽字符串接口，派生前逐字节收窄。
      */
     [[nodiscard]]
     inline auto widen_utf8(std::string_view value) -> std::wstring
@@ -272,6 +270,15 @@ export namespace cg::util::platform
 #endif
     }
 
+#if !defined(_WIN32)
+    /// 供 posix_spawnp 借用。环境变化后地址可能失效，调用方不得缓存或修改。
+    [[nodiscard]]
+    inline auto native_environment() noexcept -> char* const*
+    {
+        return ::environ;
+    }
+#endif
+
     /**
      * @brief 当前进程环境块的条目列表，每条是"名字=值"形式的原文，含以
      *        等号开头的隐藏条目。
@@ -301,7 +308,8 @@ export namespace cg::util::platform
         return entries;
 #else
         std::vector<std::wstring> entries;
-        for (char** entry = ::environ; entry != nullptr && *entry != nullptr;
+        for (auto entry = native_environment();
+             entry != nullptr && *entry != nullptr;
              ++entry)
         {
             entries.push_back(widen_utf8(*entry));

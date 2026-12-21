@@ -13,9 +13,12 @@ export module cg.graph.build.plan;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.db;
-import cg.clang;
-import cg.extract;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.clang.compile_db.model;
+import cg.clang.bmi.scan;
+import cg.extract.visitor.common;
 import cg.graph.build.model;
 import cg.graph.build.files;
 import cg.graph.build.digest;
@@ -447,7 +450,6 @@ export namespace cg::graph
         void build_import_reverse_graph_(
             const std::vector<cg::clang::CompileCommand>&    commands,
             const detail::PathLookup&                        fid_of,
-            std::unordered_map<cg::db::FileId, std::string>& path_of,
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FileId>>&
                 rev)
         {

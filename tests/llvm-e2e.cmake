@@ -1,8 +1,7 @@
 # LLVM 按库引擎 e2e：
 #   S1  ccg config 往返 + 重建提示 + 退出码
-#   S2  显式配置路径加载同一个 msys2 libclang.dll（闭包
-#       拷进临时目录）——解析结果与默认引擎一致、
-#       版本串被记录
+#   S2  把默认 libclang 复制到临时目录，再从显式路径加载，
+#       检查解析结果与版本是否一致
 #   S3  另一个真实引擎（VS Clang 组件，在场时）强制
 #       全量重索引并更新记录的 meta
 #   S4  同路径不同内容（临时 dll 换成 VS 的）
@@ -14,8 +13,8 @@
 #   从 tests/CMakeLists.txt INCLUDE 进来 -> 注册 ccg_llvm_e2e ctest
 #   （经 $ENV{ProgramFiles} 探测第二份真实 libclang、绝不
 #   用机器绝对字面量——可移植性扫描会读本文件）。
-#   经 cmake -P llvm-e2e.cmake <ccg.exe> <fixture-dir> <work-dir>
-#   <msys-bin> <vs-libclang-or-dash> 运行。
+#   经 cmake -P llvm-e2e.cmake <ccg> <fixture-dir> <work-dir>
+#   <llvm-bin> <vs-libclang-or-dash> 运行。
 
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     set(_vs_libclang "")
@@ -23,6 +22,9 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     # 构造环境引用，foreach 实参才可解析。
     set(_pf_x86_name "ProgramFiles(x86)")
     foreach(_pf "$ENV{ProgramFiles}" "$ENV{${_pf_x86_name}}")
+        if(NOT WIN32 OR _pf STREQUAL "")
+            continue()
+        endif()
         file(GLOB _hits
              "${_pf}/Microsoft Visual Studio/*/*/VC/Tools/Llvm/*/bin/libclang.dll")
         foreach(_h IN LISTS _hits)
@@ -60,15 +62,15 @@ endif()
 
 if(NOT DEFINED CMAKE_ARGV7)
     message(FATAL_ERROR
-        "llvm-e2e.cmake: expected <ccg.exe> <fixture-dir> <work-dir> "
-        "<msys-bin> <vs-libclang-or-dash>")
+        "llvm-e2e.cmake: expected <ccg> <fixture-dir> <work-dir> "
+        "<llvm-bin> <vs-libclang-or-dash>")
 endif()
 set(exe      "${CMAKE_ARGV3}")
 set(fixture  "${CMAKE_ARGV4}")
 # ccg 把根规范化成绝对形态；比较前同样处理。
 cmake_path(ABSOLUTE_PATH fixture NORMALIZE)
 set(work     "${CMAKE_ARGV5}")
-set(msysbin  "${CMAKE_ARGV6}")
+set(llvm_bin "${CMAKE_ARGV6}")
 set(vsdll    "${CMAKE_ARGV7}")
 set(engA     "${work}/engA")
 
@@ -134,6 +136,7 @@ expect_out("version:" "S1 get version")
 ccg_run(config get --json -o "${work}" --config main)
 expect_rc(0 "S1 get json")
 expect_out("\"engine\":" "S1 get json engine")
+string(JSON default_engine GET "${out}" engine)
 ccg_run(config get -o "${work}" --config missing)
 expect_rc(1 "S1 get missing db")
 ccg_run(config frobnicate -o "${work}" --config main)
@@ -164,21 +167,32 @@ expect_out("llvm-path: (unset - default resolution)" "S1 unset restores default"
 
 message(STATUS "llvm-e2e: S2 explicit path, same engine, identical results")
 file(MAKE_DIRECTORY "${engA}")
-foreach(_name libclang.dll libc++.dll zlib1.dll libzstd.dll)
-    if(EXISTS "${msysbin}/${_name}")
-        file(COPY_FILE "${msysbin}/${_name}" "${engA}/${_name}")
-    endif()
-endforeach()
-foreach(_pat libLLVM-*.dll libxml2-*.dll libffi-*.dll libiconv-*.dll)
-    file(GLOB _hits "${msysbin}/${_pat}")
-    foreach(_h IN LISTS _hits)
-        cmake_path(GET _h FILENAME _fn)
-        file(COPY_FILE "${_h}" "${engA}/${_fn}")
+if(WIN32)
+    set(scratch_engine "${engA}/libclang.dll")
+    set(driver_name "clang++.exe")
+    foreach(_name libclang.dll libc++.dll zlib1.dll libzstd.dll)
+        if(EXISTS "${llvm_bin}/${_name}")
+            file(COPY_FILE "${llvm_bin}/${_name}" "${engA}/${_name}")
+        endif()
     endforeach()
-endforeach()
+    foreach(_pat libLLVM-*.dll libxml2-*.dll libffi-*.dll libiconv-*.dll)
+        file(GLOB _hits "${llvm_bin}/${_pat}")
+        foreach(_h IN LISTS _hits)
+            cmake_path(GET _h FILENAME _fn)
+            file(COPY_FILE "${_h}" "${engA}/${_fn}")
+        endforeach()
+    endforeach()
+else()
+    # 库可能在驱动旁，也可能在前缀的 lib/ 下。复制实际加载的文件，
+    # 即使原路径是符号链接，副本也要能独立替换。
+    cmake_path(GET default_engine FILENAME engine_name)
+    set(scratch_engine "${engA}/${engine_name}")
+    set(driver_name "clang++")
+    file(COPY_FILE "${default_engine}" "${scratch_engine}")
+endif()
 ccg_run(index "${fixture}" -o "${work}" --config ref --jobs 2)
 expect_rc(0 "S2 reference index")
-ccg_run(config set llvm-path "${engA}/libclang.dll" -o "${work}" --config main)
+ccg_run(config set llvm-path "${scratch_engine}" -o "${work}" --config main)
 expect_rc(0 "S2 set explicit file path")
 ccg_run(index "${fixture}" -o "${work}" --config main --jobs 2)
 expect_rc(0 "S2 index via explicit path")
@@ -243,14 +257,14 @@ else()
     message(STATUS "llvm-e2e: S3 second engine ${_extracted}")
 
     message(STATUS "llvm-e2e: S4a back to the scratch engine (path delta)")
-    ccg_run(config set llvm-path "${engA}/libclang.dll" -o "${work}" --config main)
+    ccg_run(config set llvm-path "${scratch_engine}" -o "${work}" --config main)
     expect_rc(0 "S4a set scratch path")
     ccg_run(index "${fixture}" -o "${work}" --config main --jobs 2)
     expect_rc(0 "S4a index")
     expect_err("forcing a FULL re-index" "S4a path delta forces full")
 
     message(STATUS "llvm-e2e: S4b same path, different content forces full")
-    file(COPY_FILE "${vsdll}" "${engA}/libclang.dll")
+    file(COPY_FILE "${vsdll}" "${scratch_engine}")
     ccg_run(index "${fixture}" -o "${work}" --config main --jobs 2)
     expect_rc(0 "S4b index")
     expect_err("forcing a FULL re-index" "S4b content delta forces full")
@@ -282,11 +296,13 @@ expect_rc(1 "S6 index with no library")
 expect_err("libclang" "S6 error names the library")
 expect_err("llvm-path" "S6 error names the config knob")
 file(MAKE_DIRECTORY "${work}/fake-root")
-file(WRITE "${work}/fake-root/fake.dll" "not a real dll")
-ccg_run(config set llvm-path "${work}/fake-root/fake.dll" -o "${work}" --config main)
-expect_rc(0 "S6 set fake dll file")
+cmake_path(GET scratch_engine EXTENSION LAST_ONLY _suffix)
+set(fake_engine "${work}/fake-root/fake${_suffix}")
+file(WRITE "${fake_engine}" "not a real library")
+ccg_run(config set llvm-path "${fake_engine}" -o "${work}" --config main)
+expect_rc(0 "S6 set fake library file")
 ccg_run(index "${fixture}" -o "${work}" --config main --jobs 2)
-expect_rc(1 "S6 index with fake dll")
+expect_rc(1 "S6 index with fake library")
 expect_err("cannot load LLVM engine" "S6 load failure is actionable")
 expect_err("llvm-path" "S6 load error names the config knob")
 ccg_run(config unset llvm-path -o "${work}" --config main)
@@ -298,7 +314,7 @@ expect_rc(0 "S6 restore default")
 message(STATUS "llvm-e2e: S7 env-only marker root fails at engine resolution")
 set(marker "${work}/marker-root")
 file(MAKE_DIRECTORY "${marker}/bin")
-file(WRITE "${marker}/bin/clang++.exe" "marker")
+file(WRITE "${marker}/bin/${driver_name}" "marker")
 ccg_run_env_root("${marker}" index "${fixture}" -o "${work}" --config marker
                  --jobs 2)
 expect_rc(1 "S7 env-only marker root fails loudly")
