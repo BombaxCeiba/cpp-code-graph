@@ -299,9 +299,11 @@ export namespace cg::graph::headcache
 
         /** @brief 分区载荷格式版本（不匹配的行按 miss 丢弃）。
          *
-         * @internal v6：在模板实例调用证据中补充编码虚调用静态接收者记录键。
+         * @internal v7：分区里的类型别名边换了目标形态——目标按声明取身份，
+         *           看得到定义时带精确键而不是只有名字的元数据；旧分区存的是
+         *           老形态的别名边，格式号不匹配即整片作废、重新走查。
          */
-        inline constexpr std::uint8_t payload_format = 6;
+        inline constexpr std::uint8_t payload_format = 7;
 
         /** @brief 编码 CalleeMeta 公共六字段（边记录与模板实例证据共用）。 */
         inline void write_callee_meta(

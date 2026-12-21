@@ -2,7 +2,8 @@
  * @module cg.db.query.dumpkeys
  *
  * @brief 键定位与转储域：文件符号键、子符号、dump
- * 明细、按名/键定位、名字区间、caller 边行、虚派发站点与间接站点、实参目标行。
+ * 明细、按名/键定位、名字区间、caller 边行、虚派发站点与间接站点、实参目标行、
+ * 模板实例调用点投影。
  */
 export module cg.db.query.dumpkeys;
 
@@ -383,6 +384,19 @@ namespace cg::db
         return out;
     }
 
+    /**
+     * @brief 调用点实参目标列是否携带函数目标键（"function|" / "method|"
+     *        形态的 JSON 数组元素）。
+     *
+     * @internal 实参目标 JSON 只在带函数/方法键时才参与形参直配与传播装
+     *           载；同一判据供两条调用点投影查询共用，只留这一份。
+     */
+    auto arg_targets_have_function_target(const tab::CallSites& cs)
+    {
+        return cs.argTargets.like(std::string{"%\"function|%"})
+               or cs.argTargets.like(std::string{"%\"method|%"});
+    }
+
     /** @brief 全体带函数目标的调用点（形参直配数据源）。
      *
      * @internal 键语义：消费侧要回答"调用 runner 的人传了什么目标"——
@@ -394,11 +408,12 @@ namespace cg::db
     {
         const tab::CallSites                       cs{};
         std::vector<std::pair<SymId, std::string>> out;
-        auto                                       rows =
-            store.conn()(sqlpp::select(cs.calleeId, cs.argTargets)
-                             .from(cs)
-                             .where(cs.argTargets != "[]" and cs.calleeId != 0)
-                             .order_by(cs.calleeId.asc()));
+        auto                                       rows = store.conn()(
+            sqlpp::select(cs.calleeId, cs.argTargets)
+                .from(cs)
+                .where(
+                    arg_targets_have_function_target(cs) and cs.calleeId != 0)
+                .order_by(cs.calleeId.asc()));
         for (const auto& row : rows)
         {
             if (!row.calleeId.has_value())
@@ -409,6 +424,150 @@ namespace cg::db
                 static_cast<SymId>(*row.calleeId),
                 std::string{row.argTargets});
         }
+        return out;
+    }
+
+    /**
+     * @brief 带回调用者编号、被调符号与名字、被调是否声明在项目根之外、站点
+     *        文件/行/列以及实参三类锚点（直接目标键、变量槽锚点、返回槽
+     *        锚点）的调用点投影行。
+     */
+    export struct CallArgSiteRow
+    {
+        std::optional<SymId> callee_id;
+        SymId                caller_id = 0;
+        std::string          callee_name;
+        /** @brief 被调函数的声明在项目根之外（平台位发射只认界外站点）。 */
+        bool        callee_external = false;
+        FileId      file_id = 0;
+        int         line = 0;
+        int         col = 0;
+        std::string arg_targets;   // JSON 数组
+        std::string arg_vars;      // JSON 数组（槽锚点）
+        std::string arg_call_keys; // JSON 数组（返回槽描述符）
+    };
+
+    /**
+     * @brief 带站点编号与实参目标键的调用点投影行（传播装载的实参目标
+     *        输入）。
+     */
+    export struct CallArgTargetRow
+    {
+        std::int64_t site_id = 0;
+        std::string  arg_targets; // JSON 数组
+    };
+
+    /**
+     * @brief 全体实参目标列非空的调用点（只取站点编号与目标键列）。
+     *
+     * @internal 供传播装载把直接函数目标并入形参槽的类型集；只读两列且只
+     *           返回非空数组行，不改 load_call_sites_analysis 的列裁剪。
+     */
+    export auto call_arg_target_rows(GraphStore& store)
+        -> std::vector<CallArgTargetRow>
+    {
+        const tab::CallSites          cs{};
+        std::vector<CallArgTargetRow> out;
+        auto                          rows =
+            store.conn()(sqlpp::select(cs.siteId, cs.argTargets)
+                             .from(cs)
+                             .where(arg_targets_have_function_target(cs))
+                             .order_by(cs.siteId.asc()));
+        for (const auto& row : rows)
+        {
+            out.push_back(
+                {.site_id = static_cast<std::int64_t>(row.siteId),
+                 .arg_targets = std::string{row.argTargets}});
+        }
+        return out;
+    }
+
+    /**
+     * @brief 回调连接用的调用点投影：带调用者、被调符号与名字、被调是否声明
+     *        在项目根之外、站点坐标以及实参三类锚点。
+     *
+     * @internal 与 arg_target_rows 的契约分开：这里保留调用者符号编号、
+     *           被调符号的有无与名字、站点文件/行/列；不按直接目标键过滤，
+     *           因为目标键可能只存在于实参变量槽或返回槽，由连接段按调用
+     *           点现场解析。被调未解析的站点照常返回（callee_id 为空），
+     *           供平台名单按名匹配，不丢弃；平台位只给被调声明在界外
+     *           （callee_external）的站点，项目内的同名函数由被调符号走
+     *           行为归纳。
+     */
+    export auto call_arg_site_rows(GraphStore& store)
+        -> std::vector<CallArgSiteRow>
+    {
+        const tab::CallSites        cs{};
+        std::vector<CallArgSiteRow> out;
+        auto rows = store.conn()(sqlpp::select(
+                                     cs.calleeId,
+                                     cs.callerId,
+                                     cs.calleeName,
+                                     cs.calleeExternal,
+                                     cs.fileId,
+                                     cs.line,
+                                     cs.col,
+                                     cs.argTargets,
+                                     cs.argVars,
+                                     cs.argCallKeys)
+                                     .from(cs)
+                                     .order_by(
+                                         cs.calleeId.asc(),
+                                         cs.callerId.asc(),
+                                         cs.fileId.asc(),
+                                         cs.line.asc(),
+                                         cs.col.asc(),
+                                         cs.calleeKey.asc(),
+                                         cs.isVirtual.asc(),
+                                         cs.indirect.asc()));
+        for (const auto& row : rows)
+        {
+            CallArgSiteRow r;
+            if (row.calleeId.has_value())
+            {
+                r.callee_id = static_cast<SymId>(*row.calleeId);
+            }
+            r.caller_id = static_cast<SymId>(row.callerId);
+            r.callee_name = std::string{row.calleeName};
+            r.callee_external =
+                static_cast<std::int64_t>(row.calleeExternal) != 0;
+            r.file_id = static_cast<FileId>(row.fileId);
+            r.line = static_cast<int>(row.line);
+            r.col = static_cast<int>(row.col);
+            r.arg_targets = std::string{row.argTargets};
+            r.arg_vars = std::string{row.argVars};
+            r.arg_call_keys = std::string{row.argCallKeys};
+            out.push_back(std::move(r));
+        }
+        return out;
+    }
+
+    /**
+     * @brief 读取全部模板实例调用点的投影（按调用点与实例编号去重）。
+     *
+     * @return 调用者、被调主模板符号、站点文件/行/列与实例编号的投影行，
+     *         按调用点与实例编号确定序。
+     */
+    export auto template_inst_call_sites(GraphStore& store)
+        -> std::vector<TemplateInstCallSiteRow>
+    {
+        std::vector<TemplateInstCallSiteRow> out;
+        for (const TemplateSideRow& row : store.all_template_side_rows())
+        {
+            if (row.table != "inst_call")
+            {
+                continue;
+            }
+            out.push_back(
+                {.caller_id = row.src_id,
+                 .callee_id = row.dst_id,
+                 .site_file_id = row.site_file_id,
+                 .site_line = row.site_line,
+                 .site_col = row.site_col,
+                 .inst_usr = row.inst_usr});
+        }
+        std::ranges::sort(out);
+        out.erase(std::unique(out.begin(), out.end()), out.end());
         return out;
     }
 } // namespace cg::db

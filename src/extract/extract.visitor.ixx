@@ -145,10 +145,8 @@ export namespace cg::extract
                 {
                     return;
                 }
-                const std::string enum_name = cg::clang::spelling(c);
-                SymbolRec s = base_symbol(c, SymKind::Enumeration, loc, file);
-                s.name = enum_name;
-                const std::string key = push_symbol(std::move(s));
+                const std::string key = push_symbol(
+                    base_type_symbol(c, SymKind::Enumeration, loc, file));
 
                 Ctx inner = ctx;
                 inner.parent_key = key;

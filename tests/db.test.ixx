@@ -2591,6 +2591,142 @@ namespace
         &erase_symbols_cascade_forms};
 
     /**
+     * @brief 调用点的 callee_external 随行写入，并经全表读、传播装载的列裁剪
+     *        读与回调连接投影三条路径原样读回；回填解析结果不碰这一列。
+     *
+     * @internal 两条站点：一条被调声明在界外（写 1），一条省略该字段（取列
+     *           默认值 0）。
+     */
+    void call_site_callee_external_roundtrip(R& r)
+    {
+        GraphStore           store{":memory:"};
+        const cg::db::FileId fmain = store.upsert_file("e:/src/main.cpp");
+        const cg::db::SymId  caller = store.upsert_symbol(
+            {.unique_key = "function||caller|e:/src/main.cpp",
+             .kind = SymbolKind::Function,
+             .name = "caller",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = fmain,
+             .line = 1,
+             .col = 5});
+        cg::db::CallSiteWrite outside{};
+        outside.caller_id = caller;
+        outside.callee_key = "function||EnumWindows|e:/src/main.cpp";
+        outside.callee_name = "EnumWindows";
+        outside.file_id = fmain;
+        outside.line = 3;
+        outside.col = 5;
+        outside.callee_external = true;
+        store.upsert_call_site(outside);
+        cg::db::CallSiteWrite inside = outside;
+        inside.line = 4;
+        inside.callee_external = false;
+        store.upsert_call_site(inside);
+
+        const std::vector<cg::db::CallSiteRow> all =
+            cg::db::all_call_sites(store);
+        const std::vector<cg::db::CallSiteRow> loaded =
+            store.load_call_sites_analysis();
+        const std::vector<cg::db::CallArgSiteRow> args =
+            cg::db::call_arg_site_rows(store);
+        cg::test::check(
+            r,
+            all.size() == 2 && all[0].line == 3 && all[0].callee_external
+                && all[1].line == 4 && !all[1].callee_external,
+            "all_call_sites reads callee_external back and defaults it to 0");
+        cg::test::check(
+            r,
+            loaded.size() == 2 && loaded[0].line == 3
+                && loaded[0].callee_external && loaded[1].line == 4
+                && !loaded[1].callee_external,
+            "the propagation load projection carries callee_external");
+        cg::test::check(
+            r,
+            args.size() == 2 && args[0].line == 3 && args[0].callee_external
+                && args[1].line == 4 && !args[1].callee_external,
+            "the callback connection projection carries callee_external");
+
+        cg::db::CallSiteRow resolved = all[0];
+        resolved.resolved = true;
+        resolved.callee_resolved = false;
+        store.refresh_call_site(resolved);
+        const std::vector<cg::db::CallSiteRow> after =
+            cg::db::all_call_sites(store);
+        cg::test::check(
+            r,
+            after.size() == 2 && after[0].line == 3 && after[0].resolved
+                && after[0].callee_external,
+            "refresh_call_site rewrites resolution columns only and keeps "
+            "callee_external");
+    }
+
+    const cg::test::Registrar reg_call_site_callee_external{
+        "db.call_site_callee_external_roundtrip",
+        &call_site_callee_external_roundtrip};
+
+    /**
+     * @brief 同一唯一键的调用点再次写入时，callee_external 更新成这次写入的值
+     *        （后写覆盖先写，两个方向都成立），站点编号不变，值相同则原样。
+     *
+     * @internal 头文件里的站点不在重写集里时，包含它的翻译单元重新解析会让同一
+     *           站点再发射一遍；编译命令的包含路径一变，这一位就得跟着这次采集
+     *           走。这里用存储层直接写入模拟几次发射。
+     */
+    void call_site_callee_external_refreshed_on_collision(R& r)
+    {
+        GraphStore           store{":memory:"};
+        const cg::db::FileId fhdr = store.upsert_file("e:/src/calls.h");
+        const cg::db::SymId  caller = store.upsert_symbol(
+            {.unique_key = "function||install|e:/src/calls.h",
+             .kind = SymbolKind::Function,
+             .name = "install",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = fhdr,
+             .line = 1,
+             .col = 5});
+        cg::db::CallSiteWrite site{};
+        site.caller_id = caller;
+        site.callee_name = "EnumWindows";
+        site.file_id = fhdr;
+        site.line = 3;
+        site.col = 9;
+        site.callee_external = false;
+        const std::int64_t first = store.upsert_call_site(site);
+
+        site.callee_external = true;
+        const std::int64_t               second = store.upsert_call_site(site);
+        const std::int64_t               third = store.upsert_call_site(site);
+        std::vector<cg::db::CallSiteRow> rows = cg::db::all_call_sites(store);
+        const std::vector<cg::db::CallArgSiteRow> args =
+            cg::db::call_arg_site_rows(store);
+        cg::test::check(
+            r,
+            first != 0 && second == first && third == first && rows.size() == 1
+                && rows[0].id == first && rows[0].callee_external,
+            "re-emitting the same site with the flag set updates the stored "
+            "row in place and keeps its id");
+        cg::test::check(
+            r,
+            args.size() == 1 && args[0].callee_external,
+            "the callback connection projection reads the refreshed flag");
+
+        site.callee_external = false;
+        const std::int64_t fourth = store.upsert_call_site(site);
+        rows = cg::db::all_call_sites(store);
+        cg::test::check(
+            r,
+            fourth == first && rows.size() == 1 && !rows[0].callee_external,
+            "re-emitting the same site with the flag cleared writes the "
+            "cleared value back");
+    }
+
+    const cg::test::Registrar reg_call_site_callee_external_collision{
+        "db.call_site_callee_external_refreshed_on_collision",
+        &call_site_callee_external_refreshed_on_collision};
+
+    /**
      * @brief 单元探针：在存储连接上跑一条只读语句，交出第一行第一列的
      *        文本形态（整数列经库的取文本接口转成文本；没有行时为空）。
      *
@@ -3028,6 +3164,882 @@ namespace
     const cg::test::Registrar reg_contrib_entries{
         "db.contrib.entry_mapping",
         &contrib_entry_mapping};
+
+    /**
+     * @brief 回调形参证据表的按条目替换、溯源读取、按文件清除与外键级联。
+     */
+    void callback_param_evidence_store(R& r)
+    {
+        GraphStore           store{":memory:"};
+        const cg::db::FileId main_a = store.upsert_file("e:/src/a.cpp");
+        const cg::db::FileId main_b = store.upsert_file("e:/src/b.cpp");
+        const cg::db::FileId header = store.upsert_file("e:/src/cb.hpp");
+        const cg::db::SymId  owner = store.upsert_symbol(
+            {.unique_key = "function||install|e:/src/cb.hpp",
+             .kind = SymbolKind::Function,
+             .name = "install",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 8,
+             .col = 6});
+        const cg::db::SymId other = store.upsert_symbol(
+            {.unique_key = "function||bystander|e:/src/cb.hpp",
+             .kind = SymbolKind::Function,
+             .name = "bystander",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 9,
+             .col = 6});
+        cg::test::check(
+            r,
+            owner != 0 && other != 0 && main_a != 0 && main_b != 0
+                && header != 0,
+            "callback evidence seed rows exist");
+
+        const std::string_view target_key = "function||target|e:/src/t.cpp|p7";
+        const std::vector<cg::db::CallbackParamEvidenceWrite> first_rows = {
+            {.owner_id = owner,
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_stored,
+             .file_id = header,
+             .line = 10,
+             .col = 5,
+             .related_key = {},
+             .related_param = -1},
+            {.owner_id = owner,
+             .inst_usr = "inst-src-a",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = header,
+             .line = 12,
+             .col = 3,
+             .related_key = target_key,
+             .related_param = 2,
+             .related_inst_usr = "inst-dst-a"},
+            {.owner_id = owner,
+             .param_index = 1,
+             .mode = cg::db::callback_param_mode_stored,
+             .file_id = main_a,
+             .line = 15,
+             .col = 9,
+             .related_key = {},
+             .related_param = -1}};
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            first_rows);
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = owner,
+                 .param_index = 3,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 99,
+                 .col = 1,
+                 .related_key = {},
+                 .related_param = -1}});
+        // 上句验证重复替换：同一 entry 的旧三行被整体换掉。
+        store.replace_callback_param_evidence_of_entry(
+            main_b,
+            "digest-b",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = owner,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 20,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1}});
+
+        auto rows = store.all_callback_param_evidence();
+        cg::test::check(
+            r,
+            rows.size() == 2 && rows[0].owner_id == owner
+                && rows[0].param_index == 0 && rows[0].mode == 1
+                && rows[0].entry_file_id == main_b
+                && rows[0].entry_digest == "digest-b"
+                && rows[0].file_id == header && rows[0].line == 20
+                && rows[0].related_key.empty() && rows[0].related_param == -1
+                && rows[1].param_index == 3 && rows[1].entry_file_id == main_a
+                && rows[1].entry_digest == "digest-a" && rows[1].line == 99,
+            "per-entry replace keeps only each entry's current rows and "
+            "traces them back to the main file and digest");
+
+        // 再写入完整三形态，读回并按条目主文件溯源。
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            first_rows);
+        rows = store.all_callback_param_evidence();
+        bool found_related = false;
+        for (const cg::db::CallbackParamEvidenceRow& row : rows)
+        {
+            if (row.entry_file_id == main_a && row.mode == 2)
+            {
+                found_related = row.related_key == target_key
+                                && row.related_param == 2
+                                && row.inst_usr == "inst-src-a"
+                                && row.related_inst_usr == "inst-dst-a"
+                                && row.param_index == 0 && row.line == 12;
+            }
+        }
+        cg::test::check(
+            r,
+            rows.size() == 4 && found_related,
+            "forwarded rows carry the resolved target key and parameter "
+            "index while stored rows keep the empty defaults");
+
+        // 重复 PK 走 INSERT OR IGNORE：同一行写两遍不涨行数。
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                first_rows[0],
+                first_rows[0]});
+        cg::test::check(
+            r,
+            store.all_callback_param_evidence().size() == 2,
+            "duplicate evidence sites in one entry collapse on the primary "
+            "key");
+
+        // 空集替换等于删除该条目证据，别的条目保留。
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            std::span<const cg::db::CallbackParamEvidenceWrite>{});
+        rows = store.all_callback_param_evidence();
+        cg::test::check(
+            r,
+            rows.size() == 1 && rows[0].entry_file_id == main_b,
+            "an empty replacement clears only the named entry");
+
+        // 按条目与按主文件删除。
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            first_rows);
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-c",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = other,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_forwarded,
+                 .file_id = header,
+                 .line = 30,
+                 .col = 7,
+                 .related_key = {},
+                 .related_param = -1}});
+        store.erase_callback_param_evidence_of_entry(main_b, "digest-b");
+        cg::test::check(
+            r,
+            store.all_callback_param_evidence().size() == 4,
+            "erasing one entry removes only its rows");
+        store.erase_callback_param_evidence_of_file(main_a);
+        rows = store.all_callback_param_evidence();
+        cg::test::check(
+            r,
+            rows.empty(),
+            "erasing a main file's entries removes every entry row of that "
+            "main file");
+
+        // 头文件按 file_id 清除：不同主文件的条目里 file_id 指向该头的行
+        // 都必须消失，别的证据文件行保留。
+        store.replace_callback_param_evidence_of_entry(
+            main_a,
+            "digest-a",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = owner,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 10,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1}});
+        store.replace_callback_param_evidence_of_entry(
+            main_b,
+            "digest-b",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = owner,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 20,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1},
+                {.owner_id = owner,
+                 .param_index = 1,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = main_b,
+                 .line = 21,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1}});
+        store.purge_file(header);
+        rows = store.all_callback_param_evidence();
+        cg::test::check(
+            r,
+            rows.size() == 1 && rows[0].entry_file_id == main_b
+                && rows[0].file_id == main_b && rows[0].line == 21,
+            "purge_file clears evidence rows by evidence file across entries");
+
+        // 符号死亡由 owner_id 级联；文件删除由 entry/file 外键级联。
+        const std::vector<cg::db::SymId> victims{owner};
+        store.erase_symbols(victims);
+        cg::test::check(
+            r,
+            store.all_callback_param_evidence().empty(),
+            "erasing the owner symbol cascades its callback evidence");
+
+        store.replace_callback_param_evidence_of_entry(
+            main_b,
+            "digest-b",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = other,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = main_a,
+                 .line = 40,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1},
+                {.owner_id = other,
+                 .param_index = 1,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = main_b,
+                 .line = 41,
+                 .col = 5,
+                 .related_key = {},
+                 .related_param = -1}});
+        store.erase_file(main_a);
+        rows = store.all_callback_param_evidence();
+        cg::test::check(
+            r,
+            rows.size() == 1 && rows[0].file_id == main_b && rows[0].line == 41,
+            "deleting an evidence file row cascades rows pointing at it");
+        store.erase_file(main_b);
+        cg::test::check(
+            r,
+            store.all_callback_param_evidence().empty(),
+            "deleting the entry main file cascades the entry's evidence");
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence{
+        "db.callback_param_evidence_store",
+        &callback_param_evidence_store};
+
+    /**
+     * @brief 回调形参证据表的实例列往返、扩展主键并存、跨条目保留与按
+     *        条目替换、按证据文件清除。
+     */
+    void callback_param_evidence_instance_columns(R& r)
+    {
+        // 新主键含来源实例及转交目标三元组：同一站点不同实例、同一实例
+        // 不同目标各占一行，写入与读回保留实例字段。
+        GraphStore           inst_store{":memory:"};
+        const cg::db::FileId main_c = inst_store.upsert_file("e:/src/c.cpp");
+        const cg::db::FileId main_d = inst_store.upsert_file("e:/src/d.cpp");
+        const cg::db::FileId inst_header =
+            inst_store.upsert_file("e:/src/inst_cb.hpp");
+        const cg::db::SymId inst_owner = inst_store.upsert_symbol(
+            {.unique_key = "function||relay|e:/src/inst_cb.hpp",
+             .kind = SymbolKind::Function,
+             .name = "relay",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = inst_header,
+             .line = 4,
+             .col = 6});
+        const std::vector<cg::db::CallbackParamEvidenceWrite> inst_rows = {
+            {.owner_id = inst_owner,
+             .inst_usr = "inst-a",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = inst_header,
+             .line = 10,
+             .col = 5,
+             .related_key = {},
+             .related_param = -1,
+             .related_inst_usr = {}},
+            {.owner_id = inst_owner,
+             .inst_usr = "inst-b",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = inst_header,
+             .line = 10,
+             .col = 5,
+             .related_key = {},
+             .related_param = -1,
+             .related_inst_usr = {}},
+            {.owner_id = inst_owner,
+             .inst_usr = "inst-a",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = inst_header,
+             .line = 10,
+             .col = 5,
+             .related_key = "function||target|e:/src/t.cpp|p1",
+             .related_param = 1,
+             .related_inst_usr = "target-inst-a"},
+            {.owner_id = inst_owner,
+             .inst_usr = "inst-a",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = inst_header,
+             .line = 10,
+             .col = 5,
+             .related_key = "function||target|e:/src/t.cpp|p1",
+             .related_param = 1,
+             .related_inst_usr = "target-inst-b"},
+            {.owner_id = inst_owner,
+             .inst_usr = "inst-a",
+             .param_index = 0,
+             .mode = cg::db::callback_param_mode_forwarded,
+             .file_id = inst_header,
+             .line = 10,
+             .col = 5,
+             .related_key = {},
+             .related_param = -1,
+             .related_inst_usr = {}}};
+        inst_store.replace_callback_param_evidence_of_entry(
+            main_c,
+            "digest-c",
+            inst_rows);
+        auto inst_read = inst_store.all_callback_param_evidence();
+        bool coexist_a_plain = false;
+        bool coexist_b_plain = false;
+        bool coexist_target_a = false;
+        bool coexist_target_b = false;
+        for (const cg::db::CallbackParamEvidenceRow& row : inst_read)
+        {
+            coexist_a_plain =
+                coexist_a_plain
+                || (row.owner_id == inst_owner && row.inst_usr == "inst-a"
+                    && row.related_key.empty() && row.related_param == -1
+                    && row.related_inst_usr.empty());
+            coexist_b_plain =
+                coexist_b_plain
+                || (row.owner_id == inst_owner && row.inst_usr == "inst-b"
+                    && row.related_key.empty() && row.related_param == -1
+                    && row.related_inst_usr.empty());
+            coexist_target_a =
+                coexist_target_a
+                || (row.owner_id == inst_owner && row.inst_usr == "inst-a"
+                    && row.related_key == "function||target|e:/src/t.cpp|p1"
+                    && row.related_param == 1
+                    && row.related_inst_usr == "target-inst-a");
+            coexist_target_b =
+                coexist_target_b
+                || (row.owner_id == inst_owner && row.inst_usr == "inst-a"
+                    && row.related_key == "function||target|e:/src/t.cpp|p1"
+                    && row.related_param == 1
+                    && row.related_inst_usr == "target-inst-b");
+        }
+        cg::test::check(
+            r,
+            inst_read.size() == 4 && coexist_a_plain && coexist_b_plain
+                && coexist_target_a && coexist_target_b,
+            "instance and target instance columns round-trip while the "
+            "extended primary key keeps same-site observations apart and "
+            "collapses exact duplicates");
+
+        // 同一观测出现在另一个条目下时各占一行，读回仍按条目溯源。
+        inst_store.replace_callback_param_evidence_of_entry(
+            main_d,
+            "digest-d",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{inst_rows[0]});
+        inst_read = inst_store.all_callback_param_evidence();
+        bool entry_c_row = false;
+        bool entry_d_row = false;
+        for (const cg::db::CallbackParamEvidenceRow& row : inst_read)
+        {
+            entry_c_row = entry_c_row
+                          || (row.entry_file_id == main_c
+                              && row.entry_digest == "digest-c"
+                              && row.inst_usr == "inst-a");
+            entry_d_row = entry_d_row
+                          || (row.entry_file_id == main_d
+                              && row.entry_digest == "digest-d"
+                              && row.inst_usr == "inst-a");
+        }
+        cg::test::check(
+            r,
+            inst_read.size() == 5 && entry_c_row && entry_d_row,
+            "entries of different main files keep their own instance rows");
+
+        // 按条目替换只换该条目：main_c 的新实例行到位，main_d 的行不动。
+        inst_store.replace_callback_param_evidence_of_entry(
+            main_c,
+            "digest-c",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = inst_owner,
+                 .inst_usr = "inst-replaced",
+                 .param_index = 2,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = inst_header,
+                 .line = 30,
+                 .col = 7,
+                 .related_key = {},
+                 .related_param = -1,
+                 .related_inst_usr = {}}});
+        inst_read = inst_store.all_callback_param_evidence();
+        bool replaced_row = false;
+        bool kept_d_row = false;
+        for (const cg::db::CallbackParamEvidenceRow& row : inst_read)
+        {
+            replaced_row =
+                replaced_row
+                || (row.entry_file_id == main_c
+                    && row.inst_usr == "inst-replaced" && row.param_index == 2
+                    && row.mode == cg::db::callback_param_mode_stored
+                    && row.line == 30 && row.col == 7);
+            kept_d_row = kept_d_row
+                         || (row.entry_file_id == main_d
+                             && row.inst_usr == "inst-a" && row.line == 10);
+        }
+        cg::test::check(
+            r,
+            inst_read.size() == 2 && replaced_row && kept_d_row,
+            "per-entry replacement with instance fields keeps the other "
+            "entry's rows intact");
+
+        // 按证据文件清除（purge_file）删掉两个条目指向该头的实例行。
+        inst_store.replace_callback_param_evidence_of_entry(
+            main_c,
+            "digest-c",
+            inst_rows);
+        cg::test::check(
+            r,
+            inst_store.all_callback_param_evidence().size() == 5,
+            "restoring instance rows brings the two-entry set back");
+        inst_store.purge_file(inst_header);
+        cg::test::check(
+            r,
+            inst_store.all_callback_param_evidence().empty(),
+            "purge_file clears instance evidence rows by evidence file across "
+            "entries");
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence_instances{
+        "db.callback_param_evidence_instance_columns",
+        &callback_param_evidence_instance_columns};
+
+    /** @brief 读回的交付事实行与写载荷逐字段相等（实例编号按文本比）。 */
+    [[nodiscard]]
+    auto handoff_row_matches(
+        const cg::db::CallbackHandoffRow&   row,
+        const cg::db::CallbackHandoffWrite& write) -> bool
+    {
+        return row.src_id == write.src_id && row.dst_id == write.dst_id
+               && row.site_file_id == write.site_file_id
+               && row.site_line == write.site_line
+               && row.site_col == write.site_col
+               && row.callee_id == write.callee_id
+               && row.param_index == write.param_index
+               && row.inst_usr == write.inst_usr
+               && row.source_bits == write.source_bits;
+    }
+
+    /** @brief 一组读回的交付事实行与写载荷逐行相等（行数与顺序都一致）。 */
+    [[nodiscard]]
+    auto handoff_rows_match(
+        const std::vector<cg::db::CallbackHandoffRow>&   rows,
+        const std::vector<cg::db::CallbackHandoffWrite>& writes) -> bool
+    {
+        if (rows.size() != writes.size())
+        {
+            return false;
+        }
+        for (std::size_t i = 0; i < rows.size(); ++i)
+        {
+            if (!handoff_row_matches(rows[i], writes[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @brief 交付事实探针的种子：文件、四个符号与三个事实行。 */
+    struct HandoffSeed
+    {
+        cg::db::FileId                            main_a = 0;
+        cg::db::FileId                            main_b = 0;
+        cg::db::FileId                            site = 0;
+        cg::db::SymId                             supplier = 0;
+        cg::db::SymId                             target = 0;
+        cg::db::SymId                             callee = 0;
+        cg::db::SymId                             other_supplier = 0;
+        std::vector<cg::db::CallbackHandoffWrite> facts;
+    };
+
+    /**
+     * @brief
+     * 在一个新库上建交付事实探针：符号放在头文件里，事实的站点文件另有一个；
+     *        被调方第 0 位有通用存储、实例 a 转交（条目 a）与实例 b 转交（条目
+     *        b），第 1 位另有一条通用存储（条目
+     * b）；三个事实行是同一行两个调用点 列号（通用主体与实例
+     * a）加另一行只有通用主体交到第 1 位。
+     */
+    [[nodiscard]]
+    auto seed_handoff_facts(GraphStore& store) -> HandoffSeed
+    {
+        HandoffSeed          seed;
+        const cg::db::FileId header = store.upsert_file("e:/src/handoff.hpp");
+        seed.main_a = store.upsert_file("e:/src/ha.cpp");
+        seed.main_b = store.upsert_file("e:/src/hb.cpp");
+        seed.site = store.upsert_file("e:/src/handoff.cpp");
+        seed.supplier = store.upsert_symbol(
+            {.unique_key = "function||supplier|e:/src/handoff.hpp",
+             .kind = SymbolKind::Function,
+             .name = "supplier",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 1,
+             .col = 1});
+        seed.target = store.upsert_symbol(
+            {.unique_key = "function||target|e:/src/handoff.hpp",
+             .kind = SymbolKind::Function,
+             .name = "target",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 2,
+             .col = 1});
+        seed.callee = store.upsert_symbol(
+            {.unique_key = "function||callee|e:/src/handoff.hpp",
+             .kind = SymbolKind::Function,
+             .name = "callee",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 3,
+             .col = 1});
+        seed.other_supplier = store.upsert_symbol(
+            {.unique_key = "function||other_supplier|e:/src/handoff.hpp",
+             .kind = SymbolKind::Function,
+             .name = "other_supplier",
+             .ns = "",
+             .sig_hash = std::nullopt,
+             .file_id = header,
+             .line = 4,
+             .col = 1});
+        store.replace_callback_param_evidence_of_entry(
+            seed.main_a,
+            "digest-a",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = seed.callee,
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 10,
+                 .col = 1},
+                {.owner_id = seed.callee,
+                 .inst_usr = "inst-a",
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_forwarded,
+                 .file_id = header,
+                 .line = 11,
+                 .col = 1}});
+        store.replace_callback_param_evidence_of_entry(
+            seed.main_b,
+            "digest-b",
+            std::vector<cg::db::CallbackParamEvidenceWrite>{
+                {.owner_id = seed.callee,
+                 .inst_usr = "inst-b",
+                 .param_index = 0,
+                 .mode = cg::db::callback_param_mode_forwarded,
+                 .file_id = header,
+                 .line = 12,
+                 .col = 1},
+                {.owner_id = seed.callee,
+                 .param_index = 1,
+                 .mode = cg::db::callback_param_mode_stored,
+                 .file_id = header,
+                 .line = 13,
+                 .col = 1}});
+        seed.facts = {
+            {.src_id = seed.supplier,
+             .dst_id = seed.target,
+             .site_file_id = seed.site,
+             .site_line = 30,
+             .site_col = 5,
+             .callee_id = seed.callee,
+             .param_index = 0,
+             .inst_usr = {},
+             .source_bits = cg::db::edge_attrs::callback_source_called
+                            | cg::db::edge_attrs::callback_source_stored},
+            {.src_id = seed.supplier,
+             .dst_id = seed.target,
+             .site_file_id = seed.site,
+             .site_line = 30,
+             .site_col = 9,
+             .callee_id = seed.callee,
+             .param_index = 0,
+             .inst_usr = "inst-a",
+             .source_bits = cg::db::edge_attrs::callback_source_forwarded},
+            {.src_id = seed.other_supplier,
+             .dst_id = seed.target,
+             .site_file_id = seed.site,
+             .site_line = 40,
+             .site_col = 3,
+             .callee_id = seed.callee,
+             .param_index = 1,
+             .inst_usr = {},
+             .source_bits = cg::db::edge_attrs::callback_source_stored}};
+        return seed;
+    }
+
+    /**
+     * @brief 回调交付事实表的整表替换、按主键序读回、按自然键溯源（只有主体相同
+     *        且来源位对得上的证据行被带出）、条目过滤、站点文件按文件重写时随
+     *        purge_file 清除，以及符号死亡与文件清扫时随外键消失。
+     */
+    void callback_handoff_sites_store(R& r)
+    {
+        const int stored_mode = cg::db::callback_param_mode_stored;
+        const int forwarded_mode = cg::db::callback_param_mode_forwarded;
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            const auto&       facts = seed.facts;
+            cg::test::check(
+                r,
+                seed.supplier != 0 && seed.target != 0 && seed.callee != 0
+                    && seed.other_supplier != 0 && seed.site != 0,
+                "callback handoff seed rows exist");
+
+            // 整表替换后按主键序读回；再替换只留新行；空集等价于清空。
+            store.replace_callback_handoff_sites(facts);
+            std::vector<cg::db::CallbackHandoffRow> rows =
+                store.all_callback_handoff_sites();
+            cg::test::check(
+                r,
+                handoff_rows_match(rows, facts),
+                "handoff facts round-trip in primary key order after a "
+                "whole-table replacement");
+            store.replace_callback_handoff_sites(
+                std::vector<cg::db::CallbackHandoffWrite>{facts[2]});
+            rows = store.all_callback_handoff_sites();
+            cg::test::check(
+                r,
+                rows.size() == 1 && handoff_row_matches(rows.front(), facts[2]),
+                "a whole-table replacement drops every earlier fact row");
+            store.replace_callback_handoff_sites(
+                std::span<const cg::db::CallbackHandoffWrite>{});
+            cg::test::check(
+                r,
+                store.all_callback_handoff_sites().empty(),
+                "an empty replacement clears the handoff fact table");
+            store.replace_callback_handoff_sites(facts);
+            cg::test::check(
+                r,
+                handoff_rows_match(store.all_callback_handoff_sites(), facts),
+                "restoring the facts brings the same rows back");
+
+            // 溯源按主体对主体：通用事实行只带出通用证据，实例 a 的事实行只带出
+            // 实例 a 的证据；实例 b 的证据与第 1 位的证据都不出现。
+            std::vector<cg::db::CallbackParamEvidenceRow> evidence =
+                store.callback_handoff_evidence(
+                    seed.supplier,
+                    seed.target,
+                    seed.site,
+                    30);
+            bool saw_generic_stored = false;
+            bool saw_inst_a = false;
+            bool only_matching = true;
+            for (const cg::db::CallbackParamEvidenceRow& row : evidence)
+            {
+                saw_generic_stored =
+                    saw_generic_stored
+                    || (row.inst_usr.empty() && row.param_index == 0
+                        && row.mode == stored_mode
+                        && row.entry_file_id == seed.main_a
+                        && row.entry_digest == "digest-a");
+                saw_inst_a =
+                    saw_inst_a
+                    || (row.inst_usr == "inst-a" && row.param_index == 0
+                        && row.mode == forwarded_mode
+                        && row.entry_file_id == seed.main_a);
+                only_matching =
+                    only_matching && row.param_index == 0
+                    && (row.inst_usr.empty() || row.inst_usr == "inst-a");
+            }
+            cg::test::check(
+                r,
+                evidence.size() == 2 && saw_generic_stored && saw_inst_a
+                    && only_matching,
+                "handoff evidence joins by subject: generic facts bring out "
+                "only generic evidence and instance facts only that "
+                "instance's evidence");
+            evidence = store.callback_handoff_evidence(
+                seed.other_supplier,
+                seed.target,
+                seed.site,
+                40);
+            cg::test::check(
+                r,
+                evidence.size() == 1 && evidence.front().inst_usr.empty()
+                    && evidence.front().param_index == 1
+                    && evidence.front().mode == stored_mode
+                    && evidence.front().entry_file_id == seed.main_b
+                    && evidence.front().entry_digest == "digest-b",
+                "a handoff on another parameter position brings out that "
+                "position's evidence from its own contributing entry");
+            cg::test::check(
+                r,
+                store.callback_handoff_evidence(
+                         seed.supplier,
+                         seed.target,
+                         seed.site,
+                         99)
+                        .empty()
+                    && store
+                           .callback_handoff_evidence(
+                               seed.target,
+                               seed.supplier,
+                               seed.site,
+                               30)
+                           .empty(),
+                "an edge key without handoff facts has no evidence");
+
+            // 查询层的条目过滤：按主文件或命令摘要只留该条目的证据行，存表不变。
+            cg::test::check(
+                r,
+                store.callback_handoff_evidence(
+                         seed.supplier,
+                         seed.target,
+                         seed.site,
+                         30,
+                         seed.main_a)
+                            .size()
+                        == 2
+                    && store.callback_handoff_evidence(
+                                seed.supplier,
+                                seed.target,
+                                seed.site,
+                                30,
+                                0,
+                                "digest-a")
+                               .size()
+                           == 2
+                    && store
+                           .callback_handoff_evidence(
+                               seed.supplier,
+                               seed.target,
+                               seed.site,
+                               30,
+                               seed.main_b)
+                           .empty()
+                    && store
+                           .callback_handoff_evidence(
+                               seed.supplier,
+                               seed.target,
+                               seed.site,
+                               30,
+                               0,
+                               "digest-b")
+                           .empty()
+                    && handoff_rows_match(
+                        store.all_callback_handoff_sites(),
+                        facts),
+                "query-layer entry file and digest filters select "
+                "contributing entries without changing stored rows");
+
+            // 来源位对不上就不带出：通用事实行只剩被调用位时，通用存储证据不出现。
+            std::vector<cg::db::CallbackHandoffWrite> called_only = facts;
+            called_only[0].source_bits =
+                cg::db::edge_attrs::callback_source_called;
+            store.replace_callback_handoff_sites(called_only);
+            evidence = store.callback_handoff_evidence(
+                seed.supplier,
+                seed.target,
+                seed.site,
+                30);
+            cg::test::check(
+                r,
+                evidence.size() == 1 && evidence.front().inst_usr == "inst-a",
+                "evidence is kept only when the fact's source bits contain "
+                "the bit of the evidence mode");
+        }
+        // 站点文件按文件重写：purge_file 清掉该站点文件上的交付事实（与回调
+        // 注册边按站点文件清除同款），别的站点文件上的事实行保留。
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            std::vector<cg::db::CallbackHandoffWrite> facts = seed.facts;
+            facts.back().site_file_id = seed.main_a;
+            store.replace_callback_handoff_sites(facts);
+            store.purge_file(seed.site);
+            const std::vector<cg::db::CallbackHandoffRow> rows =
+                store.all_callback_handoff_sites();
+            cg::test::check(
+                r,
+                rows.size() == 1 && rows.front().site_file_id == seed.main_a
+                    && rows.front().src_id == seed.other_supplier,
+                "purge_file clears handoff facts by site file and keeps the "
+                "facts of other site files");
+        }
+        // 外键级联：交付者死亡只删它自己的事实行；接收方、目标各死一次与站点
+        // 文件清扫一次都让事实行全部消失（每种外键各用一个新库）。
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            store.replace_callback_handoff_sites(seed.facts);
+            store.erase_symbols(
+                std::vector<cg::db::SymId>{seed.other_supplier});
+            const std::vector<cg::db::CallbackHandoffRow> rows =
+                store.all_callback_handoff_sites();
+            cg::test::check(
+                r,
+                rows.size() == 2 && rows.front().src_id == seed.supplier
+                    && rows.back().src_id == seed.supplier,
+                "the supplier symbol's death cascades its own handoff facts "
+                "only");
+        }
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            store.replace_callback_handoff_sites(seed.facts);
+            store.erase_symbols(std::vector<cg::db::SymId>{seed.callee});
+            cg::test::check(
+                r,
+                store.all_callback_handoff_sites().empty(),
+                "the callee symbol's death cascades the handoff facts");
+        }
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            store.replace_callback_handoff_sites(seed.facts);
+            store.erase_symbols(std::vector<cg::db::SymId>{seed.target});
+            cg::test::check(
+                r,
+                store.all_callback_handoff_sites().empty(),
+                "the target symbol's death cascades the handoff facts");
+        }
+        {
+            GraphStore        store{":memory:"};
+            const HandoffSeed seed = seed_handoff_facts(store);
+            store.replace_callback_handoff_sites(seed.facts);
+            store.erase_file(seed.site);
+            cg::test::check(
+                r,
+                store.all_callback_handoff_sites().empty(),
+                "sweeping the site file cascades the handoff facts");
+        }
+    }
+
+    const cg::test::Registrar reg_callback_handoff_sites{
+        "db.callback_handoff_sites_store",
+        &callback_handoff_sites_store};
 
 } // namespace
 

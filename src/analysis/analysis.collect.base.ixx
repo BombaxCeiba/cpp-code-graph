@@ -228,18 +228,91 @@ export namespace cg::analysis
             static auto referenced_callable(const CXCursor& call) -> CXCursor;
 
             /**
-             * @brief 被调子式是否为未实例化模板里的依赖成员或依赖限定名引用。
+             * @brief 两个声明游标是否落在同一源码坐标（文件、行、列全同）。
+             *
+             * @internal 模板实例化体的定义位置折回主模板定义的源码坐标，
+             *           显式特化的定义有独立位置；两声明不可能共享坐标，
+             *           以此区分实例化折回与独立特化定义。
+             */
+            [[nodiscard]]
+            static auto same_decl_location(
+                const CXCursor& lhs,
+                const CXCursor& rhs) -> bool
+            {
+                const cg::clang::SourceLocation a = cg::clang::location(lhs);
+                const cg::clang::SourceLocation b = cg::clang::location(rhs);
+                return !a.file.empty() && !b.file.empty() && a.file == b.file
+                       && a.line == b.line && a.column == b.column;
+            }
+
+            /**
+             * @brief 被调解析的取键基底：ref 折回主模板时优先换用特化本体
+             *        自己的定义；特化没有自身定义时返回空游标。
+             *
+             * @internal 显式特化（template<> 写法）的定义是独立源码声明，
+             *           主模板下没有它，折回主模板会把键算丢；特化本体没有
+             *           自身定义时返回空游标，由调用方按解析不到目标处理，
+             *           不回落到主模板。实例化体的定义位置折回主模板定义
+             *           坐标，位置相同维持折回结果；ref 不是特化游标时原样
+             *           返回折回结果。
+             */
+            [[nodiscard]]
+            static auto specialization_own_definition(
+                const CXCursor& ref,
+                const CXCursor& prim,
+                const CXCursor& folded) -> CXCursor
+            {
+                if (cg::clang::is_null(prim)
+                    || cg::clang::equal_cursors(prim, ref))
+                {
+                    return folded;
+                }
+                const CXCursor own = cg::clang::definition_of(ref);
+                if (cg::clang::is_null(own) || is_invalid_cursor(own))
+                {
+                    return {};
+                }
+                const CXCursor pattern_def = cg::clang::definition_of(prim);
+                return same_decl_location(
+                           own,
+                           (cg::clang::is_null(pattern_def)
+                            || is_invalid_cursor(pattern_def))
+                               ? folded
+                               : pattern_def)
+                           ? folded
+                           : own;
+            }
+
+            /**
+             * @brief 被调子式是否为未实例化模板里的依赖成员、依赖限定名引用，
+             *        或名字引用指向重载集。
              *
              * @internal 仅在调用表达式自身 referenced 为空时使用：
              *           DependentScopeDeclRefExpr（如 T::speak()）与依赖基类上
              *           的 CXXDependentScopeMemberExpr（如 this->speak()）暴露
              *           为 DeclRefExpr 或 MemberRefExpr 且规范类型形状为
-             *           Dependent；它们并非间接调用，真实目标在实例体走查时按
-             *           静态边或虚调用点处理。函数指针、成员指针、模板可调用
-             *           形参、解引用与下标表达式等真实间接调用均不命中本判据。
+             *           Dependent；未实例化模板体里的重载集被调（ADL 同名多
+             *           实例形态）的名字引用 referenced 是重载集声明，两类都
+             *           并非间接调用，真实目标在实例体走查时按静态边或虚调用
+             *           点处理。函数指针、成员指针、模板可调用形参、解引用与
+             *           下标表达式等真实间接调用均不命中本判据。
              */
             [[nodiscard]]
             static auto is_dependent_callee_ref(const CXCursor& call) -> bool;
+
+            /**
+             * @brief 类型拼写是否为 lambda 闭包类型的形状。
+             *
+             * @internal 闭包类型名拼写不出，引擎以 "(lambda at 文件:行:列)"
+             *           形状暴露；该形状是唯一判据，可调用槽载体识别与构造
+             *           绑定层识别共用这一份判断，不各写各的前缀比较。
+             */
+            [[nodiscard]]
+            static auto is_lambda_closure_type(std::string_view spelling)
+                -> bool
+            {
+                return spelling.starts_with("(lambda at ");
+            }
 
             /**
              * @brief 类型线索发射的公共骨架（位置三件套 + Declared/Low
@@ -485,9 +558,22 @@ export namespace cg::analysis
             }
             const CXCursor     callee = unwrap_expr(first);
             const CXCursorKind k = cg::clang::kind(callee);
+            if (k == CXCursor_OverloadedDeclRef)
+            {
+                return true;
+            }
             if (k != CXCursor_DeclRefExpr && k != CXCursor_MemberRefExpr)
             {
                 return false;
+            }
+            // 未实例化模板体里的重载集被调（ADL 同名多实例形态：CallExpr
+            // 的 referenced 为空，名字引用的 referenced 是重载集声明），
+            // 名字引用的规范类型不是依赖类型，按引用目标形状补判——这类
+            // 调用的真实目标只能等实例体再定，先按依赖被调拦下。
+            if (cg::clang::kind(cg::clang::referenced(callee))
+                == CXCursor_OverloadedDeclRef)
+            {
+                return true;
             }
             return cg::clang::canonical_type_class(callee)
                    == cg::clang::TypeClass::Dependent;

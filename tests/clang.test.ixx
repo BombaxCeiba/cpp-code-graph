@@ -3018,10 +3018,22 @@ namespace
         cg::test::check(r, typedefed != nullptr, "typedef BaseWidget found");
         if (typedefed != nullptr)
         {
+            // 别名的目标按声明取身份：typedef WidgetBase BaseWidget 问到
+            // 的声明就是 class WidgetBase 本身（类声明游标、拼写相同）；
+            // 不是别名声明的游标上底层类型无效，返回空游标。
+            const CXCursor target = cc::alias_target_declaration(*typedefed);
             cg::test::check(
                 r,
-                cc::underlying_type_spelling(*typedefed) == "WidgetBase",
-                "typedef underlying type spelling");
+                !cc::is_null(target) && cc::kind(target) == CXCursor_ClassDecl
+                    && cc::spelling(target) == "WidgetBase",
+                "alias target declaration is the underlying class decl");
+            if (widget != nullptr)
+            {
+                cg::test::check(
+                    r,
+                    cc::is_null(cc::alias_target_declaration(*widget)),
+                    "alias target declaration of a non-alias cursor is null");
+            }
         }
 
         // 非函数光标的 clang_getNumArgTypes 返回 -1：

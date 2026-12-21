@@ -208,6 +208,89 @@ export namespace cg::analysis
             }
 
             /**
+             * @brief 类型拼写是否是可调用槽载体（顶层标准函数包装、函数
+             *        指针形态或 lambda 闭包类型）。
+             *
+             * @internal 只认顶层形态：模板尖括号深度之外的指针声明符、
+             *           顶层类模板主名为标准函数包装，以及
+             *           "(lambda at …)" 形状的闭包类型（闭包经拷贝/移动
+             *           构造或恒等包装落入函数包装路径时靠此形状放行）；
+             *           容器等外层模板不命中。
+             */
+            [[nodiscard]]
+            static auto callable_type_spelling(std::string_view spelling)
+                -> bool;
+
+            /** @brief 游标表达式/声明的类型是否为可调用槽载体。 */
+            [[nodiscard]]
+            static auto is_callable_type(const CXCursor& c) -> bool;
+
+            /**
+             * @brief 赋值类操作 RHS 的传播值三件套。
+             *
+             * @internal target_key 是直接函数目标键；为空时 related_var
+             *           是按目标槽域编码的槽引用，related_key 是返回槽描述
+             *           符，三者至少一项非空才有传播价值。
+             */
+            struct FlowValue
+            {
+                std::string target_key;
+                std::string related_var;
+                std::string related_key;
+
+                [[nodiscard]]
+                auto empty() const -> bool
+                {
+                    return target_key.empty() && related_var.empty()
+                           && related_key.empty();
+                }
+
+                /**
+                 * @brief 传播值落到类型线索：目标键非空进 type_keys，否则
+                 *        写槽引用与返回槽描述符（赋值类发射共用同一分支）。
+                 */
+                void apply_to(TypeHintRec& hint) const
+                {
+                    if (!target_key.empty())
+                    {
+                        hint.type_keys = {target_key};
+                    }
+                    else
+                    {
+                        hint.related_var = related_var;
+                        hint.related_key = related_key;
+                    }
+                }
+            };
+
+            /**
+             * @brief 计算赋值/初始化/返回表达式的传播值三件套。
+             *
+             * @internal 直接函数目标键优先；无目标时取归一表达式的槽引用
+             *           （按目标槽域编码）与返回槽描述符。
+             */
+            [[nodiscard]]
+            auto flow_value_of(
+                const CXCursor&  raw,
+                std::string_view dest_owner,
+                std::string_view fn_key) -> FlowValue;
+
+            /** @brief 赋值/operator= LHS 的目标槽。 */
+            struct FlowDestination
+            {
+                std::string owner_key;
+                std::string var_name;
+                bool        is_field = false;
+                bool        is_elem = false;
+            };
+
+            /** @brief 解析赋值 LHS 的目标槽（字段、局部、全局、容器元素）。 */
+            [[nodiscard]]
+            auto flow_destination_of(
+                const CXCursor&  lhs,
+                std::string_view fn_key) -> FlowDestination;
+
+            /**
              * @brief 指针式壳构造穿透的 pointee 实参；不适格为空游标。
              *
              * @internal 单一判据（is_pointer_shell_class）+ 构造恰一个 T* 形参
@@ -302,21 +385,6 @@ export namespace cg::analysis
                 }
                 return is_pointer_shell_cached(pattern);
             }
-
-            /**
-             * @brief operator= 调用形态的函数目标写入（件一）。
-             *
-             * @internal `h.on_key_empty = &f` 在 std::function 字段上是
-             * operator= 调用（非裸 BinaryOperator 赋值），此前被
-             * is_operator_invocation 拦截面整体丢弃（def 侧缺口）。此处补
-             * def：被写对象（首子，剥壳）经 field_target_of 提取字段域，值
-             * （最后一个非类型子，剥壳）经 function_target_key 提取函数目标
-             * （取址/裸名/lambda 同判），落库形态与裸字段赋值（assignment()
-             * 的 FieldFlow）逐字段一致。拷贝语义（dst=src 的槽继承）不在此
-             * （container_copy_assign 处理）；RHS 非函数目标（对象拷贝等）
-             * 不发——宁漏勿猜。
-             */
-            void operator_assign_fn_target(const CXCursor& c, const Ctx& ctx);
 
             /**
              * @brief
@@ -722,6 +790,231 @@ export namespace cg::analysis
             return std::nullopt;
         }
 
+        auto WalkerTypes::callable_type_spelling(std::string_view spelling)
+            -> bool
+        {
+            while (!spelling.empty() && spelling.front() == ' ')
+            {
+                spelling.remove_prefix(1);
+            }
+            if (spelling.starts_with("const "))
+            {
+                spelling.remove_prefix(6);
+            }
+            while (!spelling.empty()
+                   && (spelling.back() == ' ' || spelling.back() == '&'))
+            {
+                spelling.remove_suffix(1);
+            }
+            if (spelling.empty())
+            {
+                return false;
+            }
+            // lambda 闭包类型（拼写形如 "(lambda at 文件:行:列)"）按可调用
+            // 槽处理：闭包类型名拼写不出，经拷贝/移动构造或恒等包装落入
+            // 函数包装与容器的路径靠此形状放行，槽证据才能继续下探到源
+            // 变量。
+            if (is_lambda_closure_type(spelling))
+            {
+                return true;
+            }
+            if (spelling.back() == '>')
+            {
+                const std::size_t lt = spelling.find('<');
+                std::string_view  name = lt == std::string_view::npos
+                                             ? std::string_view{}
+                                             : spelling.substr(0, lt);
+                while (!name.empty() && name.back() == ' ')
+                {
+                    name.remove_suffix(1);
+                }
+                const std::size_t      sep = name.rfind("::");
+                const std::string_view leaf =
+                    sep == std::string_view::npos ? name : name.substr(sep + 2);
+                if (lt != std::string_view::npos && leaf == "function"
+                    && (sep == std::string_view::npos
+                        || name.substr(0, sep) == "std"
+                        || name.substr(0, sep).starts_with("std::")))
+                {
+                    return true;
+                }
+            }
+            int depth = 0;
+            for (std::size_t i = 0; i < spelling.size(); ++i)
+            {
+                if (spelling[i] == '<')
+                {
+                    ++depth;
+                    continue;
+                }
+                if (spelling[i] == '>' && depth > 0)
+                {
+                    --depth;
+                    continue;
+                }
+                if (depth != 0 || spelling[i] != '(')
+                {
+                    continue;
+                }
+                const std::size_t close = spelling.find(')', i + 1);
+                if (close == std::string_view::npos)
+                {
+                    return false;
+                }
+                const std::string_view inner =
+                    spelling.substr(i + 1, close - i - 1);
+                const std::size_t after =
+                    spelling.find_first_not_of(' ', close + 1);
+                if ((inner.find('*') != std::string_view::npos
+                     || inner.find('&') != std::string_view::npos)
+                    && after != std::string_view::npos
+                    && spelling[after] == '(')
+                {
+                    return true;
+                }
+                i = close;
+            }
+            return false;
+        }
+
+        auto WalkerTypes::is_callable_type(const CXCursor& c) -> bool
+        {
+            if (cg::clang::canonical_type_class(c)
+                == cg::clang::TypeClass::MemberPointer)
+            {
+                return false;
+            }
+            const std::string canonical = cg::clang::canonical_type_spelling(c);
+            return callable_type_spelling(
+                       canonical.empty() ? cg::clang::type_spelling(c)
+                                         : canonical)
+                   || (!canonical.empty()
+                       && callable_type_spelling(cg::clang::type_spelling(c)));
+        }
+
+        auto WalkerTypes::flow_value_of(
+            const CXCursor&  raw,
+            std::string_view dest_owner,
+            std::string_view fn_key) -> FlowValue
+        {
+            FlowValue value;
+            value.target_key = function_target_key(raw);
+            if (!value.target_key.empty())
+            {
+                return value;
+            }
+            const CXCursor core =
+                peel_transparent_wrappers(raw, true, false, 6);
+            if (cg::clang::is_null(core) || is_invalid_cursor(core))
+            {
+                return value;
+            }
+            const std::string rel = ref_var_name(core);
+            if (!rel.empty())
+            {
+                if (rel.find('|') != std::string::npos
+                    || rel.find(':') != std::string::npos)
+                {
+                    value.related_var = rel;
+                }
+                else if (
+                    cg::clang::kind(core) == CXCursor_DeclRefExpr
+                    && !resolve_slot_owner(core).empty())
+                {
+                    value.related_var =
+                        encode_global_slot(resolve_slot_owner(core), rel);
+                }
+                else if (
+                    !fn_key.empty() && !dest_owner.empty()
+                    && dest_owner != fn_key)
+                {
+                    value.related_var = encode_fn_var_slot(fn_key, rel);
+                }
+                else
+                {
+                    value.related_var = rel;
+                }
+            }
+            if (value.related_var.empty())
+            {
+                value.related_key = call_result_key(core);
+            }
+            return value;
+        }
+
+        auto WalkerTypes::flow_destination_of(
+            const CXCursor&  lhs,
+            std::string_view fn_key) -> FlowDestination
+        {
+            const CXCursor    core = unwrap_expr(strip_casts(lhs));
+            const FieldTarget field = field_target_of(core);
+            if (!field.name.empty() && !field.owner_key.empty())
+            {
+                return {
+                    .owner_key = field.owner_key,
+                    .var_name = field.name,
+                    .is_field = true};
+            }
+            const CXCursorKind lk = cg::clang::kind(core);
+            CXCursor           base{};
+            if (lk == CXCursor_ArraySubscriptExpr
+                || (lk == CXCursor_CallExpr
+                    && cg::clang::kind(cg::clang::referenced(core))
+                           == CXCursor_CXXMethod
+                    && cg::clang::spelling(cg::clang::referenced(core))
+                           == "operator[]"))
+            {
+                const std::vector<CXCursor> kids = direct_children(core);
+                if (!kids.empty())
+                {
+                    base = unwrap_expr(kids.front());
+                }
+            }
+            if (!cg::clang::is_null(base))
+            {
+                const auto slot = slot_ref_of(base);
+                if (!slot.has_value() || slot->var_name.empty())
+                {
+                    return {};
+                }
+                const std::string owner = !slot->owner_key.empty()
+                                              ? slot->owner_key
+                                          : !resolve_slot_owner(base).empty()
+                                              ? resolve_slot_owner(base)
+                                              : std::string{fn_key};
+                if (owner.empty()
+                    || !elem_slot_registered(owner, slot->var_name))
+                {
+                    return {};
+                }
+                return {
+                    .owner_key = owner,
+                    .var_name = std::string{container_elem_slot_prefix}
+                                + slot->var_name,
+                    .is_elem = true};
+            }
+            if (lk != CXCursor_DeclRefExpr)
+            {
+                return {};
+            }
+            const auto slot = slot_ref_of(core);
+            if (!slot.has_value() || slot->var_name.empty())
+            {
+                return {};
+            }
+            if (const std::string gk = resolve_slot_owner(core); !gk.empty())
+            {
+                return {.owner_key = gk, .var_name = slot->var_name};
+            }
+            if (fn_key.empty())
+            {
+                return {};
+            }
+            return {
+                .owner_key = std::string{fn_key},
+                .var_name = slot->var_name};
+        }
+
         auto WalkerTypes::shell_factory_pointee_argument(
             const CXCursor& expr,
             const CXCursor& ref) -> CXCursor
@@ -758,51 +1051,6 @@ export namespace cg::analysis
             }
             const std::vector<CXCursor> args = ctor_arguments(expr, ref);
             return pos < static_cast<int>(args.size()) ? args[pos] : CXCursor{};
-        }
-
-        void WalkerTypes::operator_assign_fn_target(
-            const CXCursor& c,
-            const Ctx&      ctx)
-        {
-            if (ctx.fn_key.empty())
-            {
-                return;
-            }
-            const CXCursor ref = cg::clang::referenced(c);
-            if (cg::clang::is_null(ref)
-                || cg::clang::spelling(ref) != "operator=")
-            {
-                return;
-            }
-            const std::vector<CXCursor> kids = direct_children(c);
-            if (kids.size() < 2)
-            {
-                return;
-            }
-            const std::string fn_target =
-                function_target_key(unwrap_expr(kids.back()));
-            if (fn_target.empty())
-            {
-                return;
-            }
-            const FieldTarget field =
-                field_target_of(unwrap_expr(kids.front()));
-            if (field.name.empty() || field.owner_key.empty())
-            {
-                return;
-            }
-            const cg::clang::SourceLocation loc = cg::clang::location(c);
-            const std::string               file = norm(loc);
-            if (!under_roots(file, opt))
-            {
-                return;
-            }
-            TypeHintRec hint = make_hint(field.owner_key, field.name, loc);
-            hint.type_keys = {fn_target};
-            hint.source = HintSource::FieldFlow;
-            hint.confidence = Confidence::Medium;
-            hint.fallback_reason = "field_flow";
-            emit_hint(std::move(hint));
         }
 
         void WalkerTypes::ext_field_def(
@@ -851,7 +1099,7 @@ export namespace cg::analysis
             {
                 return;
             }
-            const std::string target = function_target_key(kids.back());
+            const std::string target = function_target_key(kids.back(), true);
             if (target.empty())
             {
                 return; // RHS 非函数目标/界外普通函数——宁漏勿猜

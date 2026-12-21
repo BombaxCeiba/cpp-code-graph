@@ -1,8 +1,9 @@
 /**
  * @module cg.graph.build.indirect
  *
- * @brief 派发提交的上下文与间接调用边发射：按键找符号、按路径找文件
- *        编号的解析，实例桥与槽消费两路的 indirect 边。
+ * @brief 派发提交的上下文与派生边发射：按键找符号、按路径找文件编号的解析，
+ *        实例桥与槽消费两路的 indirect 边，回调形参模式与转发闭包，以及回调
+ *        注册边连同回调交付事实的发射。
  *
  * @internal cg.graph.build 再导出本单元，细节命名空间的
  *           名字对导入方照旧可见。
@@ -79,15 +80,6 @@ export namespace cg::graph
             const std::vector<std::string>* doomed_keys = nullptr;
             /** @brief 脏文件已删除符号的非限定名（`fn` 消费者保守匹配）。 */
             const std::vector<std::string>* doomed_names = nullptr;
-            /**
-             * @brief 名字桶真触发（复核闸放行）的升级腿。
-             *
-             * @internal 与 hierarchy/external 变化同一既有升级开关：置位
-             *           则 dispatch 全站点决议重做+派发边整类清空重写。
-             *           延迟批经 meta `dispatch_name_escalation` 跨批传
-             *           递（编辑批落盘、收敛批读到即消费清除）。
-             */
-            bool name_escalation = false;
         };
 
         /** @brief unique_key -> sym_id 的预解析投影（循环内免逐键查库）。 */
@@ -480,40 +472,98 @@ export namespace cg::graph
             }
         }
 
+        /** @brief 体内形参被调的函数符号 -> 被调形参序号集合（升序去重）。 */
+        using CalledParamMap =
+            std::unordered_map<cg::db::SymId, std::vector<int>>;
+
+        /** @brief 类型键是否为函数/方法目标键。 */
+        [[nodiscard]]
+        inline auto is_function_target_key(std::string_view key) -> bool
+        {
+            return key.starts_with("function|") || key.starts_with("method|");
+        }
+
+        /**
+         * @brief 槽终态里的函数目标索引：键为（属主键、变量名）拼接，
+         *        值为只含函数/方法目标键的槽类型集。
+         */
+        struct SlotTargetIndex
+        {
+            cg::util::StringMap<std::vector<std::string>> by_slot;
+
+            /** @brief 按传播终态重建索引（只收含函数/方法目标键的槽）。 */
+            void build(const cg::analysis::PropagationState& state)
+            {
+                for (const cg::analysis::PropagatedHint& h : state.hints)
+                {
+                    std::vector<std::string> fn_keys;
+                    for (const std::string& key : h.types)
+                    {
+                        if (is_function_target_key(key))
+                        {
+                            fn_keys.push_back(key);
+                        }
+                    }
+                    if (fn_keys.empty())
+                    {
+                        continue;
+                    }
+                    by_slot.emplace(
+                        cg::util::compose_key(h.owner_key, h.var_name),
+                        std::move(fn_keys));
+                }
+            }
+
+            /**
+             * @brief 读出指定槽终态里的函数/方法目标键。
+             *
+             * @internal 间接调用边与回调连接共用这一份槽读取；索引构建时
+             *           已丢弃非函数/方法类型键。
+             */
+            [[nodiscard]]
+            auto targets(std::string_view owner, std::string_view var) const
+                -> std::vector<std::string>
+            {
+                const auto it = by_slot.find(cg::util::compose_key(owner, var));
+                if (it == by_slot.end())
+                {
+                    return {};
+                }
+                return it->second;
+            }
+        };
+
+        /**
+         * @brief 槽消费路的产出：体内形参被调集合与槽终态目标索引。
+         *
+         * @internal 供同次派发提交的回调连接复用，免重读间接站点投影与重
+         *           建槽索引。
+         */
+        struct SlotIndirectResult
+        {
+            CalledParamMap  called_params;
+            SlotTargetIndex slot_index;
+        };
+
         /**
          * @brief 路二/三：间接站点消费（形参直配 + 槽）的 indirect 边
-         *        发射。
+         *        发射，并顺带收集体内形参被调的（函数, 形参序号）集合与
+         *        槽目标索引。
          *
          * @internal 槽索引（内存终态；只留含函数/方法目标的槽）；形参
          *           直配数据源：按【被调者】索引的 arg_targets（"调用
-         *           runner 的人传了什么"：key=runner 的 sym_id）。
+         *           runner 的人传了什么"：key=runner 的 sym_id）。返回值
+         *           供同次派发提交的回调连接复用。
          */
-        inline void commit_slot_indirects(
+        inline auto commit_slot_indirects(
             const DispatchCommitCtx&              ctx,
             cg::db::GraphStore&                   store,
             const cg::analysis::PropagationState& state,
-            const KeyIdMap*                       id_of_key)
+            const KeyIdMap* id_of_key) -> SlotIndirectResult
         {
-            cg::util::StringMap<std::vector<std::string>> slot_types;
-            for (const cg::analysis::PropagatedHint& h : state.hints)
-            {
-                bool has_fn = false;
-                for (const std::string& k : h.types)
-                {
-                    if (k.starts_with("function|") || k.starts_with("method|"))
-                    {
-                        has_fn = true;
-                        break;
-                    }
-                }
-                if (!has_fn)
-                {
-                    continue;
-                }
-                slot_types.emplace(
-                    cg::util::compose_key(h.owner_key, h.var_name),
-                    h.types);
-            }
+            SlotIndirectResult result;
+            result.slot_index.build(state);
+            SlotTargetIndex& slot_index = result.slot_index;
             std::unordered_map<
                 cg::db::SymId,
                 std::vector<std::vector<std::string>>>
@@ -523,9 +573,15 @@ export namespace cg::graph
                 callee_targets[cid].push_back(
                     cg::analysis::parse_string_array(json));
             }
-            for (const cg::db::IndirectSiteRow& site :
-                 cg::db::indirect_site_rows(store))
+            CalledParamMap& called_params = result.called_params;
+            const std::vector<cg::db::IndirectSiteRow> sites =
+                cg::db::indirect_site_rows(store);
+            for (const cg::db::IndirectSiteRow& site : sites)
             {
+                if (site.callee_param >= 0)
+                {
+                    called_params[site.caller_id].push_back(site.callee_param);
+                }
                 if (ctx.beat != nullptr)
                 {
                     lease_beat(store, *ctx.beat);
@@ -561,19 +617,12 @@ export namespace cg::graph
                     const std::string owner = !site.receiver_owner_key.empty()
                                                   ? site.receiver_owner_key
                                                   : site.caller_key;
-                    const auto        it = slot_types.find(
-                        cg::util::compose_key(owner, site.callee_expr));
-                    if (it != slot_types.end())
-                    {
-                        for (const std::string& k : it->second)
-                        {
-                            if (k.starts_with("function|")
-                                || k.starts_with("method|"))
-                            {
-                                targets.push_back(k);
-                            }
-                        }
-                    }
+                    const std::vector<std::string> slot_targets =
+                        slot_index.targets(owner, site.callee_expr);
+                    targets.insert(
+                        targets.end(),
+                        slot_targets.begin(),
+                        slot_targets.end());
                 }
                 if (targets.empty())
                 {
@@ -601,6 +650,651 @@ export namespace cg::graph
                         exact);
                 }
             }
+            for (auto& [owner, ordinals] : called_params)
+            {
+                std::ranges::sort(ordinals);
+                ordinals.erase(
+                    std::unique(ordinals.begin(), ordinals.end()),
+                    ordinals.end());
+            }
+            return result;
+        }
+
+        /** @brief 回调注册边的自然键：（起点, 终点, 站点文件, 站点行）。 */
+        using CallbackEdgeKey =
+            std::tuple<cg::db::SymId, cg::db::SymId, cg::db::FileId, int>;
+
+        /** @brief 回调注册边按键聚合器：自然键 -> 来源位并集。 */
+        using CallbackEdgeCollector = std::map<CallbackEdgeKey, std::uint32_t>;
+
+        /**
+         * @brief 把来源位并入一条回调注册边的收集记录。
+         *
+         * @param edges      收集器（整批结果）。
+         * @param key        边的自然键。
+         * @param source_bit 来源位（callback_source_* 之一或并集）。
+         */
+        inline void merge_callback_edge(
+            CallbackEdgeCollector& edges,
+            const CallbackEdgeKey& key,
+            std::uint32_t          source_bit)
+        {
+            std::uint32_t& attrs = edges[key];
+            attrs = cg::db::merge_edge_attrs(
+                cg::db::EdgeType::CallbackReg,
+                attrs,
+                source_bit);
+        }
+
+        /**
+         * @brief 解析回调目标键，并把来源位并入一条回调注册边的收集记录。
+         *
+         * @internal 目标键为空、来源位为零或解析不到时不记边。
+         *
+         * @param ctx        派发提交上下文（库与键投影）。
+         * @param id_of_key 键预解析投影（可空）。
+         * @param edges      收集器（整批结果）。
+         * @param src        调用者/交付者符号编号。
+         * @param target_key 回调目标函数键文本。
+         * @param site_file  调用站点文件编号。
+         * @param site_line  站点行号。
+         * @param source_bit 来源位（callback_source_* 之一或并集）。
+         * @return 目标符号编号；没记边时无值。
+         */
+        [[nodiscard]]
+        inline auto add_callback_reg_edge(
+            const DispatchCommitCtx& ctx,
+            const KeyIdMap*          id_of_key,
+            CallbackEdgeCollector&   edges,
+            cg::db::SymId            src,
+            const std::string&       target_key,
+            cg::db::FileId           site_file,
+            int                      site_line,
+            std::uint32_t            source_bit) -> std::optional<cg::db::SymId>
+        {
+            if (target_key.empty() || source_bit == 0)
+            {
+                return std::nullopt;
+            }
+            const auto dst = owner_of_key(ctx, id_of_key, target_key);
+            if (!dst.has_value())
+            {
+                return std::nullopt;
+            }
+            merge_callback_edge(
+                edges,
+                std::make_tuple(src, *dst, site_file, site_line),
+                source_bit);
+            return dst;
+        }
+
+        /**
+         * @brief 记一条回调交付事实，并把它的来源位并入同一自然键的回调注册边。
+         *
+         * @param ctx         派发提交上下文（库与键投影）。
+         * @param id_of_key  键预解析投影（可空）。
+         * @param edges       边收集器（整批结果）。
+         * @param facts       交付事实收集器（整批结果）。
+         * @param src         调用者/交付者符号编号。
+         * @param target_key  回调目标函数键文本。
+         * @param site_file   调用站点文件编号。
+         * @param site_line   站点行号。
+         * @param site_col    调用站点列号。
+         * @param callee_id   接收方函数符号编号（回调形参所属的函数）。
+         * @param param_index 回调形参位。
+         * @param inst_usr    事实主体：空串是接收方函数的通用主体，非空是实例。
+         * @param source_bits 该主体在该调用点实际生效的来源位。
+         */
+        inline void add_callback_handoff(
+            const DispatchCommitCtx&                   ctx,
+            const KeyIdMap*                            id_of_key,
+            CallbackEdgeCollector&                     edges,
+            std::vector<cg::db::CallbackHandoffWrite>& facts,
+            cg::db::SymId                              src,
+            const std::string&                         target_key,
+            cg::db::FileId                             site_file,
+            int                                        site_line,
+            int                                        site_col,
+            cg::db::SymId                              callee_id,
+            int                                        param_index,
+            std::string_view                           inst_usr,
+            std::uint32_t                              source_bits)
+        {
+            const auto dst = add_callback_reg_edge(
+                ctx,
+                id_of_key,
+                edges,
+                src,
+                target_key,
+                site_file,
+                site_line,
+                source_bits);
+            if (!dst.has_value())
+            {
+                return;
+            }
+            facts.push_back(
+                {.src_id = src,
+                 .dst_id = *dst,
+                 .site_file_id = site_file,
+                 .site_line = site_line,
+                 .site_col = site_col,
+                 .callee_id = callee_id,
+                 .param_index = param_index,
+                 .inst_usr = inst_usr,
+                 .source_bits = source_bits});
+        }
+
+        /** @brief 一个函数实例下各形参位的来源位集合。 */
+        using ParamModeBits = std::map<int, std::uint32_t>;
+
+        /** @brief 一个函数符号下按实例编号分组的形参来源位表；空串是全部
+         *         实例共用的父节点。 */
+        using InstanceModeMap = std::map<std::string, ParamModeBits>;
+
+        /**
+         * @brief 回调形参来源位表：函数符号 -> 实例编号 -> 形参位 -> 来源位
+         *        集合。事实主体是（函数符号，实例编号），非模板函数与模板
+         *        模式体记在空实例节点上。
+         */
+        using CallbackParamModes =
+            std::unordered_map<cg::db::SymId, InstanceModeMap>;
+
+        /** @brief 一个事实主体节点：实例编号与它自己收集到的形参来源位表。 */
+        struct SubjectNode
+        {
+            std::string_view     inst_usr;
+            const ParamModeBits* own_bits = nullptr;
+        };
+
+        /**
+         * @brief 事实主体的枚举规则（唯一来源）：通用主体（空实例，非模板函数
+         *        或模板模式体，全部实例的父节点）始终是一个节点，给定的每个
+         *        实例编号各是另一个节点；表里没有位的主体不成节点。
+         *
+         * @internal 调用点的节点是通用主体加它实际调用的全部实例；一个事实
+         *           主体的节点是通用主体加它自己。边发射与反向闭包的目标判定
+         *           都从这一份枚举取节点。
+         */
+        [[nodiscard]]
+        inline auto subject_nodes(
+            const InstanceModeMap&       fn_modes,
+            std::span<const std::string> inst_usrs) -> std::vector<SubjectNode>
+        {
+            std::vector<SubjectNode> out;
+            if (const auto parent = fn_modes.find(std::string{});
+                parent != fn_modes.end())
+            {
+                out.push_back({parent->first, &parent->second});
+            }
+            for (const std::string& inst_usr : inst_usrs)
+            {
+                if (const auto instance = fn_modes.find(inst_usr);
+                    instance != fn_modes.end())
+                {
+                    out.push_back({instance->first, &instance->second});
+                }
+            }
+            return out;
+        }
+
+        /** @brief 一组事实主体节点的来源位之并（形参位 -> 来源位）。 */
+        [[nodiscard]]
+        inline auto modes_of_subject_nodes(std::span<const SubjectNode> nodes)
+            -> ParamModeBits
+        {
+            ParamModeBits out;
+            for (const SubjectNode& node : nodes)
+            {
+                for (const auto& [param, bits] : *node.own_bits)
+                {
+                    out[param] |= bits;
+                }
+            }
+            return out;
+        }
+
+        /**
+         * @brief 读取一个事实主体（函数符号，实例编号）的生效形参位表。
+         *
+         * @internal 由主体枚举推出：事实主体的节点是通用主体加它自己，所以
+         *           实例的位是通用位并上实例自己的位；实例编号为空时只有通用
+         *           主体一个节点。
+         */
+        [[nodiscard]]
+        inline auto read_subject_param_modes(
+            const InstanceModeMap& fn_modes,
+            const std::string&     inst_usr) -> ParamModeBits
+        {
+            const std::span<const std::string> inst_usrs =
+                inst_usr.empty() ? std::span<const std::string>{}
+                                 : std::span<const std::string>{&inst_usr, 1};
+            return modes_of_subject_nodes(subject_nodes(fn_modes, inst_usrs));
+        }
+
+        /**
+         * @brief 模板实例调用点映射键：（调用者、被调主模板、站点文件、行、
+         *        列）。
+         */
+        using CallSiteInstanceKey =
+            std::tuple<cg::db::SymId, cg::db::SymId, cg::db::FileId, int, int>;
+
+        /** @brief 调用点模板实例映射：调用点键 -> 实际调用的实例编号集合。 */
+        using CallSiteInstanceMap =
+            std::map<CallSiteInstanceKey, std::vector<std::string>>;
+
+        /**
+         * @brief 从 template_inst_calls 投影建立调用点实例映射。
+         *
+         * @internal 投影已按调用点键与实例编号升序去重，同一调用点的实例
+         *           编号依次追加即可；供边发射按调用点实际实例枚举事实主体
+         *           节点。
+         */
+        [[nodiscard]]
+        inline auto build_call_site_instance_map(cg::db::GraphStore& store)
+            -> CallSiteInstanceMap
+        {
+            CallSiteInstanceMap out;
+            for (const cg::db::TemplateInstCallSiteRow& row :
+                 cg::db::template_inst_call_sites(store))
+            {
+                out[{row.caller_id,
+                     row.callee_id,
+                     row.site_file_id,
+                     row.site_line,
+                     row.site_col}]
+                    .push_back(row.inst_usr);
+            }
+            return out;
+        }
+
+        /**
+         * @brief 把实参槽锚点解析到槽终态里的函数目标键。
+         *
+         * @internal 槽引用解码与回落走共享助手（见 decode_slot_reference），
+         *           这里只经共享槽索引读目标。
+         */
+        [[nodiscard]]
+        inline auto anchor_slot_targets(
+            const SlotTargetIndex& slot_index,
+            std::string_view       caller_key,
+            std::string_view       anchor) -> std::vector<std::string>
+        {
+            const auto ref =
+                cg::analysis::decode_slot_reference(anchor, caller_key);
+            if (!ref.has_value())
+            {
+                return {};
+            }
+            return slot_index.targets(ref->first, ref->second);
+        }
+
+        /**
+         * @brief 把实参的返回槽描述符解析到被调函数返回槽里的函数目标键。
+         *
+         * @param slot_index 共享槽目标索引。
+         * @param lookup     符号解析索引（方法描述符两层级联解析复用）。
+         * @param ret_key    实参调用返回槽描述符（@fn 形态）。
+         */
+        [[nodiscard]]
+        inline auto return_slot_targets(
+            const SlotTargetIndex&                              slot_index,
+            const cg::analysis::propagate_detail::SymbolLookup& lookup,
+            std::string_view ret_key) -> std::vector<std::string>
+        {
+            if (!ret_key.starts_with("@fn|"))
+            {
+                return {};
+            }
+            cg::analysis::Confidence conf = cg::analysis::Confidence::Fallback;
+            const cg::analysis::MethodRef ref =
+                cg::analysis::decode_method_ref(ret_key);
+            const auto callee = lookup.resolve(ref, conf);
+            if (!callee.has_value())
+            {
+                return {};
+            }
+            const std::string_view owner = lookup.key_view_of(*callee);
+            if (owner.empty())
+            {
+                return {};
+            }
+            return slot_index.targets(owner, cg::analysis::return_slot);
+        }
+
+        /**
+         * @brief 解析一个调用点某形参位的实参回调目标键。
+         *
+         * @internal 优先级：直接目标键（arg_targets）→ 实参槽锚点
+         *           （arg_vars，经共享槽索引）→ 返回槽（arg_call_keys，
+         *           被调函数返回槽）；结果排序去重。调用点一对一解析，
+         *           不取被调函数所有调用点的目标并集，也不走槽目标封顶。
+         */
+        [[nodiscard]]
+        inline auto argument_target_keys(
+            const SlotTargetIndex&                              slot_index,
+            const cg::analysis::propagate_detail::SymbolLookup& lookup,
+            std::string_view                                    caller_key,
+            const std::vector<std::string>&                     direct,
+            const std::vector<std::string>&                     vars,
+            const std::vector<std::string>&                     call_keys,
+            const int ordinal) -> std::vector<std::string>
+        {
+            std::vector<std::string> targets;
+            if (ordinal < 0)
+            {
+                return targets;
+            }
+            const std::size_t idx = static_cast<std::size_t>(ordinal);
+            if (idx < direct.size() && !direct[idx].empty())
+            {
+                targets.push_back(direct[idx]);
+            }
+            else
+            {
+                if (idx < vars.size() && !vars[idx].empty())
+                {
+                    targets =
+                        anchor_slot_targets(slot_index, caller_key, vars[idx]);
+                }
+                if (targets.empty() && idx < call_keys.size()
+                    && !call_keys[idx].empty())
+                {
+                    targets =
+                        return_slot_targets(slot_index, lookup, call_keys[idx]);
+                }
+            }
+            std::ranges::sort(targets);
+            targets.erase(
+                std::unique(targets.begin(), targets.end()),
+                targets.end());
+            return targets;
+        }
+
+        /**
+         * @brief 合并“形参被调用”“形参被存储”“形参被转交”三类行为事实，
+         *        并对转交关系按（函数符号，实例编号，形参位）节点求反向闭包。
+         *
+         * @internal 基事实：call_sites.callee_param 的 called 记到空实例
+         *           父节点；证据表的 stored 与 forwarded 按行上的 inst_usr
+         *           记到对应实例主体。目标未解析的显式可调用形参转交直接
+         *           算作回调形参。已解析转交形成目标节点（目标符号，
+         *           related_inst_usr，related_param）到来源节点（owner_id，
+         *           inst_usr，param_index）的反向边；目标形参按主体读取规则
+         *           被认定为回调形参时，来源节点获得 forwarded 位：空实例
+         *           来源加到父节点，非空实例只加到该实例节点。父节点获得位
+         *           时同一函数全部实例的目标关系一并满足；不同条目、不同
+         *           实例的证据全部参与并集，同一条反向边重复出现时去重。
+         */
+        [[nodiscard]]
+        inline auto compute_callback_param_modes(
+            const DispatchCommitCtx&                             ctx,
+            const KeyIdMap*                                      id_of_key,
+            const CalledParamMap&                                called_params,
+            const std::vector<cg::db::CallbackParamEvidenceRow>& evidence)
+            -> CallbackParamModes
+        {
+            using ParamNode = std::tuple<cg::db::SymId, std::string, int>;
+            using TargetSources = std::map<std::string, std::set<ParamNode>>;
+            CallbackParamModes                                     modes;
+            std::map<std::pair<cg::db::SymId, int>, TargetSources> reverse;
+            for (const auto& [owner, ordinals] : called_params)
+            {
+                for (const int ordinal : ordinals)
+                {
+                    if (ordinal >= 0)
+                    {
+                        modes[owner][std::string{}][ordinal] |=
+                            cg::db::edge_attrs::callback_source_called;
+                    }
+                }
+            }
+            for (const cg::db::CallbackParamEvidenceRow& row : evidence)
+            {
+                if (row.param_index < 0)
+                {
+                    continue;
+                }
+                const std::uint32_t source_bit =
+                    cg::db::callback_source_bit_of_mode(row.mode);
+                if (source_bit == 0)
+                {
+                    continue;
+                }
+                if (row.mode == cg::db::callback_param_mode_stored)
+                {
+                    modes[row.owner_id][row.inst_usr][row.param_index] |=
+                        source_bit;
+                    continue;
+                }
+                if (row.related_key.empty() || row.related_param < 0)
+                {
+                    modes[row.owner_id][row.inst_usr][row.param_index] |=
+                        source_bit;
+                    continue;
+                }
+                const auto target =
+                    owner_of_key(ctx, id_of_key, row.related_key);
+                if (target.has_value())
+                {
+                    reverse[{*target, row.related_param}][row.related_inst_usr]
+                        .insert({row.owner_id, row.inst_usr, row.param_index});
+                }
+            }
+
+            std::queue<ParamNode> work;
+            for (const auto& [owner, fn_modes] : modes)
+            {
+                for (const auto& [inst_usr, by_param] : fn_modes)
+                {
+                    for (const auto& [param, bits] : by_param)
+                    {
+                        if (bits != 0)
+                        {
+                            work.push({owner, inst_usr, param});
+                        }
+                    }
+                }
+            }
+            while (!work.empty())
+            {
+                const ParamNode cur = work.front();
+                work.pop();
+                const cg::db::SymId owner = std::get<0>(cur);
+                const int           param = std::get<2>(cur);
+                const auto          target_it = reverse.find({owner, param});
+                if (target_it == reverse.end())
+                {
+                    continue;
+                }
+                for (const auto& [target_inst, sources] : target_it->second)
+                {
+                    const ParamModeBits target_modes =
+                        read_subject_param_modes(modes.at(owner), target_inst);
+                    const auto target_bits = target_modes.find(param);
+                    if (target_bits == target_modes.end()
+                        || target_bits->second == 0)
+                    {
+                        continue;
+                    }
+                    for (const ParamNode& src : sources)
+                    {
+                        const auto& [src_owner, src_inst, src_param] = src;
+                        std::uint32_t& bits =
+                            modes[src_owner][src_inst][src_param];
+                        if ((bits
+                             & cg::db::edge_attrs::callback_source_forwarded)
+                            != 0)
+                        {
+                            continue;
+                        }
+                        const bool was_zero = bits == 0;
+                        bits |= cg::db::edge_attrs::callback_source_forwarded;
+                        if (was_zero)
+                        {
+                            work.push(src);
+                        }
+                    }
+                }
+            }
+            return modes;
+        }
+
+        /**
+         * @brief 第 8 种边的统一发射：整类清除后按平台名单来源与行为归纳
+         *        （被调用、被存储、被转交及其转发闭包）重新生成，同键按位
+         *        或来源位；行为来源的边是回调交付事实的行粒度投影。
+         *
+         * @internal 每次派发提交都先整类清除再重算，故 occurrences 恒为 1，
+         *           不随重索引增长。平台来源按 call_sites 的被调名、被调是否
+         *           声明在界外与回调位实参目标键生成，只记边：平台接口是被
+         *           调名字在平台名单里且声明在界外的调用点，项目内的同名函数
+         *           不出平台位。行为来源先由 called、存储/转交证据与转发反向
+         *           闭包求出每个函数各实例的回调形参位与模式位，再对每个调用
+         *           点按主体枚举取生效节点（通用主体加它实际调用的模板实例），
+         *           逐形参位解析实参目标（直接目标键或槽锚点、返回槽解析
+         *           结果），对每个位非零的（节点、形参位、目标）写一行交付
+         *           事实；边由事实按（起点、目标、文件、行）折叠、来源位按位
+         *           或得到，事实与边在同一趟里先清后写。不走槽目标集封顶
+         *           并集。
+         */
+        inline void callback_reg_commit(
+            const DispatchCommitCtx&             ctx,
+            const KeyIdMap*                      id_of_key,
+            const SlotIndirectResult&            indirect_result,
+            const std::vector<cg::db::IndexRow>& analysis_rows)
+        {
+            cg::db::GraphStore&      store = *ctx.store;
+            const CallbackParamModes modes = compute_callback_param_modes(
+                ctx,
+                id_of_key,
+                indirect_result.called_params,
+                store.all_callback_param_evidence());
+            const CallSiteInstanceMap call_instances =
+                build_call_site_instance_map(store);
+            CallbackEdgeCollector                              edges;
+            std::vector<cg::db::CallbackHandoffWrite>          facts;
+            const cg::analysis::propagate_detail::SymbolLookup lookup{
+                analysis_rows};
+            for (const cg::db::CallArgSiteRow& row :
+                 cg::db::call_arg_site_rows(store))
+            {
+                if (ctx.beat != nullptr)
+                {
+                    lease_beat(store, *ctx.beat);
+                }
+                const int platform_slot = cg::analysis::platform_callback_slot(
+                    row.callee_name,
+                    row.callee_external);
+                const auto mode_it = row.callee_id.has_value()
+                                         ? modes.find(*row.callee_id)
+                                         : modes.end();
+                if (platform_slot <= 0 && mode_it == modes.end())
+                {
+                    continue;
+                }
+                const std::vector<std::string> direct =
+                    cg::analysis::parse_string_array(row.arg_targets);
+                if (platform_slot > 0)
+                {
+                    // 平台名单来源只记边：事实本来就在 call_sites 的被调名、
+                    // 被调是否界外与实参目标里。
+                    const std::size_t idx =
+                        static_cast<std::size_t>(platform_slot - 1);
+                    if (idx < direct.size() && !direct[idx].empty())
+                    {
+                        (void)add_callback_reg_edge(
+                            ctx,
+                            id_of_key,
+                            edges,
+                            row.caller_id,
+                            direct[idx],
+                            row.file_id,
+                            row.line,
+                            cg::db::edge_attrs::callback_source_platform);
+                    }
+                }
+                if (mode_it == modes.end())
+                {
+                    continue;
+                }
+                std::span<const std::string> inst_usrs;
+                if (const auto inst_it = call_instances.find(
+                        {row.caller_id,
+                         *row.callee_id,
+                         row.file_id,
+                         row.line,
+                         row.col});
+                    inst_it != call_instances.end())
+                {
+                    inst_usrs = inst_it->second;
+                }
+                const std::vector<SubjectNode> nodes =
+                    subject_nodes(mode_it->second, inst_usrs);
+                const ParamModeBits effective = modes_of_subject_nodes(nodes);
+                if (effective.empty())
+                {
+                    continue;
+                }
+                const std::vector<std::string> vars =
+                    cg::analysis::parse_string_array(row.arg_vars);
+                const std::vector<std::string> call_keys =
+                    cg::analysis::parse_string_array(row.arg_call_keys);
+                const std::string_view caller_key =
+                    lookup.key_view_of(row.caller_id);
+                for (const int ordinal : std::views::keys(effective))
+                {
+                    const std::vector<std::string> targets =
+                        argument_target_keys(
+                            indirect_result.slot_index,
+                            lookup,
+                            caller_key,
+                            direct,
+                            vars,
+                            call_keys,
+                            ordinal);
+                    for (const SubjectNode& node : nodes)
+                    {
+                        const auto own = node.own_bits->find(ordinal);
+                        if (own == node.own_bits->end())
+                        {
+                            continue;
+                        }
+                        for (const std::string& target : targets)
+                        {
+                            add_callback_handoff(
+                                ctx,
+                                id_of_key,
+                                edges,
+                                facts,
+                                row.caller_id,
+                                target,
+                                row.file_id,
+                                row.line,
+                                row.col,
+                                *row.callee_id,
+                                ordinal,
+                                node.inst_usr,
+                                own->second);
+                        }
+                    }
+                }
+            }
+            store.replace_callback_handoff_sites(facts);
+            store.erase_edges_of_type(cg::db::EdgeType::CallbackReg);
+            for (const auto& [key, attrs] : edges)
+            {
+                const auto& [src, dst, site_file, site_line] = key;
+                store.upsert_edge(
+                    {.src = src,
+                     .dst = dst,
+                     .type = cg::db::EdgeType::CallbackReg,
+                     .site_file = site_file,
+                     .site_line = site_line,
+                     .attrs = attrs,
+                     .confidence = 0.7,
+                     .occurrences = 1});
+            }
         }
 
         /**
@@ -613,16 +1307,16 @@ export namespace cg::graph
          *           档 0.8/0.7（经验初值）。追不出的站点保留 indirect
          *           降级行（fallback_reason 已在），不硬连——宁漏勿猜。
          */
-        inline void indirect_commit(
+        inline auto indirect_commit(
             const DispatchCommitCtx&              ctx,
             const cg::analysis::PropagationState& state,
             const std::vector<cg::db::IndexRow>*  rows,
-            const KeyIdMap*                       id_of_key)
+            const KeyIdMap* id_of_key) -> SlotIndirectResult
         {
             cg::db::GraphStore& store = *ctx.store;
             store.erase_edges_of_type(cg::db::EdgeType::IndirectCalls);
             commit_instance_bridge(ctx, store, id_of_key, rows);
-            commit_slot_indirects(ctx, store, state, id_of_key);
+            return commit_slot_indirects(ctx, store, state, id_of_key);
         }
     } // namespace detail
 } // namespace cg::graph

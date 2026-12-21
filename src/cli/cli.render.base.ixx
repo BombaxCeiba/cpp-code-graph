@@ -382,12 +382,54 @@ export namespace cg::cli::render
     }
 
     /**
-     * @brief 零调用者提示里追加的回调注册说明行。
+     * @brief 回调注册边是否只由行为归纳来源支撑（不含平台名单来源）。
+     *
+     * @internal 平台来源与混合来源保留"注册为回调"的既有措辞；只有行为归纳
+     *           来源时使用"交给回调"的中性措辞。
+     */
+    [[nodiscard]]
+    auto callback_is_behavior_only(std::uint32_t attrs) -> bool
+    {
+        constexpr std::uint32_t behavior =
+            cg::db::edge_attrs::callback_source_called
+            | cg::db::edge_attrs::callback_source_stored
+            | cg::db::edge_attrs::callback_source_forwarded;
+        return (attrs & behavior) != 0
+               && (attrs & cg::db::edge_attrs::callback_source_platform) == 0;
+    }
+
+    /** @brief 回调注册边来源位的 JSON 名称数组（按位序）。 */
+    [[nodiscard]]
+    auto callback_source_names_json(std::uint32_t attrs) -> json::Array
+    {
+        json::Array arr;
+        if ((attrs & cg::db::edge_attrs::callback_source_platform) != 0)
+        {
+            arr.add("platform");
+        }
+        if ((attrs & cg::db::edge_attrs::callback_source_called) != 0)
+        {
+            arr.add("called");
+        }
+        if ((attrs & cg::db::edge_attrs::callback_source_stored) != 0)
+        {
+            arr.add("stored");
+        }
+        if ((attrs & cg::db::edge_attrs::callback_source_forwarded) != 0)
+        {
+            arr.add("forwarded");
+        }
+        return arr;
+    }
+
+    /**
+     * @brief 零调用者提示里追加的回调注册/交付说明行。
      *
      * @param store      图数据库句柄。
      * @param registrars 指向被查目标的回调注册边（src = 注册者，站点 =
      *                   注册调用点）；空集返回空串。
-     * @return 一行"被某某注册为回调"的说明；无注册边时为空串。
+     * @return 平台来源一行"被某某注册为回调"、行为归纳来源一行"把回调交给
+     *         某某"的说明；无注册边时为空串。
      */
     [[nodiscard]]
     auto callback_registration_text(
@@ -398,40 +440,38 @@ export namespace cg::cli::render
         {
             return {};
         }
-        std::vector<std::string> entries;
-        entries.reserve(registrars.size());
+        std::vector<std::string> platform_entries;
+        std::vector<std::string> behavior_entries;
         for (const EdgeRow& e : registrars)
         {
-            entries.push_back(
-                std::format(
-                    "{} ({}:{})",
-                    detail::closure_symbol_name(store, e.src),
-                    detail::cycle_file_path(store, e.site_file),
-                    e.site_line));
+            std::string entry = std::format(
+                "{} ({}:{})",
+                detail::closure_symbol_name(store, e.src),
+                detail::cycle_file_path(store, e.site_file),
+                e.site_line);
+            if (callback_is_behavior_only(e.attrs))
+            {
+                behavior_entries.push_back(std::move(entry));
+            }
+            else
+            {
+                platform_entries.push_back(std::move(entry));
+            }
         }
-        return std::format(
-            "callback registration: registered as a callback by {}\n",
-            cg::util::join(entries, ", "));
-    }
-
-    /** @brief 回调注册说明的 JSON 数组（空集返回空数组）。 */
-    [[nodiscard]]
-    auto callback_registration_json(
-        GraphStore&              store,
-        std::span<const EdgeRow> registrars) -> json::Array
-    {
-        json::Array arr;
-        for (const EdgeRow& e : registrars)
+        std::string out;
+        if (!platform_entries.empty())
         {
-            json::Object o;
-            o.set("uid", e.src);
-            o.set("qualified_name", detail::closure_symbol_name(store, e.src));
-            o.set("file", detail::cycle_file_path(store, e.site_file));
-            o.set("line", static_cast<std::int64_t>(e.site_line));
-            o.set("confidence", e.confidence);
-            arr.add(std::move(o));
+            out += std::format(
+                "callback registration: registered as a callback by {}\n",
+                cg::util::join(platform_entries, ", "));
         }
-        return arr;
+        if (!behavior_entries.empty())
+        {
+            out += std::format(
+                "callback handoff: handed over as a callback by {}\n",
+                cg::util::join(behavior_entries, ", "));
+        }
+        return out;
     }
 
     /**

@@ -231,7 +231,6 @@ export namespace cg::graph
             entry.sig_hash = sig;
             entry.const_method =
                 (flags & cg::extract::sym_flags::is_const) != 0;
-            entry.flags = flags;
             entry.file_id = sfile;
             syms_.sym_index_.upsert_entry(s.unique_key, std::move(entry));
         }

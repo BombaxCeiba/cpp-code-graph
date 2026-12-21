@@ -7,8 +7,9 @@ module;
  * @brief 图数据库表模型四组当中的分析产物组（命名空间 cg::db::tab），经入口模块
  *        cg.db.tables 再导出：传播槽终态（AnalysisSlots）、透传包装
  *        （PassthroughWrappers）、实例桥传入侧（ExternalParamArgs）、实例桥体内
- *        调用侧（ExternalInvokes）、编译条目映射（ContribEntries）与符号贡献
- *        登记（SymbolContributions）六张表。
+ *        调用侧（ExternalInvokes）、回调形参证据（CallbackParamEvidence）、回调
+ *        交付事实（CallbackHandoffSites）、编译条目映射（ContribEntries）
+ *        与符号贡献登记（SymbolContributions）八张表。
  *
  * 表模型的写法、名字标签为什么上提、全局模块片段为什么只有名字标签宏头，见入口
  * 模块 cg.db.tables 的说明。
@@ -452,6 +453,297 @@ namespace cg::db::tab
             ::sqlpp::column_t<::sqlpp::table_t<ExternalInvokes_>, Col>>;
     };
     export using ExternalInvokes = ::sqlpp::table_t<ExternalInvokes_>;
+
+    export struct CallbackParamEvidence_EntryId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(entry_id, entryId);
+    };
+    export struct CallbackParamEvidence_OwnerId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(owner_id, ownerId);
+    };
+    export struct CallbackParamEvidence_InstUsr_tag
+    {
+        SQLPP_NAME_TAG_GUTS(inst_usr, instUsr);
+    };
+    export struct CallbackParamEvidence_ParamIndex_tag
+    {
+        SQLPP_NAME_TAG_GUTS(param_index, paramIndex);
+    };
+    export struct CallbackParamEvidence_Mode_tag
+    {
+        SQLPP_NAME_TAG_GUTS(mode, mode);
+    };
+    export struct CallbackParamEvidence_FileId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(file_id, fileId);
+    };
+    export struct CallbackParamEvidence_Line_tag
+    {
+        SQLPP_NAME_TAG_GUTS(line, line);
+    };
+    export struct CallbackParamEvidence_Col_tag
+    {
+        SQLPP_NAME_TAG_GUTS(col, col);
+    };
+    export struct CallbackParamEvidence_RelatedKey_tag
+    {
+        SQLPP_NAME_TAG_GUTS(related_key, relatedKey);
+    };
+    export struct CallbackParamEvidence_RelatedParam_tag
+    {
+        SQLPP_NAME_TAG_GUTS(related_param, relatedParam);
+    };
+    export struct CallbackParamEvidence_RelatedInstUsr_tag
+    {
+        SQLPP_NAME_TAG_GUTS(related_inst_usr, relatedInstUsr);
+    };
+
+    /**
+     * @brief callback_param_evidence 表列（schema v22，形参被存储或被转交的
+     *        签名事实）。
+     *
+     * @internal 按贡献条目归属与替换（entry_id 外键级联）；owner_id 指向函数
+     *           符号（死亡即级联删除）；inst_usr 是来源实例编号，空串表示非
+     *           模板函数或模板模式体；file_id 指向证据站点所在文件（头文件
+     *           证据按头文件清除）。related_key/related_param 只在转交目标可
+     *           解析时有值，DDL 默认空串与 -1；related_inst_usr 是转交目标
+     *           实例编号，非模板目标或未解析时为空串。主键同时包含来源实例
+     *           与转交目标三元组。
+     */
+    export struct CallbackParamEvidence_
+    {
+        struct EntryId
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_EntryId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct OwnerId
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_OwnerId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct InstUsr
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_InstUsr_tag;
+            using data_type = ::sqlpp::text;
+            using has_default = std::true_type;
+        };
+        struct ParamIndex
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_ParamIndex_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct Mode
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_Mode_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct FileId
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_FileId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct Line
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_Line_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct Col
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_Col_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct RelatedKey
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_RelatedKey_tag;
+            using data_type = ::sqlpp::text;
+            using has_default = std::true_type;
+        };
+        struct RelatedParam
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_RelatedParam_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::true_type;
+        };
+        struct RelatedInstUsr
+        {
+            using _sqlpp_name_tag = CallbackParamEvidence_RelatedInstUsr_tag;
+            using data_type = ::sqlpp::text;
+            using has_default = std::true_type;
+        };
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(
+            callback_param_evidence,
+            callbackParamEvidence);
+        template <typename T>
+        using _table_columns = ::sqlpp::table_columns<
+            T,
+            EntryId,
+            OwnerId,
+            InstUsr,
+            ParamIndex,
+            Mode,
+            FileId,
+            Line,
+            Col,
+            RelatedKey,
+            RelatedParam,
+            RelatedInstUsr>;
+        using _required_insert_columns = ::sqlpp::detail::type_set<
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackParamEvidence_>, EntryId>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackParamEvidence_>, OwnerId>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackParamEvidence_>, ParamIndex>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackParamEvidence_>, Mode>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackParamEvidence_>, FileId>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackParamEvidence_>, Line>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackParamEvidence_>, Col>>;
+    };
+    export using CallbackParamEvidence =
+        ::sqlpp::table_t<CallbackParamEvidence_>;
+
+    export struct CallbackHandoffSites_SrcId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(src_id, srcId);
+    };
+    export struct CallbackHandoffSites_DstId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(dst_id, dstId);
+    };
+    export struct CallbackHandoffSites_SiteFileId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(site_file_id, siteFileId);
+    };
+    export struct CallbackHandoffSites_SiteLine_tag
+    {
+        SQLPP_NAME_TAG_GUTS(site_line, siteLine);
+    };
+    export struct CallbackHandoffSites_SiteCol_tag
+    {
+        SQLPP_NAME_TAG_GUTS(site_col, siteCol);
+    };
+    export struct CallbackHandoffSites_CalleeId_tag
+    {
+        SQLPP_NAME_TAG_GUTS(callee_id, calleeId);
+    };
+    export struct CallbackHandoffSites_ParamIndex_tag
+    {
+        SQLPP_NAME_TAG_GUTS(param_index, paramIndex);
+    };
+    export struct CallbackHandoffSites_InstUsr_tag
+    {
+        SQLPP_NAME_TAG_GUTS(inst_usr, instUsr);
+    };
+    export struct CallbackHandoffSites_SourceBits_tag
+    {
+        SQLPP_NAME_TAG_GUTS(source_bits, sourceBits);
+    };
+
+    /**
+     * @brief callback_handoff_sites 表列（回调交付事实：站点粒度、主体粒度）。
+     *
+     * @internal 一行读作：调用者 src_id 在（site_file_id, site_line, site_col）
+     *           这个调用点上，把目标 dst_id 交给了 callee_id 的第 param_index
+     *           个形参，依据是主体 inst_usr 的来源位 source_bits。主键前四列
+     *           就是 callback_reg 边的自然键，不引用自增的边编号；起点、目标、
+     *           接收方外键到符号并级联，站点文件外键到文件并级联。
+     */
+    export struct CallbackHandoffSites_
+    {
+        struct SrcId
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_SrcId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct DstId
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_DstId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct SiteFileId
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_SiteFileId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct SiteLine
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_SiteLine_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct SiteCol
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_SiteCol_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct CalleeId
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_CalleeId_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct ParamIndex
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_ParamIndex_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        struct InstUsr
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_InstUsr_tag;
+            using data_type = ::sqlpp::text;
+            using has_default = std::true_type;
+        };
+        struct SourceBits
+        {
+            using _sqlpp_name_tag = CallbackHandoffSites_SourceBits_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::false_type;
+        };
+        SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(
+            callback_handoff_sites,
+            callbackHandoffSites);
+        template <typename T>
+        using _table_columns = ::sqlpp::table_columns<
+            T,
+            SrcId,
+            DstId,
+            SiteFileId,
+            SiteLine,
+            SiteCol,
+            CalleeId,
+            ParamIndex,
+            InstUsr,
+            SourceBits>;
+        using _required_insert_columns = ::sqlpp::detail::type_set<
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackHandoffSites_>, SrcId>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackHandoffSites_>, DstId>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackHandoffSites_>, SiteFileId>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackHandoffSites_>, SiteLine>,
+            ::sqlpp::column_t<::sqlpp::table_t<CallbackHandoffSites_>, SiteCol>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackHandoffSites_>, CalleeId>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackHandoffSites_>, ParamIndex>,
+            ::sqlpp::
+                column_t<::sqlpp::table_t<CallbackHandoffSites_>, SourceBits>>;
+    };
+    export using CallbackHandoffSites = ::sqlpp::table_t<CallbackHandoffSites_>;
 
     export struct ContribEntries_EntryId_tag
     {

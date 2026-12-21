@@ -13,8 +13,8 @@ export module cg.test.incr;
 // TU 条目、仅 mtime 触碰、保 mtime 编辑对 --paranoid、
 // 编译命令摘要变化、--dry-run 写自由，以及 --dry-run
 // 计划计数与真实运行一致（parses 与 purgedFiles），外加
-// 缺陷修复回归：清除抬升的 tier-3 歧义（死类
-// 移除后重新解析被丢弃的调用点）覆盖主文件定义与
+// 缺陷修复回归：清除与存活类同名的死类后增量库
+// 与全量重建行行相同，覆盖主文件定义与
 // 头文件内联两种死类、分歧重复条目改变 main 的
 // 解析多重性（增与删）、先前已索引的 main
 // 消失（行变 Failed、内容哈希清空），以及 -I 拼写
@@ -22,7 +22,8 @@ export module cg.test.incr;
 // 无重复子图），外加 modules 语料的 import 闭包：编辑模块
 // 接口（改导出面）后 import 它的消费 TU 必须进闭包重解析
 // （import=modules 时代的包含），增量库与全量重建逐位等价，
-// 以及清扫复活的行生命周期：退役条目触发可达性清扫删掉的
+// 以及类型别名边目标按声明取身份的增量等价（改掉目标的定义体、把目标
+// 挪到另一个命名空间后边随之变化），以及清扫复活的行生命周期：退役条目触发可达性清扫删掉的
 // 头文件行，在新 TU 重新包含同一路径时按首见语义复活
 // （符号重挂、提交零外键失败、票账无零票行），外加覆盖
 // 末日对账的两档口径：部分观察者重读不得冤判别的条目仍在
@@ -205,6 +206,8 @@ namespace
         std::multiset<std::string>         imports;
         std::map<std::string, std::string> files;
         std::multiset<std::string>         template_side;
+        std::multiset<std::string>         callback_param_evidence;
+        std::multiset<std::string>         callback_handoff;
         std::multiset<std::string>         votes;
     };
 
@@ -414,6 +417,53 @@ namespace
                     row.static_receiver_key),
                 strip));
         }
+        // 回调形参证据表：符号编号换唯一键、文件编号换剥树根路径；条目
+        // 主文件随行（证据按贡献条目归属），命令摘要随副本树里的绝对路径
+        // 而变，不进投影。
+        for (const db::CallbackParamEvidenceRow& row :
+             store.all_callback_param_evidence())
+        {
+            out.callback_param_evidence.insert(strip_tree(
+                std::format(
+                    "entry {} | owner {} | inst {} | p{} | mode {} | site "
+                    "{}:{}:{} | rel {} | rp {} | rinst {}",
+                    path_of_id(file_of, row.entry_file_id),
+                    key_of.count(row.owner_id) ? key_of.at(row.owner_id)
+                                               : std::string{"?"},
+                    row.inst_usr,
+                    row.param_index,
+                    row.mode,
+                    path_of_id(file_of, row.file_id),
+                    row.line,
+                    row.col,
+                    row.related_key,
+                    row.related_param,
+                    row.related_inst_usr),
+                strip));
+        }
+        // 回调交付事实表：符号编号换唯一键、站点文件编号换剥树根路径；实例
+        // 编号与来源位随行。它随派发提交整表重写，逐行比对能暴露残留行。
+        for (const db::CallbackHandoffRow& row :
+             store.all_callback_handoff_sites())
+        {
+            out.callback_handoff.insert(strip_tree(
+                std::format(
+                    "src {} | dst {} | site {}:{}:{} | callee {} | p{} | inst "
+                    "{} | bits {}",
+                    key_of.count(row.src_id) ? key_of.at(row.src_id)
+                                             : std::string{"?"},
+                    key_of.count(row.dst_id) ? key_of.at(row.dst_id)
+                                             : std::string{"?"},
+                    path_of_id(file_of, row.site_file_id),
+                    row.site_line,
+                    row.site_col,
+                    key_of.count(row.callee_id) ? key_of.at(row.callee_id)
+                                                : std::string{"?"},
+                    row.param_index,
+                    row.inst_usr,
+                    row.source_bits),
+                strip));
+        }
         // 票表：每个符号的全部投票条目（按条目主文件计；命令摘要同上不进
         // 投影）。
         for (const db::FingerprintRow& fp : db::all_fingerprints(store))
@@ -515,6 +565,33 @@ namespace
                 false,
                 std::format(
                     "[{}] template side tables differ: '{}'",
+                    label,
+                    d));
+            return;
+        }
+        if (const std::string d = multiset_diff(
+                a.callback_param_evidence,
+                b.callback_param_evidence);
+            !d.empty())
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "[{}] callback param evidence differs: '{}'",
+                    label,
+                    d));
+            return;
+        }
+        if (const std::string d =
+                multiset_diff(a.callback_handoff, b.callback_handoff);
+            !d.empty())
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format(
+                    "[{}] callback handoff facts differ: '{}'",
                     label,
                     d));
             return;
@@ -1794,14 +1871,11 @@ namespace
         }
     }
 
-    // 清除抬升的 tier-3 歧义（实测复现）：
-    // 夹具的死 StaleStrategy 与 MomentumStrategy 在
-    // blend/decay/base_name 上相撞，干净 strategy.hpp 里
-    // 的 StrategyBase::smooth/name 体把依赖调用点当歧义丢弃。移除
-    // 死类清掉一个候选，点位变得可解析——
-    // 被丢的点位不留行，所以运行必须升级到全量
-    // 重解析覆盖（唯一等于全量重索引
-    // 重解析的状态），否则库永远少 3 条 calls 边。
+    // 清除与存活类同名的死类（实测语料）：夹具的死 StaleStrategy
+    // 与 MomentumStrategy 在 blend/decay/base_name 上相撞。调用边只
+    // 认精确匹配，模板体的依赖调用点只认实例体里采集到的精确证据，
+    // 裸名的候选从多个剩到一个不改变任何调用边的解析结果。移除死
+    // 类后增量库必须与全量重建行行相同，不因清除留下差额。
     constexpr std::string_view stale_class_decl =
         "// DEAD CLASS: an abandoned mean-reversion experiment; nothing "
         "instantiates\n// it and nothing calls its methods.\nclass "
@@ -1829,7 +1903,7 @@ namespace
         cg::test::check(
             r,
             text.find(block) != std::string::npos,
-            "purge-lift anchor block found");
+            "dead-class anchor block found");
         if (text.find(block) != std::string::npos)
         {
             write_file(p, text.replace(text.find(block), block.size(), ""));
@@ -1852,11 +1926,11 @@ namespace
         }
     }
 
-    void equiv_purge_lifted_ambiguity(R& r)
+    void equiv_dead_same_name_class_removed(R& r)
     {
         scenario(
             r,
-            "purge-lift",
+            "dead-class-removed",
             [&](const fs::path& tree)
             {
                 cut_anchor_block(
@@ -2943,10 +3017,18 @@ namespace
     // 清扫复活的行生命周期：可达性清扫删掉的文件行，同一路径再次
     // 成为解析输入时必须按首见语义复活（file_id_of 的 miss 分支重新
     // upsert 拿新 id）——清扫行删除时的缓存逐出保证路径→id 解析面
-    /// 按给定 TU 清单覆写树的 compile_commands.json。
+    /** @brief 编译数据库中单个主文件的完整命令覆盖项。 */
+    struct CdbCommandOverride
+    {
+        std::string_view file;
+        std::string_view command;
+    };
+
+    /// 按给定 TU 清单覆写树的 compile_commands.json；覆盖项按主文件名匹配。
     void write_cdb_listing(
-        const fs::path&                    tree,
-        std::initializer_list<const char*> tus)
+        const fs::path&                           tree,
+        std::initializer_list<const char*>        tus,
+        std::initializer_list<CdbCommandOverride> overrides = {})
     {
         std::string cdb = "[\n";
         bool        first = true;
@@ -2957,12 +3039,21 @@ namespace
                 cdb += ",\n";
             }
             first = false;
+            std::string command =
+                std::format("c++ -std=c++23 -I . -c {} -o {}.o", tu, tu);
+            for (const CdbCommandOverride& ov : overrides)
+            {
+                if (ov.file == tu)
+                {
+                    command = std::string{ov.command};
+                    break;
+                }
+            }
             cdb += std::format(
                 "  {{\"directory\": \".\", \"file\": \"{}\", "
-                "\"command\": \"c++ -std=c++23 -I . -c {} -o {}.o\"}}",
+                "\"command\": \"{}\"}}",
                 tu,
-                tu,
-                tu);
+                command);
         }
         write_file(tree / "compile_commands.json", cdb + "\n]\n");
     }
@@ -2980,6 +3071,22 @@ namespace
             }
         }
         return false;
+    }
+
+    /// 库内以给定后缀定位的文件行编号；缺行时为 0。
+    [[nodiscard]]
+    auto db_file_id_of_suffix(const fs::path& db, std::string_view suffix)
+        -> db::FileId
+    {
+        db::GraphStore store{db.string()};
+        for (const db::FileRow& fr : db::all_files(store))
+        {
+            if (fr.path.ends_with(suffix))
+            {
+                return fr.id;
+            }
+        }
+        return 0;
     }
 
     /// 库内是否有指定名符号挂在以后缀定位的文件行上。
@@ -3148,6 +3255,924 @@ namespace
             "symbols while the retired main stays gone");
         check_no_zero_vote_rows(r, db_inc);
     }
+
+    /** @brief 回调形参证据观测行（属主键、站点与贡献条目路径已展开）。 */
+    struct EvidenceProbeRow
+    {
+        std::string  owner_key;
+        std::string  inst_usr;
+        int          param_index = 0;
+        std::string  site_file;
+        int          line = 0;
+        int          col = 0;
+        int          mode = 0;
+        std::string  related_key;
+        int          related_param = -1;
+        std::string  related_inst_usr;
+        std::int64_t entry_id = 0;
+        std::string  entry_file;
+    };
+
+    /** @brief 读出库内全部回调形参证据并展开符号键与文件路径。 */
+    [[nodiscard]]
+    auto callback_evidence_rows(const fs::path& db_file)
+        -> std::vector<EvidenceProbeRow>
+    {
+        db::GraphStore                    store{db_file.string()};
+        std::map<db::FileId, std::string> file_path;
+        for (const db::FileRow& row : db::all_files(store))
+        {
+            file_path.emplace(row.id, row.path);
+        }
+        std::vector<EvidenceProbeRow> out;
+        for (const db::CallbackParamEvidenceRow& row :
+             store.all_callback_param_evidence())
+        {
+            const auto owner = db::get_symbol(store, row.owner_id);
+            const auto site = file_path.find(row.file_id);
+            const auto entry = file_path.find(row.entry_file_id);
+            out.push_back(
+                {.owner_key = owner ? owner->unique_key : std::string{},
+                 .inst_usr = row.inst_usr,
+                 .param_index = row.param_index,
+                 .site_file =
+                     site != file_path.end() ? site->second : std::string{},
+                 .line = row.line,
+                 .col = row.col,
+                 .mode = row.mode,
+                 .related_key = row.related_key,
+                 .related_param = row.related_param,
+                 .related_inst_usr = row.related_inst_usr,
+                 .entry_id = row.entry_id,
+                 .entry_file =
+                     entry != file_path.end() ? entry->second : std::string{}});
+        }
+        return out;
+    }
+
+    /** @brief 一条证据观测的完整文本签名（含实例、站点坐标与条目身份）。 */
+    [[nodiscard]]
+    auto evidence_probe_signature(const EvidenceProbeRow& row) -> std::string
+    {
+        return std::format(
+            "{}|{}|p{}|{}|{}|{}|{}|rel:{}|rp:{}|rinst:{}|entry:{}|{}",
+            row.owner_key,
+            row.inst_usr,
+            row.param_index,
+            row.mode,
+            row.site_file,
+            row.line,
+            row.col,
+            row.related_key,
+            row.related_param,
+            row.related_inst_usr,
+            row.entry_id,
+            row.entry_file);
+    }
+
+    /** @brief 统计指定属主、条目后缀与种类的证据行数。 */
+    [[nodiscard]]
+    auto count_callback_evidence(
+        const std::vector<EvidenceProbeRow>& rows,
+        std::string_view                     owner_needle,
+        std::string_view                     entry_suffix,
+        int                                  mode) -> std::size_t
+    {
+        std::size_t count = 0;
+        for (const EvidenceProbeRow& row : rows)
+        {
+            if (row.owner_key.find(owner_needle) != std::string::npos
+                && row.entry_file.ends_with(entry_suffix) && row.mode == mode)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /** @brief 证据行里是否存在指定属主、条目后缀、种类与目标键片段的记录。 */
+    [[nodiscard]]
+    auto has_callback_evidence_row(
+        const std::vector<EvidenceProbeRow>& rows,
+        std::string_view                     owner_needle,
+        std::string_view                     entry_suffix,
+        int                                  mode,
+        std::string_view                     related_needle,
+        int                                  related_param,
+        std::string_view                     site_suffix) -> bool
+    {
+        for (const EvidenceProbeRow& row : rows)
+        {
+            if (row.owner_key.find(owner_needle) != std::string::npos
+                && row.entry_file.ends_with(entry_suffix) && row.mode == mode
+                && row.related_key.find(related_needle) != std::string::npos
+                && row.related_param == related_param
+                && row.site_file.ends_with(site_suffix))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 写入含回调形参证据的头文件共享读者语料（头文件与编译数据库）。
+     *
+     * @param tree      语料根目录。
+     * @param a_forward 为真时 a.cpp 的命令定义 FORWARD_HOOK（走转交分支）。
+     * @param tus       编译数据库里的主文件清单（a.cpp/b.cpp/c.cpp）。
+     */
+    void write_callback_evidence_corpus(
+        const fs::path&                    tree,
+        const bool                         a_forward,
+        std::initializer_list<const char*> tus)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "cb.hpp",
+            "#pragma once\n"
+            "#include <functional>\n"
+            "\n"
+            "using Hook = std::function<void()>;\n"
+            "\n"
+            "inline void take_hook(Hook cb) { (void)cb; }\n"
+            "\n"
+            "inline Hook g_hook_slot;\n"
+            "\n"
+            "inline void install_hook(Hook cb)\n"
+            "{\n"
+            "#ifdef FORWARD_HOOK\n"
+            "    take_hook(std::move(cb));\n"
+            "#else\n"
+            "    g_hook_slot = std::move(cb);\n"
+            "#endif\n"
+            "}\n");
+        if (!a_forward)
+        {
+            write_cdb_listing(tree, tus);
+            return;
+        }
+        const std::string forward_command =
+            "c++ -std=c++23 -I . -DFORWARD_HOOK -c a.cpp -o a.cpp.o";
+        write_cdb_listing(
+            tree,
+            tus,
+            {CdbCommandOverride{"a.cpp", std::string_view{forward_command}}});
+    }
+
+    /** @brief 写入共享头文件的三个读者源文件。 */
+    void write_callback_evidence_readers(const fs::path& tree)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "a.cpp",
+            "#include \"cb.hpp\"\n"
+            "int a_anchor() { return 0; }\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"cb.hpp\"\n"
+            "int b_anchor() { return 0; }\n");
+        write_file(
+            tree / "c.cpp",
+            "#include \"cb.hpp\"\n"
+            "int c_anchor() { return 0; }\n");
+    }
+
+    /**
+     * @brief 共享头文件的回调形参证据：按条目替换、按文件清除与符号复活。
+     *
+     * @internal 同一头文件内联函数被两个宏上下文不同的读者看到时，各条目
+     *           各记自己的证据行；改一个读者只替换该条目，另一读者的行与
+     *           符号票保留；头文件改写按证据文件清除后重发；最后读者离开
+     *           后符号与证据删除，新读者重新包含时复活。
+     */
+    void behavior_callback_param_evidence_shared_header(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "callback evidence shared-header skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-evidence"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        const fs::path  db_inc = base / "inc.db";
+        write_callback_evidence_readers(tree);
+        write_callback_evidence_corpus(tree, true, {"a.cpp", "b.cpp"});
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "callback evidence baseline indexes full and clean");
+        cg::test::check(
+            r,
+            db_symbol_in_file(db_inc, "install_hook", "/cb.hpp"),
+            "shared header function symbol is present after baseline");
+        const std::vector<EvidenceProbeRow> initial =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            initial.size() == 2
+                && count_callback_evidence(
+                       initial,
+                       "|install_hook|",
+                       "/a.cpp",
+                       db::callback_param_mode_forwarded)
+                       == 1
+                && count_callback_evidence(
+                       initial,
+                       "|install_hook|",
+                       "/b.cpp",
+                       db::callback_param_mode_stored)
+                       == 1,
+            "two readers in different macro contexts record their own "
+            "evidence rows");
+        cg::test::check(
+            r,
+            has_callback_evidence_row(
+                initial,
+                "|install_hook|",
+                "/a.cpp",
+                db::callback_param_mode_forwarded,
+                "|take_hook|",
+                0,
+                "/cb.hpp")
+                && has_callback_evidence_row(
+                    initial,
+                    "|install_hook|",
+                    "/b.cpp",
+                    db::callback_param_mode_stored,
+                    "",
+                    -1,
+                    "/cb.hpp"),
+            "forwarded and stored evidence rows keep their target details and "
+            "header site");
+
+        append_file(tree / "a.cpp", "int a_touched() { return 1; }\n");
+        write_callback_evidence_corpus(tree, false, {"a.cpp", "b.cpp"});
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0,
+            "editing one reader re-indexes incrementally and cleanly");
+        const std::vector<EvidenceProbeRow> after_a =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            count_callback_evidence(
+                after_a,
+                "|install_hook|",
+                "/a.cpp",
+                db::callback_param_mode_forwarded)
+                    == 0
+                && count_callback_evidence(
+                       after_a,
+                       "|install_hook|",
+                       "/a.cpp",
+                       db::callback_param_mode_stored)
+                       == 1
+                && count_callback_evidence(
+                       after_a,
+                       "|install_hook|",
+                       "/b.cpp",
+                       db::callback_param_mode_stored)
+                       == 1,
+            "per-entry replacement removes the old branch and keeps the other "
+            "reader's evidence");
+        cg::test::check(
+            r,
+            db_symbol_in_file(db_inc, "install_hook", "/cb.hpp"),
+            "the shared header symbol stays alive while another reader "
+            "remains");
+
+        append_file(tree / "cb.hpp", "// touched header\n");
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0,
+            "rewriting the shared header re-indexes both readers cleanly");
+        const std::vector<EvidenceProbeRow> after_header =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            after_header.size() == 2
+                && count_callback_evidence(
+                       after_header,
+                       "|install_hook|",
+                       "/a.cpp",
+                       db::callback_param_mode_stored)
+                       == 1
+                && count_callback_evidence(
+                       after_header,
+                       "|install_hook|",
+                       "/b.cpp",
+                       db::callback_param_mode_stored)
+                       == 1,
+            "header rewrite clears evidence by site file and re-emits rows "
+            "for every reader");
+
+        write_file(tree / "b.cpp", "int b_anchor() { return 0; }\n");
+        const cg::graph::IndexSummary fourth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fourth.mode == "incremental" && fourth.failed == 0,
+            "removing the include from one reader indexes cleanly");
+        const std::vector<EvidenceProbeRow> after_b =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            after_b.size() == 1
+                && count_callback_evidence(
+                       after_b,
+                       "|install_hook|",
+                       "/a.cpp",
+                       db::callback_param_mode_stored)
+                       == 1
+                && count_callback_evidence(
+                       after_b,
+                       "|install_hook|",
+                       "/b.cpp",
+                       db::callback_param_mode_stored)
+                       == 0
+                && db_symbol_in_file(db_inc, "install_hook", "/cb.hpp"),
+            "dropping one reader removes only its evidence while the last "
+            "reader keeps the symbol");
+
+        write_file(tree / "a.cpp", "int a_anchor() { return 0; }\n");
+        const cg::graph::IndexSummary fifth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fifth.mode == "incremental" && fifth.failed == 0,
+            "removing the last reader indexes cleanly");
+        cg::test::check(
+            r,
+            callback_evidence_rows(db_inc).empty()
+                && !db_symbol_in_file(db_inc, "install_hook", "/cb.hpp"),
+            "last reader leaving deletes the shared function symbol and "
+            "cascades its evidence rows");
+
+        write_callback_evidence_corpus(
+            tree,
+            false,
+            {"a.cpp", "b.cpp", "c.cpp"});
+        const cg::graph::IndexSummary sixth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            sixth.mode == "incremental" && sixth.failed == 0,
+            "re-including the swept header from a new reader indexes cleanly");
+        const std::vector<EvidenceProbeRow> revived =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            revived.size() == 1
+                && db_symbol_in_file(db_inc, "install_hook", "/cb.hpp")
+                && count_callback_evidence(
+                       revived,
+                       "|install_hook|",
+                       "/c.cpp",
+                       db::callback_param_mode_stored)
+                       == 1,
+            "swept header symbol and evidence revive for the new reader");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference(r, base, tree, db_inc, "callback-evidence");
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence_shared_header{
+        "incr.callback_param_evidence.shared_header",
+        &behavior_callback_param_evidence_shared_header};
+
+    /**
+     * @brief 写入混合 C/C++ 回调形参证据语料的头文件：C++ 分支定义函数
+     *        包装形参的转交证据，公共分支定义函数指针形参的存储与转交证据。
+     */
+    void write_mixed_callback_evidence_header(const fs::path& tree)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "mix_cb.hpp",
+            "#pragma once\n"
+            "#ifdef __cplusplus\n"
+            "#include <functional>\n"
+            "#include <utility>\n"
+            "using MixCppHook = std::function<void()>;\n"
+            "inline void mix_cpp_take(MixCppHook cb) { (void)cb; }\n"
+            "inline void mix_cpp_install(MixCppHook cb)\n"
+            "{\n"
+            "    mix_cpp_take(std::move(cb));\n"
+            "}\n"
+            "#endif\n"
+            "\n"
+            "typedef void (*MixPlainHook)(void);\n"
+            "static MixPlainHook g_mix_plain_slot = 0;\n"
+            "static inline void mix_plain_take(MixPlainHook cb) { (void)cb; }\n"
+            "static inline void mix_plain_install(MixPlainHook cb)\n"
+            "{\n"
+            "    g_mix_plain_slot = cb;\n"
+            "}\n"
+            "static inline void mix_plain_forward(MixPlainHook cb)\n"
+            "{\n"
+            "    mix_plain_take(cb);\n"
+            "}\n");
+    }
+
+    /** @brief 写入混合 C/C++ 语料的三个读者源文件。 */
+    void write_mixed_callback_evidence_readers(
+        const fs::path& tree,
+        const bool      a_includes,
+        const bool      b_includes,
+        const bool      c_present)
+    {
+        write_file(
+            tree / "a.c",
+            a_includes ? "#include \"mix_cb.hpp\"\n"
+                         "int a_anchor(void) { return 0; }\n"
+                       : "int a_anchor(void) { return 0; }\n");
+        write_file(
+            tree / "b.cpp",
+            b_includes ? "#include \"mix_cb.hpp\"\n"
+                         "int b_anchor() { return 0; }\n"
+                       : "int b_anchor() { return 0; }\n");
+        if (c_present)
+        {
+            write_file(
+                tree / "c.cpp",
+                "#include \"mix_cb.hpp\"\n"
+                "int c_anchor() { return 0; }\n");
+        }
+    }
+
+    /** @brief 混合 C/C++ 语料的编译数据库：a.c 用 C 编译器，其余用 C++。 */
+    void write_mixed_callback_evidence_cdb(
+        const fs::path&                    tree,
+        std::initializer_list<const char*> tus)
+    {
+        write_cdb_listing(
+            tree,
+            tus,
+            {CdbCommandOverride{
+                "a.c",
+                std::string_view{"cc -I . -std=c11 -c a.c -o a.o"}}});
+    }
+
+    /**
+     * @brief 混合 C/C++ 共享头文件的回调形参证据生命周期。
+     *
+     * @internal 头文件在 __cplusplus 分支内定义函数包装形参的转交证据，公共
+     *           分支定义函数指针形参的存储与转交证据；C 与 C++ 两个读者都
+     *           包含它。验证改一个读者时另一读者的证据与符号保留、移除最后
+     *           读者后删除、头文件改写按证据文件清除重发、重新包含后复活，
+     *           并与全量重建逐表一致。
+     */
+    void behavior_callback_param_evidence_mixed_c_cxx(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "mixed callback evidence skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-evidence-mixed"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        const fs::path  db_inc = base / "inc.db";
+        const int       stored = db::callback_param_mode_stored;
+        const int       forwarded = db::callback_param_mode_forwarded;
+        write_mixed_callback_evidence_header(tree);
+        write_mixed_callback_evidence_readers(tree, true, true, false);
+        write_mixed_callback_evidence_cdb(tree, {"a.c", "b.cpp"});
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "mixed callback evidence baseline indexes full and clean");
+        cg::test::check(
+            r,
+            db_symbol_in_file(db_inc, "mix_plain_install", "/mix_cb.hpp")
+                && db_symbol_in_file(db_inc, "mix_cpp_install", "/mix_cb.hpp"),
+            "C and C++ readers both resolve the shared header functions");
+        const std::vector<EvidenceProbeRow> initial =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            initial.size() == 5
+                && count_callback_evidence(
+                       initial,
+                       "|mix_plain_install|",
+                       "/a.c",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       initial,
+                       "|mix_plain_forward|",
+                       "/a.c",
+                       forwarded)
+                       == 1
+                && count_callback_evidence(
+                       initial,
+                       "|mix_plain_install|",
+                       "/b.cpp",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       initial,
+                       "|mix_plain_forward|",
+                       "/b.cpp",
+                       forwarded)
+                       == 1
+                && count_callback_evidence(
+                       initial,
+                       "|mix_cpp_install|",
+                       "/b.cpp",
+                       forwarded)
+                       == 1,
+            "C reader and C++ reader each record their own evidence rows");
+        cg::test::check(
+            r,
+            has_callback_evidence_row(
+                initial,
+                "|mix_plain_forward|",
+                "/a.c",
+                forwarded,
+                "|mix_plain_take|",
+                0,
+                "/mix_cb.hpp")
+                && has_callback_evidence_row(
+                    initial,
+                    "|mix_cpp_install|",
+                    "/b.cpp",
+                    forwarded,
+                    "|mix_cpp_take|",
+                    0,
+                    "/mix_cb.hpp"),
+            "C and C++ forwarded rows keep resolved targets and header "
+            "sites");
+
+        append_file(tree / "mix_cb.hpp", "// touched mixed header\n");
+        const cg::graph::IndexSummary rewritten = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            rewritten.mode == "incremental" && rewritten.failed == 0,
+            "rewriting the mixed header re-indexes cleanly");
+        const std::vector<EvidenceProbeRow> after_header =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            after_header.size() == 5
+                && count_callback_evidence(
+                       after_header,
+                       "|mix_plain_install|",
+                       "/a.c",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       after_header,
+                       "|mix_cpp_install|",
+                       "/b.cpp",
+                       forwarded)
+                       == 1,
+            "mixed header rewrite clears evidence by site file and re-emits "
+            "rows for both readers");
+
+        append_file(tree / "b.cpp", "int b_touched() { return 1; }\n");
+        const cg::graph::IndexSummary edited = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            edited.mode == "incremental" && edited.failed == 0
+                && edited.stale == 1,
+            "editing the C++ reader reparses only that entry");
+        const std::vector<EvidenceProbeRow> after_edit =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            after_edit.size() == 5
+                && count_callback_evidence(
+                       after_edit,
+                       "|mix_plain_install|",
+                       "/a.c",
+                       stored)
+                       == 1
+                && has_callback_evidence_row(
+                    after_edit,
+                    "|mix_plain_forward|",
+                    "/a.c",
+                    forwarded,
+                    "|mix_plain_take|",
+                    0,
+                    "/mix_cb.hpp")
+                && db_symbol_in_file(
+                    db_inc,
+                    "mix_plain_install",
+                    "/mix_cb.hpp"),
+            "the C reader's evidence and shared symbol stay while another "
+            "entry is replaced");
+
+        write_mixed_callback_evidence_readers(tree, true, false, false);
+        const cg::graph::IndexSummary dropped_cpp = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped_cpp.mode == "incremental" && dropped_cpp.failed == 0,
+            "dropping the C++ reader indexes cleanly");
+        const std::vector<EvidenceProbeRow> after_drop_cpp =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            after_drop_cpp.size() == 2
+                && count_callback_evidence(
+                       after_drop_cpp,
+                       "|mix_plain_install|",
+                       "/a.c",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       after_drop_cpp,
+                       "|mix_plain_forward|",
+                       "/a.c",
+                       forwarded)
+                       == 1
+                && count_callback_evidence(
+                       after_drop_cpp,
+                       "|mix_plain_install|",
+                       "/b.cpp",
+                       stored)
+                       == 0
+                && !db_symbol_in_file(db_inc, "mix_cpp_install", "/mix_cb.hpp")
+                && db_symbol_in_file(
+                    db_inc,
+                    "mix_plain_install",
+                    "/mix_cb.hpp"),
+            "dropping the C++ reader removes its rows and C++-only symbol "
+            "while the C reader keeps the shared symbol");
+
+        write_mixed_callback_evidence_readers(tree, false, false, false);
+        const cg::graph::IndexSummary dropped_c = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            dropped_c.mode == "incremental" && dropped_c.failed == 0,
+            "dropping the last reader indexes cleanly");
+        cg::test::check(
+            r,
+            callback_evidence_rows(db_inc).empty()
+                && !db_symbol_in_file(
+                    db_inc,
+                    "mix_plain_install",
+                    "/mix_cb.hpp")
+                && !db_symbol_in_file(db_inc, "mix_cpp_install", "/mix_cb.hpp"),
+            "last reader leaving deletes the shared symbols and cascades "
+            "the evidence rows");
+
+        write_mixed_callback_evidence_readers(tree, true, false, true);
+        write_mixed_callback_evidence_cdb(tree, {"a.c", "b.cpp", "c.cpp"});
+        const cg::graph::IndexSummary revived = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            revived.mode == "incremental" && revived.failed == 0,
+            "re-including the mixed header from new readers indexes cleanly");
+        const std::vector<EvidenceProbeRow> rows_revived =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            rows_revived.size() == 5
+                && db_symbol_in_file(db_inc, "mix_plain_install", "/mix_cb.hpp")
+                && db_symbol_in_file(db_inc, "mix_cpp_install", "/mix_cb.hpp")
+                && count_callback_evidence(
+                       rows_revived,
+                       "|mix_plain_install|",
+                       "/a.c",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       rows_revived,
+                       "|mix_plain_install|",
+                       "/c.cpp",
+                       stored)
+                       == 1
+                && count_callback_evidence(
+                       rows_revived,
+                       "|mix_cpp_install|",
+                       "/c.cpp",
+                       forwarded)
+                       == 1,
+            "swept mixed-header symbols and evidence revive for new C and C++ "
+            "readers");
+        check_no_zero_vote_rows(r, db_inc);
+        compare_full_reference(r, base, tree, db_inc, "callback-mixed");
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence_mixed_c_cxx{
+        "incr.callback_param_evidence.mixed_c_cxx",
+        &behavior_callback_param_evidence_mixed_c_cxx};
+
+    // 与主文件清扫复活用例同族：头文件随唯一读者入库（条目带回调形参
+    // 证据）→ 读者退役触发清扫（主文件行、头行与证据一起删）→ 同一主
+    // 文件重新入列：行复活、证据重挂、提交零外键失败、票账无零票行。
+    // 条目证据的 entry_id 指向主文件行，提交若沿用视图里的死编号，写
+    // 贡献条目即整笔回滚，以异常形态显形。
+    void behavior_swept_entry_with_callback_evidence_resurrects(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "swept entry with callback evidence resurrection skipped: no "
+                "clang driver");
+            return;
+        }
+        const int            stored = db::callback_param_mode_stored;
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "sweep-resurrect-evidence"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "cb_hook.hpp",
+            "#pragma once\n"
+            "#include <functional>\n"
+            "\n"
+            "using Hook = std::function<void()>;\n"
+            "\n"
+            "inline Hook g_swept_slot;\n"
+            "\n"
+            "inline void install_swept_hook(Hook cb)\n"
+            "{\n"
+            "    g_swept_slot = std::move(cb);\n"
+            "}\n");
+        write_file(
+            tree / "alpha.cpp",
+            "#include \"cb_hook.hpp\"\n"
+            "int alpha_anchor()\n"
+            "{\n"
+            "    install_swept_hook([] {});\n"
+            "    return 0;\n"
+            "}\n");
+        write_file(tree / "beta.cpp", "int beta_run() { return 1; }\n");
+        const fs::path db_inc = base / "inc.db";
+
+        // 第一幕：alpha（唯一读者）+ beta 入库，条目证据挂在头文件站点。
+        write_cdb_listing(tree, {"alpha.cpp", "beta.cpp"});
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "evidence sweep-resurrect baseline indexes full and clean");
+        cg::test::check(
+            r,
+            count_callback_evidence(
+                callback_evidence_rows(db_inc),
+                "install_swept_hook",
+                "/alpha.cpp",
+                stored)
+                == 1,
+            "baseline stores the entry's callback parameter evidence under "
+            "the header site");
+
+        // 第二幕：alpha 退役——主文件行、头行与条目证据一起被清扫。
+        write_cdb_listing(tree, {"beta.cpp"});
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && callback_evidence_rows(db_inc).empty()
+                && !db_has_file_suffix(db_inc, "/alpha.cpp")
+                && !db_has_file_suffix(db_inc, "/cb_hook.hpp"),
+            "retiring the only referencing entry sweeps the main file, the "
+            "header and their evidence rows");
+
+        // 第三幕：同一主文件重新入列——行复活、证据重挂、外键列全部指
+        // 向活行。
+        write_cdb_listing(tree, {"beta.cpp", "alpha.cpp"});
+        bool                    commit_blew = false;
+        cg::graph::IndexSummary third{};
+        try
+        {
+            third = index_tree(tree, db_inc);
+        }
+        catch (...)
+        {
+            commit_blew = true;
+        }
+        cg::test::check(
+            r,
+            !commit_blew && third.mode == "incremental" && third.failed == 0,
+            std::format(
+                "swept main file with callback evidence commits cleanly "
+                "(exception {}, mode {}, failed {})",
+                commit_blew,
+                third.mode,
+                third.failed));
+        const std::vector<EvidenceProbeRow> rows_revived =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            db_has_file_suffix(db_inc, "/cb_hook.hpp")
+                && db_has_file_suffix(db_inc, "/alpha.cpp")
+                && rows_revived.size() == 1
+                && count_callback_evidence(
+                       rows_revived,
+                       "install_swept_hook",
+                       "/alpha.cpp",
+                       stored)
+                       == 1
+                && rows_revived.front().entry_file.ends_with("/alpha.cpp"),
+            "swept main file resurrects and its entry re-records the "
+            "callback evidence");
+
+        // 第四幕：新主文件先入列占到更大的文件编号。alpha 在第一幕首个
+        // 入列、编号最小，此后复活分配到的是新高位编号，与死编号必不相
+        // 同——否则带死编号的旧写法可能蒙混过关。
+        write_file(tree / "gamma.cpp", "int gamma_run() { return 2; }\n");
+        write_cdb_listing(tree, {"beta.cpp", "alpha.cpp", "gamma.cpp"});
+        const cg::graph::IndexSummary fourth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fourth.mode == "incremental" && fourth.failed == 0,
+            "watermark main file indexes cleanly after resurrection");
+        const db::FileId alive_id = db_file_id_of_suffix(db_inc, "/alpha.cpp");
+        cg::test::check(
+            r,
+            alive_id > 0,
+            "alpha file row is alive before the parse-time deletion");
+
+        // 第五幕：带证据的主文件在重解析时被删行再复活。改写 alpha 使其
+        // 陈旧重解析，注入接缝在提交开锁前删掉它的文件行——提交段按新
+        // 编号重登记，证据与条目溯源指向复活后的编号，无外键失败。
+        write_file(
+            tree / "alpha.cpp",
+            "#include \"cb_hook.hpp\"\n"
+            "int alpha_anchor()\n"
+            "{\n"
+            "    install_swept_hook([] {});\n"
+            "    return 0;\n"
+            "}\n"
+            "\n"
+            "// resurrection probe line\n");
+        write_cdb_listing(tree, {"beta.cpp", "alpha.cpp", "gamma.cpp"});
+        bool                    fifth_blew = false;
+        cg::graph::IndexSummary fifth{};
+        {
+            const cg::test::EnvScope victim{
+                "CCG_TEST_INDEX_DELETE_BEFORE_COMMIT"};
+            // 注入值按库内拼写取树内规范化路径：索引输入以相对树入库时，
+            // 库内文件行键也是同一相对拼写，取绝对路径会匹配不上。
+            victim.set(
+                cg::util::norm_path((tree / "alpha.cpp").generic_string()));
+            try
+            {
+                fifth = index_tree(tree, db_inc);
+            }
+            catch (...)
+            {
+                fifth_blew = true;
+            }
+        }
+        const db::FileId revived_id =
+            db_file_id_of_suffix(db_inc, "/alpha.cpp");
+        const std::vector<EvidenceProbeRow> rows_after =
+            callback_evidence_rows(db_inc);
+        cg::test::check(
+            r,
+            !fifth_blew && fifth.mode == "incremental" && fifth.failed == 0,
+            std::format(
+                "parse-time deleted main file with callback evidence commits "
+                "cleanly (exception {}, mode {}, failed {})",
+                fifth_blew,
+                fifth.mode,
+                fifth.failed));
+        cg::test::check(
+            r,
+            alive_id > 0 && revived_id > 0 && revived_id != alive_id,
+            std::format(
+                "re-registered main file row changes its id (before {}, "
+                "after {})",
+                alive_id,
+                revived_id));
+        cg::test::check(
+            r,
+            db_has_file_suffix(db_inc, "/alpha.cpp")
+                && count_callback_evidence(
+                       rows_after,
+                       "install_swept_hook",
+                       "/alpha.cpp",
+                       stored)
+                       == 1
+                && rows_after.front().entry_file.ends_with("/alpha.cpp"),
+            "callback evidence re-records under the resurrected main file "
+            "entry");
+        check_no_zero_vote_rows(r, db_inc);
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence_swept_resurrect{
+        "incr.callback_param_evidence.swept_resurrect",
+        &behavior_swept_entry_with_callback_evidence_resurrects};
 
     // ---------------------------------------------------- 覆盖末日对账
     //
@@ -3654,17 +4679,13 @@ namespace
     }
 
     // 同样的清除但死类完全内联在头文件里：类的方法符号于是属于
-    // 非 main 文件，其陈旧只能经存储层的头文件
-    // 重写覆盖清除进入运行——歧义探针过去
-    // 在看不见它的状态下运行。移除内联类把干净
-    // strategy.hpp 模板体里的 tier-3 点位丢着，而全新
-    // 全量重索引解析了它们（增量 94 对全量 97 条边），
-    // 静默且永久。探针也必须吃到覆盖清除集，这样
-    // 运行像主文件定义变体那样升级到全量重解析覆盖。
-    void equiv_purge_lifted_ambiguity_header(R& r)
+    // 非 main 文件，其陈旧只能经存储层的头文件重写覆盖清除进入运
+    // 行。移除内联类后增量库必须与全量重建行行相同，解析范围保持
+    // 在包含闭包（重解析数恰为 2）。
+    void equiv_dead_same_name_class_removed_in_header(R& r)
     {
         cg::test::ScratchDir scratch{
-            fs::path{"ccg-incr-scratch"} / "purge-lift-hdr"};
+            fs::path{"ccg-incr-scratch"} / "dead-class-removed-hdr"};
         const fs::path& base = scratch.base;
         const fs::path  tree = base / "tree";
         copy_tree(fs::path{std::string_view{fixture_dir}}, tree);
@@ -3692,7 +4713,7 @@ namespace
             cg::test::check(
                 r,
                 at != std::string::npos,
-                "purge-lift-hdr declaration block found");
+                "dead-class-removed-hdr declaration block found");
             shaped = at != std::string::npos;
             if (shaped)
             {
@@ -3712,7 +4733,7 @@ namespace
             cg::test::check(
                 r,
                 at != std::string::npos,
-                "purge-lift-hdr definition block found");
+                "dead-class-removed-hdr definition block found");
             shaped = at != std::string::npos;
             if (shaped)
             {
@@ -3729,11 +4750,12 @@ namespace
         cg::test::check(
             r,
             first.mode == "full" && first.failed == 0,
-            "purge-lift-hdr baseline indexes full and clean");
+            "dead-class-removed-hdr baseline indexes full and clean");
 
-        // 只从头文件移除内联死类：main 的
-        // 内容从不变，所以没有覆盖清除喂给
-        // 探针的话，没有东西重新解析干净的模板体。
+        // 只从头文件移除内联死类：改动的
+        // 头文件被两个主文件包含，解析范围
+        // 就是它的包含闭包（重解析数恰为 2）；
+        // 清除不扩大解析范围。
         {
             const fs::path    hpp = tree / "strategy" / "momentum.hpp";
             std::string       text = read_file(hpp);
@@ -3744,7 +4766,7 @@ namespace
             cg::test::check(
                 r,
                 end != std::string::npos,
-                "purge-lift-hdr inline block found");
+                "dead-class-removed-hdr inline block found");
             shaped = end != std::string::npos;
             if (shaped)
             {
@@ -3761,12 +4783,12 @@ namespace
             second.mode == "incremental" && second.failed == 0
                 && second.stale == 2,
             std::format(
-                "purge-lift-hdr keeps the parse scope at the include "
+                "dead-class-removed-hdr keeps the parse scope at the include "
                 "closure (stale {}, want 2; the former full-coverage "
                 "escalation reparse is deleted)",
                 second.stale));
 
-        compare_full_reference(r, base, tree, db_inc, "purge-lift-hdr");
+        compare_full_reference(r, base, tree, db_inc, "dead-class-removed-hdr");
     }
 
     /// 虚派发边总数。
@@ -4401,12 +5423,12 @@ namespace
                 settled.stale));
     }
 
-    const cg::test::Registrar reg_lift{
-        "incr.equiv.purge_lifted_ambiguity",
-        &equiv_purge_lifted_ambiguity};
-    const cg::test::Registrar reg_lifthdr{
-        "incr.equiv.purge_lifted_ambiguity_header",
-        &equiv_purge_lifted_ambiguity_header};
+    const cg::test::Registrar reg_deadclass{
+        "incr.equiv.dead_same_name_class_removed",
+        &equiv_dead_same_name_class_removed};
+    const cg::test::Registrar reg_deadclasshdr{
+        "incr.equiv.dead_same_name_class_removed_in_header",
+        &equiv_dead_same_name_class_removed_in_header};
     const cg::test::Registrar reg_dupmult{
         "incr.equiv.dup_entry_multiplicity",
         &equiv_dup_entry_multiplicity};
@@ -4465,6 +5487,202 @@ namespace
         "incr.equiv.lambda_line_key_drift",
         &equiv_lambda_line_key_drift};
 
+    // ------------------------------------------ 类型别名边目标
+    //
+    // 类型别名边的目标按声明取身份：改掉目标的定义体、把目标挪到另一个
+    // 命名空间、把目标连同声明它的头文件一起删掉后增量索引，别名边随之
+    // 变化，并与全量重建逐行相同。
+    //
+    // 语料（write_alias_target_corpus）：target.hpp 在 `thing_ns` 命名空间里
+    // 定义记录 Thing；alias.hpp 包含它并起两个别名（Handle = Thing、Ptr =
+    // Thing*）；两个主文件都包含 alias.hpp。别名边只在 alias.hpp 里发射，
+    // 每条被两个主文件各观察到一次、折叠成一行。删掉 target.hpp 后两个主
+    // 文件都解析失败，这一步的全量参照天然带着这两个失败，走允许合法失
+    // 败形态的比较（compare_full_reference_dirty）。
+
+    /**
+     * @brief 写出类型别名目标语料：Thing 定义在 thing_ns 里，成员表为 body。
+     */
+    void write_alias_target_corpus(
+        const fs::path&  tree,
+        std::string_view thing_ns,
+        std::string_view body)
+    {
+        const std::string ns{thing_ns};
+        write_file(
+            tree / "target.hpp",
+            "#pragma once\nnamespace " + ns + " {\nstruct Thing { "
+                + std::string{body} + " };\n}\n");
+        write_file(
+            tree / "alias.hpp",
+            "#pragma once\n#include \"target.hpp\"\nusing Handle = " + ns
+                + "::Thing;\nusing Ptr = " + ns + "::Thing*;\n");
+        write_file(
+            tree / "use_a.cpp",
+            "#include \"alias.hpp\"\nint use_a() { Handle h{}; return h.v; }\n");
+        write_file(
+            tree / "use_b.cpp",
+            "#include \"alias.hpp\"\nint use_b() { Ptr p = nullptr; return p ? 1 : 0; }\n");
+        write_file(
+            tree / "compile_commands.json",
+            "[\n"
+            "  {\"directory\": \".\", \"file\": \"use_a.cpp\", "
+            "\"command\": \"c++ -std=c++23 -I . -c use_a.cpp -o use_a.o\"},\n"
+            "  {\"directory\": \".\", \"file\": \"use_b.cpp\", "
+            "\"command\": \"c++ -std=c++23 -I . -c use_b.cpp -o use_b.o\"}\n"
+            "]");
+    }
+
+    /**
+     * @brief 起点别名（唯一键以 src_key_prefix 开头）的类型别名边的目标
+     *        唯一键；没有这种边时为空串。
+     */
+    [[nodiscard]]
+    auto type_alias_edge_target_key(
+        db::GraphStore&  store,
+        std::string_view src_key_prefix) -> std::string
+    {
+        for (const db::EdgeRow& e :
+             db::edges_of_type(store, db::EdgeType::TypeAlias))
+        {
+            const auto src = db::get_symbol(store, e.src);
+            const auto dst = db::get_symbol(store, e.dst);
+            if (src && dst && src->unique_key.starts_with(src_key_prefix))
+            {
+                return dst->unique_key;
+            }
+        }
+        return {};
+    }
+
+    /**
+     * @brief 增量库的类型别名边终点断言：两个别名都连到 `thing_ns` 命名空间
+     *        里 target.hpp 中的 Thing，把握 1.0。
+     */
+    void check_alias_edges_to(
+        R&               r,
+        const fs::path&  db_file,
+        std::string_view thing_ns,
+        std::string_view label)
+    {
+        db::GraphStore store{db_file.string()};
+        for (const std::string_view alias :
+             {"type_alias||Handle|", "type_alias||Ptr|"})
+        {
+            const std::string target = type_alias_edge_target_key(store, alias);
+            cg::test::check(
+                r,
+                target.starts_with(
+                    std::string{"record|"} + std::string{thing_ns} + "|Thing|")
+                    && target.ends_with("target.hpp"),
+                std::format(
+                    "[{}] {} -> Thing in namespace {} via target.hpp (got '{}')",
+                    label,
+                    alias,
+                    thing_ns,
+                    target));
+        }
+    }
+
+    void equiv_alias_target_rebound(R& r)
+    {
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "alias-target"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_alias_target_corpus(tree, "old", "int v;");
+        const fs::path                db_inc = base / "inc.db";
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0 && first.unresolved == 0,
+            std::format(
+                "[alias-target] baseline indexes full and clean (failed={}, "
+                "unresolved={})",
+                first.failed,
+                first.unresolved));
+        check_alias_edges_to(r, db_inc, "old", "alias-target");
+
+        // 改掉目标的定义体：键只认类别、作用域、名字与文件，两条别名边原样
+        // 保留（与全量重建相同）。
+        write_alias_target_corpus(tree, "old", "int v; long extra;");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 2,
+            std::format(
+                "[alias-target] definition edit re-parses both mains "
+                "(mode={}, stale={})",
+                second.mode,
+                second.stale));
+        check_alias_edges_to(r, db_inc, "old", "alias-target-body");
+        compare_full_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "alias-target-body",
+            "full-body");
+
+        // 把目标挪到另一个命名空间（别名写法跟着改）：两条别名边的终点换成
+        // 新命名空间里的记录，旧命名空间里的记录随之消失。
+        write_alias_target_corpus(tree, "moved", "int v; long extra;");
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0
+                && third.stale == 2,
+            std::format(
+                "[alias-target] namespace move re-parses both mains "
+                "(mode={}, stale={})",
+                third.mode,
+                third.stale));
+        check_alias_edges_to(r, db_inc, "moved", "alias-target-moved");
+        cg::test::check(
+            r,
+            !vote_corpus_has_symbol(db_inc, tree, "record|old|Thing|"),
+            "[alias-target-moved] the record in the old namespace is gone");
+        compare_full_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "alias-target-moved",
+            "full-moved");
+
+        // 把目标整个删掉（连声明它的 target.hpp 一起删）：两个主文件都因为
+        // 找不到这个头文件而解析失败，库里的符号与边清空。
+        std::error_code ec;
+        (void)fs::remove(tree / "target.hpp", ec);
+        const cg::graph::IndexSummary fourth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fourth.mode == "incremental" && fourth.stale == 2
+                && fourth.failed == 2,
+            std::format(
+                "[alias-target-gone] removing the target outright fails "
+                "both mains (mode={}, stale={}, failed={})",
+                fourth.mode,
+                fourth.stale,
+                fourth.failed));
+        cg::test::check(
+            r,
+            stripped_symbol_keys(db_inc, tree).empty(),
+            "[alias-target-gone] no symbol survives");
+        compare_full_reference_dirty(
+            r,
+            base,
+            tree,
+            db_inc,
+            "alias-target-gone");
+    }
+
+    const cg::test::Registrar reg_alias_target{
+        "incr.equiv.alias_target_rebound",
+        &equiv_alias_target_rebound};
+
     // ------------------------------------------------ 分析暖启动 ----------
     //
     // 增量类型传播/派发路径（analysis_slots 暖启动 + 脏
@@ -4502,7 +5720,7 @@ namespace
         {
             out.sites.insert(strip_tree(
                 std::format(
-                    "{} | {} | {}:{} | callee={} virt={} ind={} -> "
+                    "{} | {} | {}:{} | callee={} virt={} ind={} ext={} -> "
                     "name={} ns={} parent={} sig={} const={} id={} "
                     "method={} recv={} static={} resolved={} conf={} "
                     "cand={} reason={}",
@@ -4516,6 +5734,7 @@ namespace
                     cs.callee_key,
                     cs.is_virtual,
                     cs.indirect,
+                    cs.callee_external,
                     cs.callee_name,
                     cs.callee_ns,
                     cs.callee_parent,
@@ -8532,6 +9751,1276 @@ namespace
     const cg::test::Registrar reg_template_virtual_anon_ns_isolation{
         "incr.equiv.template_virtual_anon_ns_isolation",
         &equiv_template_virtual_anon_ns_isolation};
+
+    /** @brief 写入回调中转增量语料的 a.cpp：pad 个注释行使 lambda 行号平移。
+     */
+    void write_callback_relay_caller(const fs::path& tree, int pad)
+    {
+        std::string lines;
+        for (int i = 0; i < pad; ++i)
+        {
+            lines += "// pad\n";
+        }
+        write_file(
+            tree / "a.cpp",
+            std::format(
+                "#include \"relay.hpp\"\n"
+                "int entry_a()\n"
+                "{{\n"
+                "{}"
+                "    run_relay([] {{}});\n"
+                "    return 0;\n"
+                "}}\n",
+                lines));
+    }
+
+    /**
+     * @brief 回调目标键沿形参槽传播后在增量改动下的槽终态等价。
+     *
+     * @internal 头文件内联函数把回调形参转存局部并调用；两个读者各传一个
+     *           lambda。改动一个读者的 lambda 行位后增量重算，槽终态、
+     *           调用点与间接边必须与全量重建逐项一致。
+     */
+    void behavior_callback_relay_incremental(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "callback relay incremental skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-relay"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "relay.hpp",
+            "#pragma once\n"
+            "#include <functional>\n"
+            "using RelayCb = std::function<void()>;\n"
+            "inline void run_relay(RelayCb cb)\n"
+            "{\n"
+            "    RelayCb local = std::move(cb);\n"
+            "    local();\n"
+            "}\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"relay.hpp\"\n"
+            "int entry_b() { run_relay([] {}); return 0; }\n");
+        write_callback_relay_caller(tree, 0);
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path db_inc = base / "inc.db";
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "callback relay baseline indexes full and clean");
+        constexpr int baseline_lambda_line = 4;
+        constexpr int shifted_pad = 2;
+        write_callback_relay_caller(tree, shifted_pad);
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "callback relay caller edit reparses only the caller");
+        {
+            db::GraphStore    store{db_inc.string()};
+            const std::string old_marker =
+                std::format("/a.cpp:{}|", baseline_lambda_line);
+            const std::string new_marker =
+                std::format("/a.cpp:{}|", baseline_lambda_line + shifted_pad);
+            bool has_old_target = false;
+            bool has_new_target = false;
+            for (const db::EdgeRow& e :
+                 db::edges_of_type(store, db::EdgeType::IndirectCalls))
+            {
+                const auto dst = db::get_symbol(store, e.dst);
+                if (!dst)
+                {
+                    continue;
+                }
+                if (dst->unique_key.find(old_marker) != std::string::npos)
+                {
+                    has_old_target = true;
+                }
+                if (dst->unique_key.find(new_marker) != std::string::npos)
+                {
+                    has_new_target = true;
+                }
+            }
+            cg::test::check(
+                r,
+                has_new_target && !has_old_target,
+                "callback relay incremental run replaces the shifted caller "
+                "lambda target with the updated line-numbered target");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-relay");
+    }
+
+    const cg::test::Registrar reg_callback_relay_incremental{
+        "incr.equiv.callback_relay_target_delivery",
+        &behavior_callback_relay_incremental};
+
+    /** @brief 指定属主/变量名的槽终态是否含函数目标键。 */
+    [[nodiscard]]
+    auto slot_has_function_target(
+        db::GraphStore&  store,
+        std::string_view owner_needle,
+        std::string_view var_name) -> bool
+    {
+        for (const db::AnalysisSlotRow& row : store.all_analysis_slots())
+        {
+            if (store.str_of(row.id.owner).find(owner_needle)
+                    != std::string::npos
+                && store.str_of(row.id.var) == var_name)
+            {
+                return store.type_set_text(row.type_ids).find("function||")
+                       != std::string::npos;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief 跨文件全局回调写点被删后的槽终态增量等价。
+     *
+     * @internal 头文件定义内联全局回调变量，a.cpp 写入 lambda，b.cpp 的读者
+     *           把全局回调作实参传入；删除 a.cpp 的写点后增量重算，读者
+     *           形参槽不再保留旧目标，槽终态与全量重建一致。
+     */
+    void behavior_global_callback_write_deleted(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "global callback write deletion skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "global-callback-delete"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_file(
+            tree / "global_cb.hpp",
+            "#pragma once\n"
+            "#include <functional>\n"
+            "using GlobalCb = std::function<void()>;\n"
+            "inline GlobalCb g_cb;\n");
+        write_file(
+            tree / "b.cpp",
+            "#include \"global_cb.hpp\"\n"
+            "void sink_global_cb(GlobalCb cb) { (void)cb; }\n"
+            "void use_global_cb() { sink_global_cb(g_cb); }\n");
+        write_file(
+            tree / "a.cpp",
+            "#include \"global_cb.hpp\"\n"
+            "void set_global_cb()\n"
+            "{\n"
+            "    g_cb = [] {};\n"
+            "}\n");
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path db_inc = base / "inc.db";
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "global callback write baseline indexes full and clean");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                slot_has_function_target(store, "|sink_global_cb|", "cb"),
+                "global callback write reaches the reader parameter slot");
+        }
+        write_file(
+            tree / "a.cpp",
+            "#include \"global_cb.hpp\"\n"
+            "void set_global_cb()\n"
+            "{\n"
+            "}\n");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "global callback write deletion reparses only a.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                !slot_has_function_target(store, "|sink_global_cb|", "cb"),
+                "deleted global callback write clears the reader parameter "
+                "slot");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "global-callback-delete");
+    }
+
+    const cg::test::Registrar reg_global_callback_write_deleted{
+        "incr.equiv.global_callback_write_deleted",
+        &behavior_global_callback_write_deleted};
+
+    /** @brief 满足起点/终点片段与来源位的 callback_reg 边条数。 */
+    [[nodiscard]]
+    auto count_callback_reg_edges(
+        db::GraphStore&  store,
+        std::string_view src_needle,
+        std::string_view dst_needle,
+        std::uint32_t    attrs) -> int
+    {
+        int count = 0;
+        for (const db::EdgeRow& e :
+             db::edges_of_type(store, db::EdgeType::CallbackReg))
+        {
+            const auto src = db::get_symbol(store, e.src);
+            const auto dst = db::get_symbol(store, e.dst);
+            if (src && dst
+                && src->unique_key.find(src_needle) != std::string::npos
+                && dst->unique_key.find(dst_needle) != std::string::npos
+                && e.attrs == attrs)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /** @brief 指定起点片段是否有任意 callback_reg 边。 */
+    [[nodiscard]]
+    auto has_any_callback_reg_edge_from(
+        db::GraphStore&  store,
+        std::string_view src_needle) -> bool
+    {
+        for (const db::EdgeRow& e :
+             db::edges_of_type(store, db::EdgeType::CallbackReg))
+        {
+            const auto src = db::get_symbol(store, e.src);
+            if (src && src->unique_key.find(src_needle) != std::string::npos)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @brief 起点符号唯一键含指定片段的回调交付事实行数；实例片段非空时再
+     *        只数实例编号含该片段的行。 */
+    [[nodiscard]]
+    auto count_callback_handoff_facts(
+        db::GraphStore&  store,
+        std::string_view src_needle,
+        std::string_view inst_needle = {}) -> int
+    {
+        int count = 0;
+        for (const db::CallbackHandoffRow& row :
+             store.all_callback_handoff_sites())
+        {
+            const auto src = db::get_symbol(store, row.src_id);
+            if (src && src->unique_key.find(src_needle) != std::string::npos
+                && row.inst_usr.find(inst_needle) != std::string::npos)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /** @brief 全部 callback_reg 边都是单次出现且来源位非零。 */
+    [[nodiscard]]
+    auto callback_reg_edges_clean(db::GraphStore& store) -> bool
+    {
+        for (const db::EdgeRow& e :
+             db::edges_of_type(store, db::EdgeType::CallbackReg))
+        {
+            if (e.occurrences != 1 || e.attrs == 0
+                || (e.attrs & ~db::edge_attrs::callback_source_mask) != 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @brief 写一个包含共享回调头文件的读者源文件。 */
+    void write_closure_caller(
+        const fs::path&  tree,
+        std::string_view file_name,
+        std::string_view entry_name,
+        int              pad_lines,
+        bool             keep_call)
+    {
+        std::string text = std::format(
+            "#include \"relay_cb.hpp\"\nint {}()\n{{\n",
+            entry_name);
+        for (int i = 0; i < pad_lines; ++i)
+        {
+            text += "    // pad\n";
+        }
+        if (keep_call)
+        {
+            text += "    post_relay_cb([] {});\n";
+        }
+        text += "    return 0;\n}\n";
+        write_file(tree / std::string{file_name}, text);
+    }
+
+    /** @brief 写共享回调头文件；store 为假时注册函数改成无行为空操作。 */
+    void write_closure_header(const fs::path& tree, bool store)
+    {
+        write_file(
+            tree / "relay_cb.hpp",
+            store ? "#pragma once\n"
+                    "#include <functional>\n"
+                    "#include <utility>\n"
+                    "using RelayCb = std::function<void()>;\n"
+                    "inline RelayCb g_relay_cb;\n"
+                    "inline void register_relay_cb(RelayCb cb) "
+                    "{ g_relay_cb = std::move(cb); }\n"
+                    "inline void post_relay_cb(RelayCb cb) "
+                    "{ register_relay_cb(std::move(cb)); }\n"
+                  : "#pragma once\n"
+                    "#include <functional>\n"
+                    "#include <utility>\n"
+                    "using RelayCb = std::function<void()>;\n"
+                    "inline RelayCb g_relay_cb;\n"
+                    "inline void register_relay_cb(RelayCb cb) "
+                    "{ (void)cb; }\n"
+                    "inline void post_relay_cb(RelayCb cb) "
+                    "{ register_relay_cb(std::move(cb)); }\n");
+    }
+
+    /**
+     * @brief 转发闭包回调边在增量读者改写、删调用与头文件证据改写下的
+     *        更新、清除与复活。
+     *
+     * @internal 共享头文件里的内联注册函数存储形参、转发函数把形参转交给它；
+     *           两个读者各传一个 lambda。逐步验证增量后边与目标随条目替换
+     *           更新、无重复与残留，且与全量重建逐表一致。
+     */
+    void behavior_callback_closure_incremental(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "callback closure incremental skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-closure"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        write_closure_header(tree, true);
+        write_closure_caller(tree, "a.cpp", "entry_a", 0, true);
+        write_closure_caller(tree, "b.cpp", "entry_b", 0, true);
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path      db_inc = base / "inc.db";
+        const std::uint32_t forwarded =
+            db::edge_attrs::callback_source_forwarded;
+        const std::uint32_t stored = db::edge_attrs::callback_source_stored;
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "callback closure baseline indexes full and clean");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(
+                    store,
+                    "|entry_a|",
+                    "/a.cpp:4|",
+                    forwarded)
+                        == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|entry_b|",
+                           "/b.cpp:4|",
+                           forwarded)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/a.cpp:4|",
+                           stored)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/b.cpp:4|",
+                           stored)
+                           == 1
+                    && callback_reg_edges_clean(store),
+                "baseline connects outer post call sites with forwarded bits and "
+                "inner register_route site with stored bits for both readers");
+        }
+
+        write_closure_caller(tree, "a.cpp", "entry_a", 2, true);
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "callback closure reader edit reparses only the edited reader");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(
+                    store,
+                    "|entry_a|",
+                    "/a.cpp:6|",
+                    forwarded)
+                        == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/a.cpp:6|",
+                           stored)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "",
+                           "/a.cpp:4|",
+                           forwarded)
+                           == 0
+                    && count_callback_reg_edges(store, "", "/a.cpp:4|", stored)
+                           == 0
+                    && count_callback_reg_edges(
+                           store,
+                           "|entry_b|",
+                           "/b.cpp:4|",
+                           forwarded)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/b.cpp:4|",
+                           stored)
+                           == 1
+                    && callback_reg_edges_clean(store),
+                "reader edit replaces the shifted lambda targets without "
+                "residual or duplicate edges");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-closure-shift");
+
+        write_closure_caller(tree, "a.cpp", "entry_a", 0, false);
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0
+                && third.stale == 1,
+            "callback closure call removal reparses only that reader");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(store, "", "/a.cpp:", forwarded) == 0
+                    && count_callback_reg_edges(store, "", "/a.cpp:", stored)
+                           == 0
+                    && count_callback_reg_edges(
+                           store,
+                           "|entry_b|",
+                           "/b.cpp:4|",
+                           forwarded)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/b.cpp:4|",
+                           stored)
+                           == 1
+                    && callback_reg_edges_clean(store),
+                "removing a reader call clears only that reader's edges");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-closure-remove");
+
+        write_closure_header(tree, false);
+        const cg::graph::IndexSummary fourth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fourth.mode == "incremental" && fourth.failed == 0
+                && fourth.stale >= 1,
+            "callback closure header evidence rewrite runs incrementally");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(store, "", "", forwarded) == 0
+                    && count_callback_reg_edges(store, "", "", stored) == 0
+                    && callback_reg_edges_clean(store),
+                "header evidence rewrite removes closure callback edges whose "
+                "receiver no longer has callback behavior");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-closure-header-noop");
+
+        write_closure_header(tree, true);
+        const cg::graph::IndexSummary fifth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fifth.failed == 0,
+            "callback closure header restore indexes cleanly");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(
+                    store,
+                    "|entry_b|",
+                    "/b.cpp:4|",
+                    forwarded)
+                        == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|post_relay_cb|",
+                           "/b.cpp:4|",
+                           stored)
+                           == 1
+                    && count_callback_reg_edges(store, "", "/a.cpp:", forwarded)
+                           == 0
+                    && count_callback_reg_edges(store, "", "/a.cpp:", stored)
+                           == 0
+                    && callback_reg_edges_clean(store),
+                "restoring header behavior re-emits closure edges for the "
+                "remaining reader without resurrecting removed calls");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-closure-header-restore");
+    }
+
+    const cg::test::Registrar reg_callback_closure_incremental{
+        "incr.equiv.callback_closure_edges",
+        &behavior_callback_closure_incremental};
+
+    /** @brief 写入跨翻译单元模板实例不对称场景的公共头文件。 */
+    void write_cross_tu_overload_header(const fs::path& tree)
+    {
+        fs::create_directories(tree);
+        write_file(
+            tree / "dispatch_overload.hpp",
+            "#pragma once\n"
+            "#include <functional>\n"
+            "using Callback = std::function<void()>;\n"
+            "struct TagA {};\n"
+            "struct TagB {};\n"
+            "inline void impl_overload(TagA, Callback cb) { cb(); }\n"
+            "inline void impl_overload(TagB, Callback cb) { (void)cb; }\n"
+            "template <class Tag>\n"
+            "void dispatch_overload(Tag tag, Callback cb)\n"
+            "{\n"
+            "    impl_overload(tag, cb);\n"
+            "}\n"
+            "template <class Tag>\n"
+            "void other_dispatch(Tag tag, Callback cb)\n"
+            "{\n"
+            "    impl_overload(tag, cb);\n"
+            "}\n");
+    }
+
+    /** @brief 写入同时实例化 TagA 与 TagB 的读者源文件。 */
+    void write_cross_tu_overload_reader_a(const fs::path& tree)
+    {
+        write_file(
+            tree / "a.cpp",
+            "#include \"dispatch_overload.hpp\"\n"
+            "void call_a() { dispatch_overload(TagA{}, [] {}); }\n"
+            "void call_b() { dispatch_overload(TagB{}, [] {}); }\n");
+    }
+
+    /**
+     * @brief 写入只实例化 TagA 的读者源文件。
+     *
+     * @param other_dispatch 为真时改调另一个同名形态的模板，用于观察增量
+     *                       替换该条目证据行。
+     */
+    void write_cross_tu_overload_reader_b(
+        const fs::path& tree,
+        const bool      other_dispatch)
+    {
+        write_file(
+            tree / "b.cpp",
+            other_dispatch
+                ? "#include \"dispatch_overload.hpp\"\n"
+                  "void call_c()\n{\n    other_dispatch(TagA{}, [] {});\n}\n"
+                : "#include \"dispatch_overload.hpp\"\n"
+                  "void call_c()\n{\n    dispatch_overload(TagA{}, [] {});\n}\n");
+    }
+
+    /**
+     * @brief 跨翻译单元实例化集合不对称时的回调证据与边归属。
+     *
+     * @internal 公共头文件定义模板与两个重载；a.cpp 同时实例化 TagA 与
+     *           TagB，b.cpp 只实例化 TagA。验证 TagA 调用点各有转交边而
+     *           TagB 调用点无边，交付事实表里 TagA 调用点各一行、TagB 零行，
+     *           证据表保留三个条目行且按条目溯源；增量改 b.cpp 的调用点只替换
+     *           b.cpp 条目的行，a.cpp 条目两行不变，事实表与全量重建逐行相同。
+     */
+    void behavior_callback_param_evidence_cross_tu_asymmetric(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "callback evidence cross-TU asymmetric skipped: no clang "
+                "driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-evidence-cross-tu"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        write_cross_tu_overload_header(tree);
+        write_cross_tu_overload_reader_a(tree);
+        write_cross_tu_overload_reader_b(tree, false);
+        write_cdb_listing(tree, {"a.cpp", "b.cpp"});
+        const fs::path      db_inc = base / "inc.db";
+        const std::uint32_t forwarded =
+            db::edge_attrs::callback_source_forwarded;
+        const int forwarded_mode = db::callback_param_mode_forwarded;
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "cross-TU asymmetric callback evidence baseline indexes full and "
+            "clean");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(
+                    store,
+                    "|call_a|",
+                    "operator()@L",
+                    forwarded)
+                        == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|call_c|",
+                           "operator()@L",
+                           forwarded)
+                           == 1
+                    && !has_any_callback_reg_edge_from(store, "|call_b|"),
+                "TagA call sites in both readers emit one forwarded callback "
+                "edge while the TagB call site emits none");
+            cg::test::check(
+                r,
+                count_callback_handoff_facts(store, "|call_a|") == 1
+                    && count_callback_handoff_facts(store, "|call_c|") == 1
+                    && count_callback_handoff_facts(store, "|call_b|") == 0
+                    && count_callback_handoff_facts(store, "|call_a|", "TagB")
+                           == 0,
+                "handoff facts follow the edges: one TagA fact row per TagA "
+                "call site and none for the TagB call site");
+        }
+
+        const std::vector<EvidenceProbeRow> initial =
+            callback_evidence_rows(db_inc);
+        std::vector<std::string> a_rows_before;
+        std::int64_t             a_entry = 0;
+        std::int64_t             b_entry = 0;
+        int                      a_row_count = 0;
+        int                      b_row_count = 0;
+        bool                     row_payload_ok = true;
+        for (const EvidenceProbeRow& row : initial)
+        {
+            if (row.owner_key.find("|dispatch_overload|") == std::string::npos
+                || row.mode != forwarded_mode)
+            {
+                continue;
+            }
+            row_payload_ok =
+                row_payload_ok && row.param_index == 1 && row.entry_id != 0
+                && !row.inst_usr.empty()
+                && row.related_key.find("|impl_overload|") != std::string::npos
+                && row.related_param == 1 && row.related_inst_usr.empty();
+            if (row.entry_file.ends_with("/a.cpp"))
+            {
+                ++a_row_count;
+                a_rows_before.push_back(evidence_probe_signature(row));
+                a_entry = row.entry_id;
+            }
+            else if (row.entry_file.ends_with("/b.cpp"))
+            {
+                ++b_row_count;
+                b_entry = row.entry_id;
+            }
+        }
+        cg::test::check(
+            r,
+            initial.size() == 3 && a_row_count == 2 && b_row_count == 1
+                && a_entry != 0 && b_entry != 0 && a_entry != b_entry
+                && row_payload_ok,
+            "the asymmetric baseline keeps three evidence rows owned by the "
+            "two entries, with source instance ids on every row");
+
+        write_cross_tu_overload_reader_b(tree, true);
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "editing b.cpp reparses only the edited reader");
+        {
+            db::GraphStore store{db_inc.string()};
+            cg::test::check(
+                r,
+                count_callback_reg_edges(
+                    store,
+                    "|call_a|",
+                    "operator()@L",
+                    forwarded)
+                        == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|call_c|",
+                           "operator()@L",
+                           forwarded)
+                           == 1
+                    && !has_any_callback_reg_edge_from(store, "|call_b|"),
+                "changing the b.cpp template call keeps the TagA edges and "
+                "still emits none for TagB");
+            cg::test::check(
+                r,
+                count_callback_handoff_facts(store, "|call_a|") == 1
+                    && count_callback_handoff_facts(store, "|call_c|") == 1
+                    && count_callback_handoff_facts(store, "|call_b|") == 0,
+                "the incremental batch rewrites the handoff facts with one row "
+                "per TagA call site and none left over for the TagB call site");
+        }
+        const std::vector<EvidenceProbeRow> after =
+            callback_evidence_rows(db_inc);
+        std::vector<std::string> a_rows_after;
+        int                      a_row_count_after = 0;
+        int                      b_row_count_after = 0;
+        std::int64_t             b_entry_after = 0;
+        bool                     b_row_replaced = false;
+        for (const EvidenceProbeRow& row : after)
+        {
+            if (row.mode != forwarded_mode)
+            {
+                continue;
+            }
+            if (row.entry_file.ends_with("/a.cpp")
+                && row.owner_key.find("|dispatch_overload|")
+                       != std::string::npos)
+            {
+                ++a_row_count_after;
+                a_rows_after.push_back(evidence_probe_signature(row));
+            }
+            else if (row.entry_file.ends_with("/b.cpp"))
+            {
+                ++b_row_count_after;
+                b_entry_after = row.entry_id;
+                b_row_replaced =
+                    row.owner_key.find("|other_dispatch|") != std::string::npos
+                    && !row.inst_usr.empty()
+                    && row.related_key.find("|impl_overload|")
+                           != std::string::npos
+                    && row.related_param == 1;
+            }
+        }
+        std::ranges::sort(a_rows_before);
+        std::ranges::sort(a_rows_after);
+        cg::test::check(
+            r,
+            after.size() == 3 && a_row_count_after == 2
+                && b_row_count_after == 1 && a_rows_after == a_rows_before
+                && b_entry_after == b_entry && b_row_replaced,
+            "incremental replacement touches only the b.cpp entry's evidence "
+            "row while the a.cpp rows stay intact");
+        compare_full_reference(r, base, tree, db_inc, "callback-inst-cross-tu");
+    }
+
+    const cg::test::Registrar reg_callback_param_evidence_cross_tu_asymmetric{
+        "incr.callback_param_evidence.cross_tu_asymmetric",
+        &behavior_callback_param_evidence_cross_tu_asymmetric};
+
+    /**
+     * @brief 写平台名单同名函数语料的源文件；shadow_name 为空时项目内没有同名
+     *        函数，调用方直接调界外声明的 EnumWindows（形参类型是头文件里的
+     *        那一种，lambda 随之换形）。
+     */
+    void write_platform_shadow_source(
+        const fs::path&  tree,
+        std::string_view shadow_name)
+    {
+        const bool  in_project = !shadow_name.empty();
+        std::string text = "#include <platform_api.h>\n"
+                           "static long on_crash(void*) { return 0; }\n";
+        if (in_project)
+        {
+            text += std::format(
+                "namespace fake {{\n"
+                "int {0}(long (*cb)(void*), long) {{ return "
+                "static_cast<int>(cb(nullptr)); }}\n"
+                "}}\n"
+                "void install_lambda() {{ fake::{0}([](void*) {{ return 0L; }}, "
+                "0); }}\n"
+                "void install_platform() {{ SetUnhandledExceptionFilter(&on_crash); "
+                "}}\n"
+                "void mixed_install() {{ SetUnhandledExceptionFilter(on_crash); "
+                "fake::{0}(on_crash, 0); }}\n",
+                shadow_name);
+        }
+        else
+        {
+            text +=
+                "static int enum_fn(void*, long) { return 1; }\n"
+                "void install_lambda() { EnumWindows([](void*, long) { return 1; "
+                "}, 0); }\n"
+                "void install_platform() { SetUnhandledExceptionFilter(&on_crash); "
+                "}\n"
+                "void mixed_install() { SetUnhandledExceptionFilter(on_crash); "
+                "EnumWindows(enum_fn, 0); }\n";
+        }
+        write_file(tree / "cb.cpp", text);
+    }
+
+    /** @brief 指定调用者第一条调用点的解析面：被调是否声明在界外、解析出的
+     *        被调符号名（未解析为空）。 */
+    struct ShadowSiteResolution
+    {
+        bool        callee_external = false;
+        std::string callee_name;
+    };
+
+    /** @brief 读出唯一键含指定片段的调用者的第一条调用点的解析面。 */
+    [[nodiscard]]
+    auto shadow_site_resolution(
+        db::GraphStore&  store,
+        std::string_view caller_needle) -> ShadowSiteResolution
+    {
+        for (const db::CallSiteRow& row : db::all_call_sites(store))
+        {
+            const auto caller = db::get_symbol(store, row.caller_id);
+            if (!caller
+                || caller->unique_key.find(caller_needle) == std::string::npos)
+            {
+                continue;
+            }
+            ShadowSiteResolution out;
+            out.callee_external = row.callee_external;
+            if (row.callee_id.has_value())
+            {
+                if (const auto callee = db::get_symbol(store, *row.callee_id))
+                {
+                    out.callee_name = callee->name;
+                }
+            }
+            return out;
+        }
+        return {};
+    }
+
+    /**
+     * @brief 平台名单同名函数改名或删除后的增量等价。
+     *
+     * @internal 树根之外的 sys 目录里放界外的接口声明（模拟系统头），项目内
+     *           定义一个与名单接口同名、函数体调用形参的 fake::EnumWindows。
+     *           逐步验证：改名后调用点仍解析成项目内函数、回调边仍只带被调用
+     *           位；删除后调用方落到界外声明，调用点变为界外且不解析，回调边
+     *           变为平台位。每一步增量库都与全量重建逐表一致。
+     */
+    void behavior_callback_platform_shadow_incremental(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "platform shadow incremental skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-platform-shadow"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree);
+        fs::create_directories(base / "sys");
+        std::error_code ec;
+        // 界外接口声明与夹具 callback_platform_shadow 用同一份头文件。
+        fs::copy_file(
+            fs::path{std::string_view{dispatch_fixture_dir}}
+                / "callback_platform_shadow" / "sys" / "platform_api.h",
+            base / "sys" / "platform_api.h",
+            ec);
+        cg::test::check(r, !ec, "platform shadow corpus seeded");
+        write_platform_shadow_source(tree, "EnumWindows");
+        write_cdb_listing(
+            tree,
+            {"cb.cpp"},
+            {{.file = "cb.cpp",
+              .command = "c++ -std=c++23 -I ../sys -c cb.cpp -o cb.o"}});
+        const fs::path      db_inc = base / "inc.db";
+        const std::uint32_t called = db::edge_attrs::callback_source_called;
+        const std::uint32_t platform = db::edge_attrs::callback_source_platform;
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "platform shadow baseline indexes full and clean");
+        {
+            db::GraphStore             store{db_inc.string()};
+            const ShadowSiteResolution lambda_site =
+                shadow_site_resolution(store, "|install_lambda|");
+            const ShadowSiteResolution platform_site =
+                shadow_site_resolution(store, "|install_platform|");
+            cg::test::check(
+                r,
+                !lambda_site.callee_external
+                    && lambda_site.callee_name == "EnumWindows"
+                    && platform_site.callee_external
+                    && platform_site.callee_name.empty()
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_lambda|",
+                           "operator()@L",
+                           called)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_platform|",
+                           "|on_crash|",
+                           platform)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|mixed_install|",
+                           "|on_crash|",
+                           platform | called)
+                           == 1
+                    && callback_reg_edges_clean(store),
+                "baseline: the in-project same-name function resolves and hands "
+                "off with the called bit while the outside declaration emits "
+                "the platform bit");
+        }
+
+        write_platform_shadow_source(tree, "EnumerateWindows");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "renaming the in-project same-name function reparses only cb.cpp");
+        {
+            db::GraphStore             store{db_inc.string()};
+            const ShadowSiteResolution renamed =
+                shadow_site_resolution(store, "|install_lambda|");
+            cg::test::check(
+                r,
+                !renamed.callee_external
+                    && renamed.callee_name == "EnumerateWindows"
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_lambda|",
+                           "operator()@L",
+                           called)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|mixed_install|",
+                           "|on_crash|",
+                           platform | called)
+                           == 1,
+                "renamed: the in-project function still resolves and hands off "
+                "with the called bit only");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-platform-shadow-rename");
+
+        write_platform_shadow_source(tree, "");
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0
+                && third.stale == 1,
+            "deleting the in-project same-name function reparses only cb.cpp");
+        {
+            db::GraphStore             store{db_inc.string()};
+            const ShadowSiteResolution outside =
+                shadow_site_resolution(store, "|install_lambda|");
+            cg::test::check(
+                r,
+                outside.callee_external && outside.callee_name.empty()
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_lambda|",
+                           "operator()@L",
+                           called)
+                           == 0
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_lambda|",
+                           "operator()@L",
+                           platform)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|mixed_install|",
+                           "|on_crash|",
+                           platform)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|mixed_install|",
+                           "|enum_fn|",
+                           platform)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|mixed_install|",
+                           "",
+                           platform | called)
+                           == 0
+                    && callback_reg_edges_clean(store),
+                "deleted: the callers fall through to the outside declaration, "
+                "the site turns external and unresolved, and the edges carry "
+                "the platform bit only");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "callback-platform-shadow-delete");
+    }
+
+    const cg::test::Registrar reg_callback_platform_shadow_incremental{
+        "incr.equiv.callback_platform_shadow_incremental",
+        &behavior_callback_platform_shadow_incremental};
+
+    /** @brief 只改写树的编译数据库：主文件 cb.cpp 的包含路径换成指定目录。 */
+    void rewrite_header_site_cdb(
+        const fs::path&  tree,
+        std::string_view include_dir)
+    {
+        write_cdb_listing(
+            tree,
+            {"cb.cpp"},
+            {{.file = "cb.cpp",
+              .command = std::format(
+                  "c++ -std=c++23 -I {} -c cb.cpp -o cb.o",
+                  include_dir)}});
+    }
+
+    /**
+     * @brief 两个头文件站点（各是对一个名单接口的调用）都不界外，且库里没有
+     *        callback_reg 边。
+     */
+    void expect_header_sites_in_project(
+        R&               r,
+        db::GraphStore&  store,
+        std::string_view label)
+    {
+        const ShadowSiteResolution enum_site =
+            shadow_site_resolution(store, "|install_enum|");
+        const ShadowSiteResolution filter_site =
+            shadow_site_resolution(store, "|install_filter|");
+        cg::test::check(
+            r,
+            !enum_site.callee_external && !filter_site.callee_external
+                && db::edges_of_type(store, db::EdgeType::CallbackReg).empty(),
+            std::format(
+                "[{}] the header sites are not external and no callback_reg "
+                "edge exists",
+                label));
+    }
+
+    /**
+     * @brief 调用点在头文件里、只改编译命令的包含路径时，站点的被调是否界外随
+     *        重新采集更新，回调边与全量重建一致。
+     *
+     * @internal 调用点所在的 calls.h 与包含它的 cb.cpp 内容全程不变；头文件
+     *           platform_api.h 有两份同名副本（项目内的 vendor 目录、树根之外的
+     *           sys 目录），声明同一组名单接口，每一步只改写编译命令里的包含
+     *           路径。站点行不在重写集里（重写集只沿“谁包含我”的方向扩展），
+     *           cb.cpp 重新解析时同一站点撞上唯一键，callee_external 靠撞键路径
+     *           更新成这次采集的值。逐步验证：界内声明时两位都是 0、没有平台
+     *           边；换成界外声明后两位都是 1、出平台边；换回界内后恢复；什么都
+     *           不改再跑一次结果不变。每一步增量库都与全量重建逐表一致。
+     */
+    void equiv_callback_header_site_cmd_change(R& r)
+    {
+        if (cg::clang::driver_info().driver.empty())
+        {
+            cg::test::check(
+                r,
+                true,
+                "header site command change skipped: no clang driver");
+            return;
+        }
+        cg::test::ScratchDir scratch{
+            fs::path{"ccg-incr-scratch"} / "callback-header-site-cmd"};
+        const fs::path& base = scratch.base;
+        const fs::path  tree = base / "tree";
+        fs::create_directories(tree / "vendor");
+        fs::create_directories(base / "sys");
+        std::error_code ec;
+        // 界外与项目内的两份声明用夹具 callback_platform_shadow
+        // 的同一份头文件。
+        const fs::path api_header =
+            fs::path{std::string_view{dispatch_fixture_dir}}
+            / "callback_platform_shadow" / "sys" / "platform_api.h";
+        fs::copy_file(api_header, base / "sys" / "platform_api.h", ec);
+        const bool outside_copied = !ec;
+        fs::copy_file(api_header, tree / "vendor" / "platform_api.h", ec);
+        cg::test::check(r, outside_copied && !ec, "header site corpus seeded");
+        write_file(
+            tree / "calls.h",
+            "#pragma once\n"
+            "#include <platform_api.h>\n"
+            "static int  enum_fn(void*, long) { return 1; }\n"
+            "static long on_crash(void*) { return 0; }\n"
+            "inline void install_enum() { EnumWindows(enum_fn, 0); }\n"
+            "inline void install_filter() { SetUnhandledExceptionFilter(&on_crash); }\n");
+        write_file(
+            tree / "cb.cpp",
+            "#include \"calls.h\"\n"
+            "void use() { install_enum(); install_filter(); }\n");
+        rewrite_header_site_cdb(tree, "vendor");
+        const fs::path      db_inc = base / "inc.db";
+        const std::uint32_t platform = db::edge_attrs::callback_source_platform;
+
+        const cg::graph::IndexSummary first = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            first.mode == "full" && first.failed == 0,
+            "header site command change baseline indexes full and clean");
+        {
+            db::GraphStore store{db_inc.string()};
+            expect_header_sites_in_project(r, store, "baseline");
+        }
+
+        rewrite_header_site_cdb(tree, "../sys");
+        const cg::graph::IndexSummary second = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            second.mode == "incremental" && second.failed == 0
+                && second.stale == 1,
+            "switching the include path to the outside declaration reparses "
+            "only cb.cpp");
+        {
+            db::GraphStore             store{db_inc.string()};
+            const ShadowSiteResolution enum_site =
+                shadow_site_resolution(store, "|install_enum|");
+            const ShadowSiteResolution filter_site =
+                shadow_site_resolution(store, "|install_filter|");
+            cg::test::check(
+                r,
+                enum_site.callee_external && filter_site.callee_external
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_enum|",
+                           "|enum_fn|",
+                           platform)
+                           == 1
+                    && count_callback_reg_edges(
+                           store,
+                           "|install_filter|",
+                           "|on_crash|",
+                           platform)
+                           == 1
+                    && callback_reg_edges_clean(store),
+                "[outside] the header sites turn external and emit the "
+                "platform edges");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "header-site-cmd-outside");
+
+        rewrite_header_site_cdb(tree, "vendor");
+        const cg::graph::IndexSummary third = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            third.mode == "incremental" && third.failed == 0
+                && third.stale == 1,
+            "switching the include path back reparses only cb.cpp");
+        {
+            db::GraphStore store{db_inc.string()};
+            expect_header_sites_in_project(r, store, "back inside");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "header-site-cmd-back-inside");
+
+        const cg::graph::IndexSummary fourth = index_tree(tree, db_inc);
+        cg::test::check(
+            r,
+            fourth.skipped == first.tus && fourth.stale == 0
+                && fourth.failed == 0,
+            std::format(
+                "an unchanged tree reparses nothing (skipped {}, stale {})",
+                fourth.skipped,
+                fourth.stale));
+        {
+            db::GraphStore store{db_inc.string()};
+            expect_header_sites_in_project(r, store, "no delta");
+        }
+        compare_full_analysis_reference(
+            r,
+            base,
+            tree,
+            db_inc,
+            "header-site-cmd-no-delta");
+    }
+
+    const cg::test::Registrar reg_callback_header_site_cmd_change{
+        "incr.equiv.callback_header_site_cmd_change",
+        &equiv_callback_header_site_cmd_change};
 
 } // namespace
 

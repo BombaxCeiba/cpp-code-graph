@@ -380,6 +380,9 @@ export namespace cg::cli::render
                 classes.empty() ? std::string{"none"} : classes.substr(2));
         }
         out += std::format("  unresolved edges dropped: {}\n", sum.unresolved);
+        out += std::format(
+            "  edges dropped, target outside project: {}\n",
+            sum.external_dropped);
         out += index_side_counts_text(sum);
         if (sum.type_hints != 0 || sum.call_sites != 0
             || sum.dispatch_edges != 0)

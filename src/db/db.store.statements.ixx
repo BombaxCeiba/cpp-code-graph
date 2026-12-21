@@ -99,17 +99,18 @@ namespace cg::db::store_detail
         HINT_INSERT,      // insert type_hints，冲突 do nothing
         HINT_DELETE_FILE, // delete from type_hints where file_id = ?
         SITE_INSERT,      // insert call_sites，冲突 do nothing
-        SITE_BY_KEY, // select site_id, receiver_static, receiver_types from
-                     // call_sites where 唯一键
-        SITE_DELETE_FILE,    // delete from call_sites where file_id = ?
-        SITE_REFRESH,        // update call_sites 解析结果列 where site_id
-        SITE_UPDATE_STATIC,  // update call_sites 静态与接收者类型集合 where
-                             // site_id
-        EDGE_DELETE_TYPE,    // delete from edges where type_id = ?
-        EDGE_DELETE_VD_FILE, // delete from edges where type_id=7 and
-                             // site_file_id=?
-        EDGE_DELETE_VD_SITE, // delete from edges where type_id=7 and
-                             // (src,site_file,site_line)=?
+        SITE_BY_KEY,      // select site_id, receiver_static, receiver_types,
+                          // callee_external from call_sites where 唯一键
+        SITE_DELETE_FILE, // delete from call_sites where file_id = ?
+        SITE_REFRESH,     // update call_sites 解析结果列 where site_id
+        SITE_UPDATE_STATIC,   // update call_sites 静态与接收者类型集合 where
+                              // site_id
+        SITE_UPDATE_EXTERNAL, // update call_sites 被调是否界外 where site_id
+        EDGE_DELETE_TYPE,     // delete from edges where type_id = ?
+        EDGE_DELETE_VD_FILE,  // delete from edges where type_id=7 and
+                              // site_file_id=?
+        EDGE_DELETE_VD_SITE,  // delete from edges where type_id=7 and
+                              // (src,site_file,site_line)=?
         EDGE_DELETE_EXACT, // delete from edges where (src,dst,type,file,line)=?
         SLOT_INSERT,       // insert analysis_slots（类型集绑定字节
                            // 块），冲突 do nothing
@@ -125,12 +126,16 @@ namespace cg::db::store_detail
         EPA_SELECT_ALL,    // select * from external_param_args，确定序
         EVI_INSERT,        // insert external_invokes，冲突 do nothing
         EVI_SELECT_ALL,    // select * from external_invokes，确定序
-        EDGES_FROM_AGG,    // select dst,type,sum,min,max,max where src group
-                           // by
-        EDGES_TO_AGG,      // select src,type,sum,min,max,max where dst group by
-        EDGES_OF_OUT,      // select * from edges where src = ? and type = ?
-        EDGES_OF_IN,       // select * from edges where dst = ? and type = ?
-        DEL_SYM_BY_ID,     // delete from symbols where sym_id = ?
+        CBP_DELETE_FILE,   // delete from callback_param_evidence where file_id
+                           // = ?
+        CHO_DELETE_SITE_FILE, // delete from callback_handoff_sites where
+                              // site_file_id = ?
+        EDGES_FROM_AGG,       // select dst,type,sum,min,max,max where src group
+                              // by
+        EDGES_TO_AGG,  // select src,type,sum,min,max,max where dst group by
+        EDGES_OF_OUT,  // select * from edges where src = ? and type = ?
+        EDGES_OF_IN,   // select * from edges where dst = ? and type = ?
+        DEL_SYM_BY_ID, // delete from symbols where sym_id = ?
         CONTRIB_ENTRY_INSERT, // insert contrib_entries，冲突 do nothing
         CONTRIB_ENTRY_OF_KEY, // select entry_id from contrib_entries
                               // where (file_id, cmd_digest) = ?
@@ -523,7 +528,8 @@ namespace cg::db::store_detail
                         cs.fallbackReason = parameter(cs.fallbackReason),
                         cs.calleeUsr = parameter(cs.calleeUsr),
                         cs.calleeExpr = parameter(cs.calleeExpr),
-                        cs.calleeParam = parameter(cs.calleeParam))
+                        cs.calleeParam = parameter(cs.calleeParam),
+                        cs.calleeExternal = parameter(cs.calleeExternal))
                     .on_conflict(
                         cs.callerId,
                         cs.fileId,
@@ -533,7 +539,11 @@ namespace cg::db::store_detail
                         cs.isVirtual,
                         cs.indirect)
                     .do_nothing()),
-            db.prepare(select(cs.siteId, cs.receiverStatic, cs.receiverTypes)
+            db.prepare(select(
+                           cs.siteId,
+                           cs.receiverStatic,
+                           cs.receiverTypes,
+                           cs.calleeExternal)
                            .from(cs)
                            .where(
                                cs.callerId == parameter(cs.callerId)
@@ -563,6 +573,10 @@ namespace cg::db::store_detail
                                cs.receiverStatic = parameter(cs.receiverStatic),
                                cs.receiverTypes = parameter(cs.receiverTypes))
                            .where(cs.siteId == parameter(cs.siteId))),
+            db.prepare(
+                update(cs)
+                    .set(cs.calleeExternal = parameter(cs.calleeExternal))
+                    .where(cs.siteId == parameter(cs.siteId))),
             db.prepare(delete_from(e).where(e.typeId == parameter(e.typeId))),
             db.prepare(delete_from(e).where(
                 e.typeId == parameter(e.typeId)
@@ -586,10 +600,12 @@ namespace cg::db::store_detail
         using sqlpp::select;
         using sqlpp::update;
 
-        const tab::AnalysisSlots       asl{};
-        const tab::PassthroughWrappers ptw{};
-        const tab::ExternalParamArgs   epa{};
-        const tab::ExternalInvokes     evi{};
+        const tab::AnalysisSlots         asl{};
+        const tab::PassthroughWrappers   ptw{};
+        const tab::ExternalParamArgs     epa{};
+        const tab::ExternalInvokes       evi{};
+        const tab::CallbackParamEvidence cpe{};
+        const tab::CallbackHandoffSites  cho{};
 
         return std::make_tuple(
             db.prepare(
@@ -694,7 +710,11 @@ namespace cg::db::store_detail
                         evi.hostUsr.asc(),
                         evi.paramIndex.asc(),
                         evi.fileId.asc(),
-                        evi.line.asc())));
+                        evi.line.asc())),
+            db.prepare(
+                delete_from(cpe).where(cpe.fileId == parameter(cpe.fileId))),
+            db.prepare(delete_from(cho).where(
+                cho.siteFileId == parameter(cho.siteFileId))));
     }
 
     export auto aggregate_contrib_statements(sqlpp::sqlite3::connection& db)

@@ -98,8 +98,8 @@ export namespace cg::analysis
              */
             [[nodiscard]]
             static auto spelling_has_word(
-                const std::string& ty,
-                std::string_view   word) -> bool
+                std::string_view ty,
+                std::string_view word) -> bool
             {
                 for (std::size_t pos = ty.find(word); pos != std::string::npos;
                      pos = ty.find(word, pos + 1))
@@ -229,17 +229,25 @@ export namespace cg::analysis
             /**
              * @brief 容器元素是否可调用形态（函数指针 / std::function）。
              *
-             * @internal 判据走声明类型拼写（contains）："(*)" 覆盖裸函数指针
-             * 元素（vector<void(*)()>），"function<" 覆盖 std::function 元素
-             * （拼写含模板形态）。拼写判据在此是闸门放行（只多放行证据流、
-             * 不产类型），宁可稍宽。
+             * @internal 判据走声明类型拼写（contains），规范拼写兜底别名：
+             *           "(*)" 覆盖裸函数指针元素（vector<void(*)()>），
+             *           "function<" 覆盖 std::function 元素（拼写含模板形
+             *           态）。拼写判据在此是闸门放行（只多放行证据流、不产
+             *           类型），宁可稍宽。
              */
             [[nodiscard]]
             static auto container_elem_is_callable(const CXCursor& var) -> bool
             {
                 const std::string sp = cg::clang::type_spelling(var);
-                return sp.find("(*)") != std::string::npos
-                       || sp.find("function<") != std::string::npos;
+                if (sp.find("(*)") != std::string::npos
+                    || sp.find("function<") != std::string::npos)
+                {
+                    return true;
+                }
+                const std::string canonical =
+                    cg::clang::canonical_type_spelling(var);
+                return canonical.find("function<") != std::string::npos
+                       || canonical.find("(*") != std::string::npos;
             }
 
             /**
@@ -353,22 +361,6 @@ export namespace cg::analysis
                     norm(cg::clang::location(var)));
             }
 
-            /**
-             * @brief 平台回调注册点 -> 契约线索记录（callback_regs）。
-             *
-             * @internal 回调位实参两种直接形态收：取址（&handler）与函数名
-             * 隐式转指针（handler）。目标函数的定义处（界内才有库内符号）
-             * 经 function_key_of 拼键——与 extract 符号逐字节一致。宁漏勿猜：
-             * lambda、经变量/字段中转的注册形态不记（槽传播接管）；目标
-             * 定义界外（回调在别的库里）也无处可连，如实跳过。
-             */
-            void callback_reg_of(
-                const Ctx&                       ctx,
-                const std::vector<CXCursor>&     kids,
-                int                              cb_slot,
-                const std::string&               site_file,
-                const cg::clang::SourceLocation& site);
-
             /** @brief 函数引用 -> MethodRef。 */
             [[nodiscard]]
             static auto method_ref_of(const CXCursor& fn) -> MethodRef
@@ -389,6 +381,22 @@ export namespace cg::analysis
             {
                 const CXCursor ref = cg::clang::referenced(e);
                 return !cg::clang::is_null(ref)
+                       && cg::clang::spelling(ref).starts_with("operator");
+            }
+
+            /**
+             * @brief 被引用目标是否为成员运算符方法（拼写以 operator 开头的
+             *        CXXMethod）。
+             *
+             * @internal 与 is_operator_call 的差别在自由运算符函数：调用
+             *           实参证据与转发证据只拦成员运算符，自由运算符仍是
+             *           普通被调者，共享判据只留这一份成员版。
+             */
+            [[nodiscard]]
+            static auto is_member_operator_ref(const CXCursor& ref) -> bool
+            {
+                return !cg::clang::is_null(ref)
+                       && cg::clang::kind(ref) == CXCursor_CXXMethod
                        && cg::clang::spelling(ref).starts_with("operator");
             }
 
@@ -456,38 +464,6 @@ export namespace cg::analysis
             }
 
             /**
-             * @brief operator= 被写槽载体的 (owner, var) 解析。
-             *
-             * @internal LHS 两种槽载体形态：字段（owner = 字段所属记录的
-             * key，槽由字段流按记录域查找消费）与局部/形参变量（owner =
-             * 写函数 key）。其余（数组下标、非字段成员等）返回空对。
-             */
-            [[nodiscard]]
-            auto assign_slot_target(const CXCursor& lhs, const Ctx& ctx)
-                -> std::pair<std::string, std::string>
-            {
-                const CXCursor lref = cg::clang::referenced(lhs);
-                if (cg::clang::kind(lhs) == CXCursor_MemberRefExpr)
-                {
-                    if (cg::clang::is_null(lref)
-                        || cg::clang::kind(lref) != CXCursor_FieldDecl)
-                    {
-                        return {};
-                    }
-                    return {
-                        record_key_of_decl(cg::clang::semantic_parent(lref)),
-                        cg::clang::spelling(lhs)};
-                }
-                if (cg::clang::is_null(lref)
-                    || (cg::clang::kind(lref) != CXCursor_VarDecl
-                        && cg::clang::kind(lref) != CXCursor_ParmDecl))
-                {
-                    return {};
-                }
-                return {ctx.fn_key, cg::clang::spelling(lref)};
-            }
-
-            /**
              * @brief 被调用表达式本身是一次调用（`a[0]()` / `get()()`）。
              *
              * @internal libclang 把被调用表达式（operator[] 的
@@ -524,6 +500,90 @@ export namespace cg::analysis
                 CallSiteRec&    rec,
                 const CXCursor& callee,
                 const CXCursor& fn_decl);
+
+            /**
+             * @brief 调用表达式是否为未实例化模板里未解析的运算符调用。
+             *
+             * @internal 依赖重载运算符在 libclang 里暴露为首个操作数是形参
+             *           的 CallExpr，子游标含指向重载集的运算符引用；operator()
+             *           是函数对象调用，不在此列。命中即按运算符调用处理，
+             *           不作为间接调用站点采集。
+             */
+            [[nodiscard]]
+            static auto is_unresolved_dependent_operator(const CXCursor& call)
+                -> bool;
+
+            /**
+             * @brief 调用是否位于不求值上下文（decltype、sizeof/alignof、
+             *        static_assert、requires 等），且位于给定函数体内。
+             *
+             * @internal 沿给定函数游标的语法树找到目标调用并累计上下文：
+             *           类型别名/静态断言/requires 的子树、sizeof/alignof 的
+             *           操作数（libclang 对这两者给出 UnaryExpr 或
+             *           UnaryOperator 游标）、模板实参引用子、声明名之前或
+             *           函数体之前的声明区均按不求值处理；目标找不到时返回
+             *           false（维持既有判断）。
+             */
+            [[nodiscard]]
+            static auto is_unevaluated_call(
+                const CXCursor& root_fn,
+                const CXCursor& call) -> bool;
+
+            /**
+             * @brief operator() 成员调用是否落在非模板且非依赖类型的对象上。
+             *
+             * @internal 只接受类模板特化或依赖类型形参上的 operator()
+             * 成员调用； 具体类的 operator() 重载（含取子区域等对象调用形态）
+             *           返回 true，按运算符调用处理，不进入形参调用站点。
+             */
+            [[nodiscard]]
+            static auto operator_call_on_concrete_object(
+                const CXCursor& call,
+                const CXCursor& callee) -> bool;
+
+            /** @brief 两个源位置是否同文件且 lhs 在 rhs 之前。 */
+            [[nodiscard]]
+            static auto source_location_before(
+                const cg::clang::SourceLocation& lhs,
+                const cg::clang::SourceLocation& rhs) -> bool;
+
+            /** @brief 函数类游标种类判定（含 lambda 与构造函数）。 */
+            [[nodiscard]]
+            static auto is_function_node_kind(CXCursorKind k) -> bool;
+
+            /** @brief 函数节点直接子游标是否处于不求值区（声明区）。 */
+            [[nodiscard]]
+            static auto function_child_unevaluated(
+                CXCursorKind    fn_kind,
+                const CXCursor& child) -> bool;
+
+            /** @brief 递归查目标调用的不求值上下文。 */
+            [[nodiscard]]
+            static auto call_context_in(
+                const CXCursor& node,
+                const CXCursor& target,
+                bool            uneval) -> bool;
+
+            /** @brief 两个游标种类与源区间是否一致（游标身份兜底）。 */
+            [[nodiscard]]
+            static auto same_cursor_span(
+                const CXCursor& lhs,
+                const CXCursor& rhs) -> bool;
+
+            /** @brief 游标声明类型是否为依赖类型（模板形参标记出现在顶层
+             *        或嵌套模板实参中）。 */
+            [[nodiscard]]
+            static auto cursor_type_is_dependent(const CXCursor& c) -> bool;
+
+            /** @brief 游标声明类型是否为类模板特化。 */
+            [[nodiscard]]
+            static auto declaration_is_template_specialization(
+                const CXCursor& c) -> bool;
+
+            /** @brief 方法所属类是否类模板（特化或主模板）。 */
+            [[nodiscard]]
+            static auto method_class_is_template_specialization(
+                const CXCursor& method) -> bool;
 
             /**
              * @brief 实参只记槽锚点：四个平行数组同位写入空类型集、槽名、
@@ -753,63 +813,6 @@ export namespace cg::analysis
             return record_key_of_decl(elem);
         }
 
-        void WalkerCursor::callback_reg_of(
-            const Ctx&                       ctx,
-            const std::vector<CXCursor>&     kids,
-            int                              cb_slot,
-            const std::string&               site_file,
-            const cg::clang::SourceLocation& site)
-        {
-            if (ctx.fn_key.empty()
-                || static_cast<std::size_t>(cb_slot) >= kids.size())
-            {
-                return;
-            }
-            CXCursor arg = strip_casts(kids[static_cast<std::size_t>(cb_slot)]);
-            // 剥取址一元运算符（&handler -> DeclRef handler）。
-            if (cg::clang::kind(arg) == CXCursor_UnaryOperator)
-            {
-                const std::vector<CXCursor> sub = direct_children(arg);
-                if (sub.size() == 1)
-                {
-                    arg = strip_casts(sub.front());
-                }
-                else
-                {
-                    return;
-                }
-            }
-            if (cg::clang::kind(arg) != CXCursor_DeclRefExpr)
-            {
-                return; // lambda/中转变量：宁漏勿猜
-            }
-            const CXCursor target = cg::clang::referenced(arg);
-            if (cg::clang::is_null(target))
-            {
-                return;
-            }
-            const CXCursorKind tk = cg::clang::kind(target);
-            if (tk != CXCursor_FunctionDecl && tk != CXCursor_CXXMethod
-                && tk != CXCursor_FunctionTemplate)
-            {
-                return; // 非函数目标（对象/变量）：不是本路径语义
-            }
-            const CXCursor def_decl = cg::clang::definition_of(target);
-            const CXCursor def =
-                cg::clang::is_null(def_decl) ? target : def_decl;
-            const std::string dfile = norm(cg::clang::location(def));
-            if (!under_roots(dfile, opt))
-            {
-                return; // 回调定义界外：库内无符号可连
-            }
-            CallbackRegRec reg;
-            reg.caller_key = ctx.fn_key;
-            reg.target_key = function_key_of(def, dfile);
-            reg.site_file = site_file;
-            reg.site_line = static_cast<int>(site.line);
-            out.callback_regs.push_back(std::move(reg));
-        }
-
         auto WalkerCursor::sole_return_value(
             const CXCursor& node,
             CXCursor*       value,
@@ -917,6 +920,328 @@ export namespace cg::analysis
                         ++ordinal;
                     }
                 });
+        }
+
+        auto WalkerCursor::is_unresolved_dependent_operator(
+            const CXCursor& call) -> bool
+        {
+            if (cg::clang::kind(call) != CXCursor_CallExpr)
+            {
+                return false;
+            }
+            for (const CXCursor& kid : direct_children(call))
+            {
+                const CXCursor inner = unwrap_expr(kid);
+                CXCursor       ref{};
+                if (cg::clang::kind(inner) == CXCursor_OverloadedDeclRef)
+                {
+                    ref = inner;
+                }
+                else if (cg::clang::kind(inner) == CXCursor_DeclRefExpr)
+                {
+                    ref = cg::clang::referenced(inner);
+                }
+                else
+                {
+                    continue;
+                }
+                if (cg::clang::is_null(ref)
+                    || cg::clang::kind(ref) != CXCursor_OverloadedDeclRef)
+                {
+                    continue;
+                }
+                const std::string name = cg::clang::spelling(ref);
+                if (cg::clang::is_operator_spelling(name)
+                    && name != "operator()")
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        auto WalkerCursor::source_location_before(
+            const cg::clang::SourceLocation& lhs,
+            const cg::clang::SourceLocation& rhs) -> bool
+        {
+            if (lhs.file.empty() || rhs.file.empty() || lhs.file != rhs.file
+                || lhs.line == 0 || rhs.line == 0)
+            {
+                return false;
+            }
+            return lhs.line < rhs.line
+                   || (lhs.line == rhs.line && lhs.column < rhs.column);
+        }
+
+        auto WalkerCursor::is_function_node_kind(CXCursorKind k) -> bool
+        {
+            return cg::clang::is_callable_decl_kind(k)
+                   || k == CXCursor_LambdaExpr;
+        }
+
+        auto WalkerCursor::function_child_unevaluated(
+            CXCursorKind    fn_kind,
+            const CXCursor& child) -> bool
+        {
+            const CXCursorKind ck = cg::clang::kind(child);
+            if (fn_kind == CXCursor_Constructor)
+            {
+                return ck == CXCursor_ParmDecl
+                       || ck == CXCursor_TemplateTypeParameter
+                       || ck == CXCursor_NonTypeTemplateParameter
+                       || ck == CXCursor_TemplateTemplateParameter
+                       || ck == CXCursor_TypeRef || ck == CXCursor_NamespaceRef
+                       || ck == CXCursor_TemplateRef;
+            }
+            if (fn_kind == CXCursor_LambdaExpr)
+            {
+                return false;
+            }
+            return ck != CXCursor_CompoundStmt && ck != CXCursor_CXXTryStmt;
+        }
+
+        auto WalkerCursor::same_cursor_span(
+            const CXCursor& lhs,
+            const CXCursor& rhs) -> bool
+        {
+            if (cg::clang::kind(lhs) != cg::clang::kind(rhs))
+            {
+                return false;
+            }
+            const cg::clang::SourceExtent a = cg::clang::extent(lhs);
+            const cg::clang::SourceExtent b = cg::clang::extent(rhs);
+            return a.begin.file == b.begin.file && a.begin.line == b.begin.line
+                   && a.begin.column == b.begin.column
+                   && a.end.file == b.end.file && a.end.line == b.end.line
+                   && a.end.column == b.end.column && !a.begin.file.empty();
+        }
+
+        auto WalkerCursor::call_context_in(
+            const CXCursor& node,
+            const CXCursor& target,
+            bool            uneval) -> bool
+        {
+            if (cg::clang::equal_cursors(node, target)
+                || same_cursor_span(node, target))
+            {
+                return uneval;
+            }
+            const CXCursorKind nk = cg::clang::kind(node);
+            bool               children_uneval = uneval;
+            switch (nk)
+            {
+            case CXCursor_TypeAliasDecl:
+            case CXCursor_TypedefDecl:
+            case CXCursor_StaticAssert:
+            case CXCursor_RequiresExpr:
+                children_uneval = true;
+                break;
+            case CXCursor_CXXTypeidExpr:
+                // typeid 操作数只有多态类类型的左值才求值，整体按不求值
+                // 处理（宁漏勿猜）：本引擎把 typeid(...) 报成独立种类，
+                // 不落入下方一元运算分支。
+                children_uneval = true;
+                break;
+            case CXCursor_UnaryOperator:
+            case CXCursor_UnaryExpr:
+            {
+                // 不求值运算节点按首词元判（sizeof/alignof/noexcept/
+                // alignas 与编译器特征探测词元；typeid 的节点是独立种类，
+                // 由上方分支处理，不落入此处）；UnaryExpr 的词元取不到时
+                // （宏展开的系统头）按不求值保守处理，UnaryExpr 实测覆盖
+                // noexcept 节点（CompoundStmt > ReturnStmt > UnaryExpr >
+                // CallExpr）。普通一元运算（取址/解引用/取负等）词元不在
+                // 名单内，子树保持求值口径。
+                const std::vector<std::string> toks =
+                    cg::clang::token_spellings(node);
+                if (toks.empty())
+                {
+                    if (nk == CXCursor_UnaryExpr)
+                    {
+                        children_uneval = true;
+                    }
+                    break;
+                }
+                const std::string& head = toks.front();
+                if (head == "sizeof" || head == "alignof" || head == "noexcept"
+                    || head == "alignas" || head.starts_with("__has_")
+                    || head.starts_with("__is_"))
+                {
+                    children_uneval = true;
+                }
+                break;
+            }
+            case CXCursor_UnexposedExpr:
+            {
+                // __uuidof 一类编译器特征表达式在本引擎报成透明包装节点
+                // （拼写为空，首词元即特征词），其操作数不求值；按首词元
+                // 窄判，普通包装（表达式剥层依赖此类节点）不受影响。
+                const std::vector<std::string> toks =
+                    cg::clang::token_spellings(node);
+                if (!toks.empty() && toks.front() == "__uuidof")
+                {
+                    children_uneval = true;
+                }
+                break;
+            }
+            case CXCursor_DeclRefExpr:
+            case CXCursor_TemplateRef:
+                children_uneval = true;
+                break;
+            default:
+                break;
+            }
+            const bool function_node = is_function_node_kind(nk);
+            const bool decl_node =
+                nk == CXCursor_VarDecl || nk == CXCursor_FieldDecl;
+            cg::clang::SourceLocation node_loc;
+            if (!uneval && (function_node || decl_node))
+            {
+                node_loc = cg::clang::location(node);
+            }
+            for (const CXCursor& child : direct_children(node))
+            {
+                bool child_ctx = children_uneval;
+                if (!uneval)
+                {
+                    if (decl_node)
+                    {
+                        if (source_location_before(
+                                cg::clang::location(child),
+                                node_loc))
+                        {
+                            child_ctx = true;
+                        }
+                    }
+                    else if (function_node)
+                    {
+                        if (function_child_unevaluated(nk, child))
+                        {
+                            child_ctx = true;
+                        }
+                    }
+                }
+                if (call_context_in(child, target, child_ctx))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        auto WalkerCursor::is_unevaluated_call(
+            const CXCursor& root_fn,
+            const CXCursor& call) -> bool
+        {
+            if (cg::clang::is_null(root_fn) || cg::clang::is_null(call))
+            {
+                return false;
+            }
+            return call_context_in(root_fn, call, false);
+        }
+
+        auto WalkerCursor::cursor_type_is_dependent(const CXCursor& c) -> bool
+        {
+            const std::optional<std::string> core =
+                cg::clang::canonical_pointee_spelling(c, 0);
+            std::string sp =
+                core.has_value() ? *core : cg::clang::type_spelling(c);
+            if (sp == "<dependent type>")
+            {
+                return true;
+            }
+            for (std::string_view qualifier : {"const ", "volatile "})
+            {
+                while (sp.starts_with(qualifier))
+                {
+                    sp.erase(0, qualifier.size());
+                }
+            }
+            while (
+                !sp.empty()
+                && (sp.back() == '*' || sp.back() == '&' || sp.back() == ' '))
+            {
+                sp.pop_back();
+            }
+            return sp.find("type-parameter-") != std::string::npos;
+        }
+
+        auto WalkerCursor::declaration_is_template_specialization(
+            const CXCursor& c) -> bool
+        {
+            const CXCursor decl = cg::clang::type_declaration(c);
+            if (!cg::clang::is_null(decl) && !is_invalid_cursor(decl))
+            {
+                const CXCursorKind normalized =
+                    cg::clang::kind(normalize_record_decl(decl));
+                if (normalized == CXCursor_ClassTemplate
+                    || normalized
+                           == CXCursor_ClassTemplatePartialSpecialization)
+                {
+                    return true;
+                }
+            }
+            const std::string canonical = cg::clang::canonical_type_spelling(c);
+            return canonical.find('<') != std::string::npos
+                   && canonical.find('>') != std::string::npos;
+        }
+
+        auto WalkerCursor::method_class_is_template_specialization(
+            const CXCursor& method) -> bool
+        {
+            const CXCursor cls =
+                cg::clang::semantic_parent(pattern_function_of(method));
+            if (cg::clang::is_null(cls) || is_invalid_cursor(cls)
+                || !cg::clang::is_record_kind(cg::clang::kind(cls)))
+            {
+                return false;
+            }
+            const CXCursorKind normalized =
+                cg::clang::kind(normalize_record_decl(cls));
+            return normalized == CXCursor_ClassTemplate
+                   || normalized == CXCursor_ClassTemplatePartialSpecialization;
+        }
+
+        auto WalkerCursor::operator_call_on_concrete_object(
+            const CXCursor& call,
+            const CXCursor& callee) -> bool
+        {
+            CXCursor       method{};
+            const CXCursor raw = cg::clang::referenced(call);
+            if (!cg::clang::is_null(raw)
+                && cg::clang::kind(raw) == CXCursor_CXXMethod
+                && cg::clang::spelling(raw) == "operator()")
+            {
+                method = raw;
+            }
+            if (cg::clang::is_null(method))
+            {
+                for (const CXCursor& kid : direct_children(call))
+                {
+                    const CXCursor     inner = unwrap_expr(kid);
+                    const CXCursorKind ik = cg::clang::kind(inner);
+                    if (ik != CXCursor_DeclRefExpr
+                        && ik != CXCursor_MemberRefExpr)
+                    {
+                        continue;
+                    }
+                    const CXCursor ref = cg::clang::referenced(inner);
+                    if (!cg::clang::is_null(ref)
+                        && cg::clang::kind(ref) == CXCursor_CXXMethod
+                        && cg::clang::spelling(ref) == "operator()")
+                    {
+                        method = ref;
+                        break;
+                    }
+                }
+            }
+            if (cg::clang::is_null(method))
+            {
+                return false; // 不是已解析的 operator() 成员调用
+            }
+            return !cursor_type_is_dependent(callee)
+                   && !declaration_is_template_specialization(callee)
+                   && !method_class_is_template_specialization(method);
         }
 
     } // namespace collect_detail

@@ -1,0 +1,7 @@
+[
+  {
+    "directory": ".",
+    "file": "alias_member.cpp",
+    "command": "c++ -std=c++23 -I X:/ccg-fake/toolchain/include/c++/v1 -I X:/ccg-fake/toolchain/include -c alias_member.cpp -o alias_member.o"
+  }
+]

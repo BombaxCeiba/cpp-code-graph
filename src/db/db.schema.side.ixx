@@ -1,8 +1,8 @@
 /**
  * @module cg.db.schema.side
  *
- * @brief 模板实例证据、见到实例、实例使用点与未解析调用四张旁路表的写入载荷与
- *        查询行类型，以及模板依赖调用站点的身份键。
+ * @brief 模板实例证据、见到实例、实例使用点、未解析调用与回调交付事实五张旁路表
+ *        的写入载荷与查询行类型，以及模板依赖调用站点的身份键。
  *
  * @internal cg.db.schema 的旁路表部分：经 cg.db.store.unresolved 再导出给提交段
  *           与查询面；编号类型沿用 cg.db.schema 的定义。
@@ -209,6 +209,46 @@ export namespace cg::db
         int         site_line = 0;
         std::string inst_display;
         std::string inst_usr;
+    };
+
+    /**
+     * @brief callback_handoff_sites 写载荷：调用者在某调用点把目标交给接收方
+     *        函数的第 param_index 个形参，依据是事实主体 inst_usr 的来源位。
+     *
+     * @internal 事实主体与 callback_param_evidence 同一模型：空串是接收方函数的
+     *           通用主体（非模板函数或模板模式体），非空是某个实例；
+     *           source_bits 是该主体在该调用点实际生效的来源位（edge_attrs 的
+     *           callback_source_called、callback_source_stored、
+     *           callback_source_forwarded 的并集）。主键前四列（起点、目标、
+     *           站点文件、站点行）就是 callback_reg 边的自然键。
+     */
+    struct CallbackHandoffWrite
+    {
+        SymId            src_id = 0;
+        SymId            dst_id = 0;
+        FileId           site_file_id = 0;
+        int              site_line = 0;
+        int              site_col = 0;
+        SymId            callee_id = 0;
+        int              param_index = 0;
+        std::string_view inst_usr;
+        std::uint32_t    source_bits = 0;
+    };
+
+    /** @brief callback_handoff_sites 查询行（字段与写载荷一一对应，实例编号
+     *        持有文本）。
+     */
+    struct CallbackHandoffRow
+    {
+        SymId         src_id = 0;
+        SymId         dst_id = 0;
+        FileId        site_file_id = 0;
+        int           site_line = 0;
+        int           site_col = 0;
+        SymId         callee_id = 0;
+        int           param_index = 0;
+        std::string   inst_usr;
+        std::uint32_t source_bits = 0;
     };
 
 } // namespace cg::db

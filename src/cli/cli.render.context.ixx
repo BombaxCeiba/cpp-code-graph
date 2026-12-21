@@ -31,6 +31,134 @@ export namespace cg::cli::render
 
     namespace detail
     {
+        /** @brief 回调形参证据模式（存储/转交）的 JSON 名称。 */
+        [[nodiscard]]
+        auto callback_mode_name(int mode) -> std::string_view
+        {
+            if (mode == cg::db::callback_param_mode_stored)
+            {
+                return "stored";
+            }
+            if (mode == cg::db::callback_param_mode_forwarded)
+            {
+                return "forwarded";
+            }
+            return {};
+        }
+
+        /**
+         * @brief 一条回调注册边对应的证据贡献条目。
+         *
+         * @internal 只有边的来源位含存储/转交位时才查询；按边的自然键（起点、
+         *           目标、站点文件、站点行）读交付事实，证据行由同主体的事实行
+         *           带出并按事实行的来源位过滤，都在存储层完成。
+         */
+        [[nodiscard]]
+        auto callback_edge_evidence_rows(GraphStore& store, const EdgeRow& edge)
+            -> std::vector<cg::db::CallbackParamEvidenceRow>
+        {
+            constexpr std::uint32_t behavior =
+                cg::db::edge_attrs::callback_source_stored
+                | cg::db::edge_attrs::callback_source_forwarded;
+            if ((edge.attrs & behavior) == 0)
+            {
+                return {};
+            }
+            return store.callback_handoff_evidence(
+                edge.src,
+                edge.dst,
+                edge.site_file,
+                edge.site_line);
+        }
+
+        /** @brief 证据贡献条目的 JSON 数组（模式、站点、可选实例与贡献条目
+         *         身份）。 */
+        [[nodiscard]]
+        auto callback_evidence_json(
+            GraphStore&                                       store,
+            std::span<const cg::db::CallbackParamEvidenceRow> rows)
+            -> json::Array
+        {
+            json::Array arr;
+            for (const cg::db::CallbackParamEvidenceRow& row : rows)
+            {
+                json::Object o;
+                o.set("uid", row.owner_id);
+                if (const auto owner = cg::db::get_symbol(store, row.owner_id))
+                {
+                    o.set("qualified_name", owner->qualified_name);
+                }
+                if (!row.inst_usr.empty())
+                {
+                    o.set("instUsr", row.inst_usr);
+                }
+                o.set("paramIndex", static_cast<std::int64_t>(row.param_index));
+                o.set("mode", callback_mode_name(row.mode));
+                o.set("file", cycle_file_path(store, row.file_id));
+                o.set("line", static_cast<std::int64_t>(row.line));
+                o.set("col", static_cast<std::int64_t>(row.col));
+                if (!row.related_key.empty())
+                {
+                    o.set("relatedKey", row.related_key);
+                    o.set(
+                        "relatedParam",
+                        static_cast<std::int64_t>(row.related_param));
+                }
+                if (!row.related_inst_usr.empty())
+                {
+                    o.set("relatedInstUsr", row.related_inst_usr);
+                }
+                o.set("entryId", row.entry_id);
+                o.set("entryFile", cycle_file_path(store, row.entry_file_id));
+                o.set("entryDigest", row.entry_digest);
+                arr.add(std::move(o));
+            }
+            return arr;
+        }
+
+        /**
+         * @brief 向边对象追加回调来源名与证据贡献条目字段。
+         *
+         * @internal 回调注册/交付说明与 context 边 JSON 共用这段组装，增减
+         *           溯源字段时两处保持一致。
+         */
+        auto append_callback_provenance_json(
+            json::Object&  obj,
+            GraphStore&    store,
+            const EdgeRow& edge) -> void
+        {
+            obj.set("callbackSources", callback_source_names_json(edge.attrs));
+            const std::vector<cg::db::CallbackParamEvidenceRow> evidence =
+                callback_edge_evidence_rows(store, edge);
+            if (!evidence.empty())
+            {
+                obj.set(
+                    "callbackEvidence",
+                    callback_evidence_json(store, evidence));
+            }
+        }
+
+        /** @brief 回调注册/交付说明的 JSON 数组（含证据贡献条目）。 */
+        [[nodiscard]]
+        auto callback_registration_json(
+            GraphStore&              store,
+            std::span<const EdgeRow> registrars) -> json::Array
+        {
+            json::Array arr;
+            for (const EdgeRow& e : registrars)
+            {
+                json::Object o;
+                o.set("uid", e.src);
+                o.set("qualified_name", closure_symbol_name(store, e.src));
+                o.set("file", cycle_file_path(store, e.site_file));
+                o.set("line", static_cast<std::int64_t>(e.site_line));
+                o.set("confidence", e.confidence);
+                append_callback_provenance_json(o, store, e);
+                arr.add(std::move(o));
+            }
+            return arr;
+        }
+
         /**
          * @brief context 文本的一个边块：标题行 + 每边一行。
          *
@@ -59,7 +187,14 @@ export namespace cg::cli::render
                 std::string label;
                 if (!off && e.callback_registration)
                 {
-                    label = incoming ? "registered by" : "registers";
+                    if (callback_is_behavior_only(e.edge.attrs))
+                    {
+                        label = incoming ? "handed off by" : "hands off";
+                    }
+                    else
+                    {
+                        label = incoming ? "registered by" : "registers";
+                    }
                 }
                 else if (!off && e.edge.type == cg::db::EdgeType::IndirectCalls)
                 {
@@ -142,6 +277,7 @@ export namespace cg::cli::render
                     if (e.callback_registration)
                     {
                         entry.set("callbackRegistration", true);
+                        append_callback_provenance_json(entry, store, e.edge);
                     }
                 }
                 if (e.family_origin != 0)
@@ -567,7 +703,9 @@ export namespace cg::cli::render
             {
                 root.set(
                     "callbackRegistrars",
-                    callback_registration_json(store, callback_registrars));
+                    detail::callback_registration_json(
+                        store,
+                        callback_registrars));
             }
         }
         if (top.has_value())

@@ -5,14 +5,14 @@
  *        票、归零仲裁。
  *
  * @internal
- * 图存储门面 cg.db.store 家族的单元。继承 cg.db.store.payload。成员函数体与拆分
- * 前一字不改，只是类外定义的限定名从门面改成这一层。
+ * 图存储门面 cg.db.store 家族的单元。继承 cg.db.store.callback。成员函数体
+ * 与拆分前一字不改，只是类外定义的限定名从门面改成这一层。
  */
 export module cg.db.store.contrib;
 
 import std;
 import cg.db.schema;
-export import cg.db.store.payload;
+export import cg.db.store.callback;
 
 namespace cg::db::store_detail
 {
@@ -21,14 +21,14 @@ namespace cg::db::store_detail
      *
      * @internal
      * 分层继承链的一层：链头 GraphStoreBase 在 cg.db.store.base，门面
-     * GraphStore 在 cg.db.store。本层继承 GraphStorePayload，只放成员函数，调用
-     * 只能从上层到下层；函数体与拆分前一字不改，只是类外定义的限定名从门面改成
-     * 这一层的类名。
+     * GraphStore 在 cg.db.store。本层继承 GraphStoreCallback，只放成员函数，
+     * 调用只能从上层到下层；函数体与拆分前一字不改，只是类外定义的限定名
+     * 从门面改成这一层的类名。
      */
-    export class GraphStoreContrib : public GraphStorePayload
+    export class GraphStoreContrib : public GraphStoreCallback
     {
     public:
-        using GraphStorePayload::GraphStorePayload;
+        using GraphStoreCallback::GraphStoreCallback;
 
         /**
          * @name 贡献登记（schema v18，行生老病死记账制）。

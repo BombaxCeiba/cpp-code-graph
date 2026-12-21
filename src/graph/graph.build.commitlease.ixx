@@ -398,12 +398,12 @@ export namespace cg::graph
          *
          * @internal 必须在 verify_freshness_and_rerun_ 之后、搬空 results 之
          *           前运行：若提交前复核触发了重跑（含波式模式整批重解析），
-         *           确死集、名字桶警报与三锚删除名单都基于最终成败与提取结果
-         *           计算，避免过时删除名单把刚刚写回的活行删掉。归零仲裁候选
-         *           的正确性：行从创建起至少有一票，"从有票变零票"必经一次撤
-         *           票，故归零集是撤票触及集的子集。重写面的暂退集级联与
-         *           sym_index 退休在此收口（后续阶段 A 的复活机制从 retired_
-         *           抹除重跑成功槽）。
+         *           确死集与三锚删除名单都基于最终成败与提取结果计算，避免
+         *           过时删除名单把刚刚写回的活行删掉。归零仲裁候选的正确性：
+         *           行从创建起至少有一票，"从有票变零票"必经一次撤票，故归
+         *           零集是撤票触及集的子集。重写面的暂退集级联与 sym_index
+         *           退休在此收口（后续阶段 A 的复活机制从 retired_ 抹除重跑
+         *           成功槽）。
          */
         auto build_tu_views_(CommitState& st, IndexSummary& sum) -> BatchViews
         {
@@ -419,27 +419,7 @@ export namespace cg::graph
                     st.erased,
                     st.all_failed_fids,
                     st.retirements);
-            out.name_lift_escalation =
-                syms_.sym_index_.purge_lifts_name_ambiguity(certain_dead);
-            out.dead_symbol_rows = escalate_name_buckets_(certain_dead);
-            if (const auto v = cg::util::cstd::get_env("CCG_DEBUG_PURGE");
-                v.has_value())
-            {
-                try
-                {
-                    std::println(
-                        std::cerr,
-                        "PURGE lifted_ambiguity={} -> analysis escalation "
-                        "(full-site dispatch resolve) existing_files={} "
-                        "reached={}",
-                        out.name_lift_escalation,
-                        st.existing_files.size(),
-                        st.reached.size());
-                }
-                catch (...)
-                {
-                }
-            }
+            out.dead_symbol_rows = collect_dead_symbol_rows_(certain_dead);
 
             if (!fb_.fb_active_)
             {

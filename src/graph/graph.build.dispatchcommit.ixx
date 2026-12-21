@@ -925,15 +925,11 @@ export namespace cg::graph
             record_propagate_attribution(store, state);
             const auto t_disp0 = std::chrono::steady_clock::now();
             // dispatch 升级判定：传播增量态降级（槽表版本失配或暖启动表空）、
-            // 继承/覆盖边集变化、`#external` 行集变化、或名字桶警报真触发
-            // （复核闸放行；延迟批经 meta 传递，读到即消费）时任一虚站点
-            // 的候选/标记都可能变——全站点重解析（家族级缓存在 resolve
-            // 内部消化接口头的巨族形态）。
-            const bool name_escalation =
-                ctx.name_escalation
-                || store.meta("dispatch_name_escalation").value_or("") == "1";
-            const bool escalation = !state.incremental || in.hierarchy_changed
-                                    || boundary.changed || name_escalation;
+            // 继承/覆盖边集变化、`#external` 行集变化时任一虚站点的候选/
+            // 标记都可能变——全站点重解析（家族级缓存在 resolve 内部消化
+            // 接口头的巨族形态）。
+            const bool escalation =
+                !state.incremental || in.hierarchy_changed || boundary.changed;
             if (escalation)
             {
                 ++sum.dispatch_escalations;
@@ -1001,11 +997,18 @@ export namespace cg::graph
             store.erase_meta("dispatch_prev_callees");
             store.erase_meta("dispatch_doomed_keys");
             store.erase_meta("dispatch_doomed_names");
-            store.erase_meta("dispatch_name_escalation");
-            // ---- indirect_calls 消费
-            // （槽终态写回后跑，槽索引用内存终态）----
-            const auto t_ind0 = std::chrono::steady_clock::now();
-            indirect_commit(ctx, state, &analysis_rows, &id_of_key);
+            // ---- indirect_calls 与 callback_reg 消费
+            // （槽终态写回后跑，槽索引用内存终态；回调注册边统一在派发
+            //   提交段整类清除后按平台、被调用、被存储、被转交及其转发
+            //   闭包来源重发）----
+            const auto               t_ind0 = std::chrono::steady_clock::now();
+            const SlotIndirectResult indirect_result =
+                indirect_commit(ctx, state, &analysis_rows, &id_of_key);
+            callback_reg_commit(
+                ctx,
+                &id_of_key,
+                indirect_result,
+                analysis_rows);
             const auto t_ind1 = std::chrono::steady_clock::now();
             store.set_meta(
                 "analysis_indirect_us",

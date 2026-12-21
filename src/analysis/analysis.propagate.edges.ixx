@@ -285,62 +285,20 @@ export namespace cg::analysis
             /**
              * @brief 别名引用（related_var）到源槽的解析。
              *
-             * @internal @elem/@fld/@gvar/@fnv 前缀按编码携带的域，裸名按
-             *           owner 域；槽级别名（单值）与行级多源边共用。
+             * @internal 槽引用解码与回落走共享助手，这里只查槽；整体规则见
+             *           decode_slot_reference。
              */
             [[nodiscard]]
             std::optional<std::size_t> resolve_alias_slot(
                 std::string_view owner,
                 std::string_view rel)
             {
-                if (rel.empty())
+                const auto ref = decode_slot_reference(rel, owner);
+                if (!ref.has_value())
                 {
                     return std::nullopt;
                 }
-                if (rel.starts_with(container_elem_slot_prefix))
-                {
-                    const auto elem = decode_container_elem_slot(rel);
-                    if (elem.has_value())
-                    {
-                        return find_slot(
-                            elem->first.empty() ? owner : elem->first,
-                            elem->second);
-                    }
-                }
-                else if (rel.starts_with(field_slot_prefix))
-                {
-                    const auto field = decode_field_slot(rel);
-                    if (field.has_value())
-                    {
-                        return find_slot(field->first, field->second);
-                    }
-                }
-                else if (rel.starts_with(global_slot_prefix))
-                {
-                    // 全局变量槽引用（@gvar|<variable||name|file>|`<名>`）
-                    // ——按最后 '|' 切分，边界语义与前缀槽解码单点统一。
-                    const auto global = decode_global_slot(rel);
-                    if (global.has_value())
-                    {
-                        return find_slot(global->first, global->second);
-                    }
-                }
-                else if (rel.starts_with(fn_var_slot_prefix))
-                {
-                    // 函数域变量槽引用（@fnv|<fn unique_key>|`<名>`）——壳
-                    // 字段写侧穿透的跨域别名源（写函数的形参/局部），同款经
-                    // 前缀槽解码单点。
-                    const auto fn_var = decode_fn_var_slot(rel);
-                    if (fn_var.has_value())
-                    {
-                        return find_slot(fn_var->first, fn_var->second);
-                    }
-                }
-                else
-                {
-                    return find_slot(owner, rel);
-                }
-                return std::nullopt;
+                return find_slot(ref->first, ref->second);
             }
 
             /** @brief 槽级别名源槽（related_var 单值形态）。 */

@@ -118,16 +118,19 @@ ccg_add_test(cg_test_schema_mirror schema-mirror.test.ixx)
 target_compile_definitions(cg_test_clang PRIVATE
     CCG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/clang")
 # 供提取器 + 图构建器测试使用的迷你工程夹具（同样是数据）。
+# alias 夹具：类型别名目标逐形态（proj/ 是项目根，旁边的 ext/ 在根之外）。
 target_compile_definitions(cg_test_extract PRIVATE
     CCG_SAMPLE1_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample1"
     CCG_SAMPLE3_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample3"
     CCG_USES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/uses"
-    CCG_CONSTEXPR_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/constexpr-spec")
+    CCG_CONSTEXPR_SPEC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/constexpr-spec"
+    CCG_ALIAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/alias")
 target_compile_definitions(cg_test_graph PRIVATE
     CCG_SAMPLE1_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample1"
     CCG_SAMPLE2_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample2"
     CCG_USES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/uses"
-    CCG_ILINK_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ilinkage")
+    CCG_ILINK_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ilinkage"
+    CCG_ALIAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/alias")
 target_compile_definitions(cg_test_cli PRIVATE
     CCG_SAMPLE1_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sample1")
 # sample2 同时供增量等价性测试套件使用；dispatch 夹具供特化摘要

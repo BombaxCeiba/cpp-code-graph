@@ -3,7 +3,7 @@
  *
  * @brief 抽取走查器家族的公共辅助：抽取选项 ExtractOptions，以及细节命名空间里
  *        被各层走查器共用的自由函数（游标种类、路径根与拼写、名字与作用域、
- *        constexpr 文本判据、延迟解析元数据、别名目标判据）与走查上下文。
+ *        constexpr 文本判据、延迟解析元数据）与走查上下文。
  */
 export module cg.extract.visitor.common;
 
@@ -721,51 +721,23 @@ export namespace cg::extract
         }
 
         /**
-         * @brief 对永远不可能是项目符号的别名的目标返回 true：内建类型拼写
-         *        （"double"、"unsigned long long"）与标准命名空间。
+         * @brief 类型声明游标（项目内只有前置声明的记录或枚举）的延迟解析
+         *        元数据：名字、命名空间、父类都取自声明，类别为 kind。
          *
-         * @internal 多词内建按 token 覆盖（"unsigned long long" 命中
-         * "unsigned" token）。
+         * @internal 与函数形的 callee_meta 同构；使用边与类型别名边共用的
+         *           目标认定在按名延迟的分支上走它。名字走 display_name_of：
+         *           记录保留特化实参，枚举就是拼写。
          */
         [[nodiscard]]
-        inline auto is_external_alias_target(std::string_view target) -> bool
+        inline auto type_callee_meta(const CXCursor& decl, SymKind kind)
+            -> CalleeMeta
         {
-            if (target.starts_with("std::"))
-            {
-                return true;
-            }
-            if (target.find("::") != std::string_view::npos)
-            {
-                return false; // 限定在别处：交给解析裁决
-            }
-            static constexpr std::string_view BUILTINS[] = {
-                "void",
-                "bool",
-                "char",
-                "wchar_t",
-                "char8_t",
-                "char16_t",
-                "char32_t",
-                "int",
-                "long",
-                "short",
-                "float",
-                "double",
-                "signed",
-                "unsigned",
-                "auto",
-                "_Bool"};
-            for (const std::string_view word : cg::util::split(target, ' '))
-            {
-                for (const std::string_view builtin : BUILTINS)
-                {
-                    if (word == builtin)
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
+            CalleeMeta m;
+            m.name = display_name_of(decl);
+            m.ns = ns_path_of(decl);
+            m.parent = parent_record_name(decl);
+            m.kind = kind;
+            return m;
         }
 
         /**

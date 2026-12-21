@@ -20,6 +20,7 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     db.store.typehints.ixx
     db.store.unresolved.ixx
     db.store.payload.ixx
+    db.store.callback.ixx
     db.store.contrib.ixx
     db.store.sidecaches.ixx
     db.store.lease.ixx

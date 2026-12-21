@@ -8,7 +8,6 @@
 export module cg.analysis.collect.resolve;
 
 import std;
-import cg.util;
 import cg.clang;
 import cg.analysis.model;
 import cg.analysis.collect.common;
@@ -22,6 +21,15 @@ export namespace cg::analysis
 
         using ::CXCursor;
         using ::CXCursorKind;
+
+        /**
+         * @brief 标准库恒等转发函数名名单（依赖调用无从取得被调声明时按
+         *        名字与单实参形状兜底剥层）。
+         */
+        inline constexpr std::string_view IDENTITY_FORWARD_NAMES[] = {
+            "forward",
+            "move",
+            "as_const"};
 
         struct WalkerResolve : public WalkerShape
         {
@@ -403,16 +411,109 @@ export namespace cg::analysis
             }
 
             /**
-             * @brief 表达式的函数目标 key（def 事件提取）。
+             * @brief 构造调用的单实参绑定操作数：隐式转换构造或 lambda 闭包
+             *        的拷贝/移动构造；其余构造返回空游标。
              *
-             * @internal 三形态：`&fn`（UO_AddrOf 包 DeclRef 函数）、裸函数名
-             *           （DeclRef 函数 = 隐式转指针）、LambdaExpr（登记后取其
-             *           operator() key）。经变量中转/取值不透——那是槽消费的活
-             *           （宁漏勿猜）。函数定义在界外时返回空（无处可连）。
+             * @internal 只穿过两类单参构造：界外类模板特化上的非显式转换
+             *           构造（标准函数包装器等），以及项目内 lambda 闭包的
+             *           拷贝/移动构造（移动语义会把闭包构造折叠在包装构造
+             *           内部）。项目内包装类的构造、多参构造、显式构造与
+             *           无法确认的类一律停下，宁漏勿猜。
              */
             [[nodiscard]]
-            auto function_target_key(const CXCursor& expr) -> std::string;
+            auto constructor_binding_operand(
+                const CXCursor& call,
+                const CXCursor& ctor) -> CXCursor;
 
+            /**
+             * @brief 构造声明是否带显式说明符。
+             *
+             * @internal 先读声明前导源文本识别 `explicit` 词元；取不到前导
+             *           文本时退回打印声明体的签名段。只服务转换构造的隐式
+             *           绑定判据。
+             */
+            [[nodiscard]]
+            static auto constructor_is_explicit(const CXCursor& ctor) -> bool;
+
+            /**
+             * @brief 表达式的函数目标 key（def 事件提取）。
+             *
+             * @internal 来源：`&fn`（UO_AddrOf 包 DeclRef 函数）、裸函数名
+             *           （DeclRef 函数 = 隐式转指针）、LambdaExpr（登记后取其
+             *           operator() key），以及隐式转换构造绑定层（界外类模板
+             *           特化上的单参非显式转换构造、lambda 闭包拷贝/移动
+             *           构造）；已实例化体的转换函数调用链与透明转发调用按
+             *           形态归一，深度有界。经变量中转/取值不透——那是槽消费
+             *           的活（宁漏勿猜）。显式构造、多参构造、项目内包装类与
+             *           无法确认的包装停下；函数定义在界外时返回空（无处可
+             *           连）。require_definition 为真时只接受本翻译单元可见定义
+             *           的函数，避免声明位置键与定义位置符号键在跨翻译单元写
+             *           实例桥时互相抢先。
+             */
+            [[nodiscard]]
+            auto function_target_key(
+                const CXCursor& expr,
+                bool            require_definition = false) -> std::string;
+
+        protected:
+            /**
+             * @brief 沿透明转发包装、隐式转换构造绑定与转换函数调用链下探
+             *        到最内层表达式。
+             *
+             * @internal strip_extra_casts 为真时每层额外剥显式转换，
+             *           descend_member_chain 为真时按成员引用与转换垫层下探
+             *           首子；依赖语境下无确定被调的恒等转发调用按单实参
+             *           形状与标准名名单兜底剥开。
+             */
+            [[nodiscard]]
+            auto peel_transparent_wrappers(
+                const CXCursor& expr,
+                bool            strip_extra_casts,
+                bool            descend_member_chain,
+                int             max_depth) -> CXCursor;
+
+        private:
+            /**
+             * @brief 依赖调用若无确定被调且形态是单实参标准恒等转发调用，
+             *        返回其实参；否则原样返回调用游标。
+             */
+            [[nodiscard]]
+            static auto dependent_identity_operand(const CXCursor& call)
+                -> CXCursor;
+
+        protected:
+            /**
+             * @brief 被调解析结果：第一项是目标函数唯一键，第二项是目标模板
+             *        实例编号；解析不到目标键时两项均为空串。
+             */
+            using ResolvedTarget = std::pair<std::string, std::string>;
+
+            /**
+             * @brief 把函数声明游标归一为主模板、定位定义并取唯一键与目标实例
+             *        编号。
+             *
+             * @internal require_definition 为真时没有定义即返回空；为假时
+             *           允许退回声明游标取键（声明须在项目根内）。定义取
+             *           原游标的 definition_of，函数模板另查直属定义子游标
+             *           （含构造子游标）。解析到特化而特化本体没有自身定义
+             *           时返回空目标，不回落到主模板。被调是项目模板实例
+             *           且取键折回主模板时，经 template_instance_of 取目标
+             *           实例编号；显式特化自己的定义、非模板目标与构造函数
+             *           不记目标实例编号。
+             *
+             * @param ref                被调引用游标（未折叠的原始引用）。
+             * @param require_definition 是否要求目标有定义。
+             * @param allow_constructor  是否接受构造函数目标。
+             * @param call 调用表达式游标；为空时不取目标实例编号。
+             */
+            [[nodiscard]]
+            auto resolve_function_target(
+                const CXCursor& ref,
+                bool            require_definition,
+                bool            allow_constructor,
+                const CXCursor* call) -> ResolvedTarget;
+
+        public:
             /**
              * @brief 取址边采集：&Class::method / &free_fn 记取址证据行。
              *
@@ -868,91 +969,301 @@ export namespace cg::analysis
             return hit ? found : e;
         }
 
-        auto WalkerResolve::function_target_key(const CXCursor& expr)
-            -> std::string
+        auto WalkerResolve::constructor_is_explicit(const CXCursor& ctor)
+            -> bool
         {
-            CXCursor e = unwrap_expr(expr);
-            if (cg::clang::kind(e) == CXCursor_LambdaExpr)
+            if (const auto prefix = cg::clang::specifier_prefix_text(ctor);
+                prefix.has_value())
             {
-                return lambda_key_of(cg::clang::location(e));
+                return spelling_has_word(*prefix, "explicit");
             }
-            // 实例化体的 lambda→函数指针隐式转换被显式化
-            // （UnexposedExpr"operator T(*)(...)" > CallExpr > MemberRef >
-            // … > LambdaExpr，实测；模板定义体里是裸
-            // LambdaExpr，两种形态并存）。宽度受限下探：只允许转换
-            // 形态节点（转换 CallExpr/MemberRef/Paren/Unexposed）垫在
-            // LambdaExpr 之上，别处不动——宁漏勿猜边界不变。
+            const std::string pretty = cg::clang::pretty_printed_decl(ctor);
+            return spelling_has_word(
+                std::string_view{pretty}.substr(0, pretty.find('{')),
+                "explicit");
+        }
+
+        auto WalkerResolve::constructor_binding_operand(
+            const CXCursor& call,
+            const CXCursor& ctor) -> CXCursor
+        {
+            if (cg::clang::kind(call) != CXCursor_CallExpr
+                || cg::clang::is_null(ctor)
+                || cg::clang::kind(ctor) != CXCursor_Constructor)
             {
-                CXCursor cur = e;
-                for (int depth = 0; depth < 6; ++depth)
+                return {};
+            }
+            const std::vector<CXCursor> direct = direct_children(call);
+            for (const CXCursor& kid : direct)
+            {
+                if (is_type_ref(kid))
                 {
-                    if (cg::clang::kind(cur) == CXCursor_LambdaExpr)
+                    return {};
+                }
+            }
+            if (cg::clang::arg_type_spellings(ctor).size() != 1)
+            {
+                return {};
+            }
+            const std::vector<CXCursor> args = ctor_arguments(call, ctor);
+            if (args.size() != 1)
+            {
+                return {};
+            }
+            const CXCursor parent = cg::clang::semantic_parent(ctor);
+            if (cg::clang::is_null(parent) || is_invalid_cursor(parent)
+                || !cg::clang::is_record_kind(cg::clang::kind(parent)))
+            {
+                return {};
+            }
+            if (is_lambda_closure_type(cg::clang::spelling(parent)))
+            {
+                return args.front();
+            }
+            const CXCursorKind pk = cg::clang::kind(parent);
+            if (pk != CXCursor_ClassDecl && pk != CXCursor_StructDecl)
+            {
+                return {};
+            }
+            const CXCursor prim = cg::clang::specialized_template(parent);
+            if (cg::clang::is_null(prim) || is_invalid_cursor(prim)
+                || !cg::clang::is_record_kind(cg::clang::kind(prim))
+                || under_roots(norm(cg::clang::location(parent)), opt)
+                || constructor_is_explicit(ctor))
+            {
+                return {};
+            }
+            return args.front();
+        }
+
+        auto WalkerResolve::dependent_identity_operand(const CXCursor& call)
+            -> CXCursor
+        {
+            if (cg::clang::kind(call) != CXCursor_CallExpr
+                || !cg::clang::is_null(cg::clang::referenced(call)))
+            {
+                return call;
+            }
+            CXCursor callee{};
+            CXCursor arg{};
+            bool     saw_callee = false;
+            int      arg_count = 0;
+            for_each_child(
+                call,
+                [&](const CXCursor& kid)
+                {
+                    if (is_type_ref(kid))
                     {
-                        return lambda_key_of(cg::clang::location(cur));
+                        return;
                     }
-                    const CXCursorKind          ck = cg::clang::kind(cur);
-                    const std::vector<CXCursor> kids = direct_children(cur);
-                    if (kids.empty())
+                    if (!saw_callee)
                     {
-                        break;
+                        saw_callee = true;
+                        callee = kid;
+                        return;
                     }
-                    CXCursor next = kids.front();
-                    if (ck == CXCursor_CallExpr
-                        && cg::clang::spelling(cur).starts_with("operator"))
+                    arg = kid;
+                    ++arg_count;
+                });
+            if (!saw_callee || arg_count != 1)
+            {
+                return call;
+            }
+            callee = unwrap_expr(callee);
+            if (cg::clang::kind(callee) != CXCursor_DeclRefExpr)
+            {
+                return call;
+            }
+            const CXCursor ref = cg::clang::referenced(callee);
+            if (cg::clang::is_null(ref)
+                || cg::clang::kind(ref) != CXCursor_OverloadedDeclRef)
+            {
+                return call;
+            }
+            if (std::ranges::find(
+                    IDENTITY_FORWARD_NAMES,
+                    cg::clang::spelling(ref))
+                == std::end(IDENTITY_FORWARD_NAMES))
+            {
+                return call;
+            }
+            return arg;
+        }
+
+        auto WalkerResolve::peel_transparent_wrappers(
+            const CXCursor& expr,
+            const bool      strip_extra_casts,
+            const bool      descend_member_chain,
+            const int       max_depth) -> CXCursor
+        {
+            CXCursor cur =
+                unwrap_expr(strip_extra_casts ? strip_casts(expr) : expr);
+            for (int depth = 0; depth < max_depth; ++depth)
+            {
+                const CXCursor before = cur;
+                CXCursor       wrapped = identity_wrapper_operand(cur);
+                if (cg::clang::equal_cursors(wrapped, cur))
+                {
+                    wrapped = dependent_identity_operand(cur);
+                }
+                cur = unwrap_expr(wrapped);
+                if (strip_extra_casts)
+                {
+                    cur = unwrap_expr(strip_casts(cur));
+                }
+                const CXCursorKind ck = cg::clang::kind(cur);
+                if (ck == CXCursor_CallExpr)
+                {
+                    const CXCursor ref = cg::clang::referenced(cur);
+                    if (!cg::clang::is_null(ref)
+                        && cg::clang::kind(ref) == CXCursor_Constructor)
                     {
-                        // 转换函数调用：唯一操作数在首子（成员形态首子是
-                        // 转换函数 MemberRef，跳过取第二子）。
-                        if (cg::clang::kind(next) == CXCursor_MemberRefExpr
-                            && kids.size() > 1)
+                        const CXCursor operand =
+                            constructor_binding_operand(cur, ref);
+                        if (!cg::clang::is_null(operand))
                         {
-                            next = kids[1];
+                            cur = operand;
+                            continue;
                         }
                     }
                     else if (
-                        ck == CXCursor_MemberRefExpr
+                        !cg::clang::is_null(ref)
+                        && cg::clang::kind(ref) == CXCursor_ConversionFunction)
+                    {
+                        const std::vector<CXCursor> kids = direct_children(cur);
+                        if (!kids.empty())
+                        {
+                            cur = cg::clang::kind(kids.front())
+                                              == CXCursor_MemberRefExpr
+                                          && kids.size() > 1
+                                      ? kids[1]
+                                      : kids.front();
+                            continue;
+                        }
+                    }
+                }
+                else if (
+                    descend_member_chain
+                    && (ck == CXCursor_MemberRefExpr
                         || ck == CXCursor_UnexposedExpr
-                        || ck == CXCursor_ParenExpr)
+                        || ck == CXCursor_ParenExpr))
+                {
+                    const std::vector<CXCursor> kids = direct_children(cur);
+                    if (!kids.empty())
                     {
-                        // 转换链垫层。
+                        cur = kids.front();
+                        continue;
                     }
-                    else
-                    {
-                        break;
-                    }
-                    cur = unwrap_expr(next);
+                }
+                if (cg::clang::equal_cursors(cur, before))
+                {
+                    break;
                 }
             }
-            if (cg::clang::kind(e) == CXCursor_UnaryOperator)
+            return cur;
+        }
+
+        auto WalkerResolve::resolve_function_target(
+            const CXCursor& ref,
+            const bool      require_definition,
+            const bool      allow_constructor,
+            const CXCursor* call) -> ResolvedTarget
+        {
+            if (cg::clang::is_null(ref) || is_invalid_cursor(ref))
+                return {};
+            const CXCursor prim = cg::clang::primary_template_of(ref);
+            const bool     no_prim =
+                cg::clang::is_null(prim) || is_invalid_cursor(prim);
+            const CXCursor folded = no_prim ? ref : prim;
+            const auto base = specialization_own_definition(ref, prim, folded);
+            if (cg::clang::is_null(base) || is_invalid_cursor(base))
+                return {};
+            const bool         own = !cg::clang::equal_cursors(base, folded);
+            const CXCursorKind k = cg::clang::kind(base);
+            if (k != CXCursor_FunctionDecl && k != CXCursor_CXXMethod
+                && k != CXCursor_FunctionTemplate
+                && !(allow_constructor && k == CXCursor_Constructor))
+                return {};
+            CXCursor def = cg::clang::definition_of(base);
+            if ((cg::clang::is_null(def) || is_invalid_cursor(def))
+                && k == CXCursor_FunctionTemplate)
             {
-                const std::vector<CXCursor>    kids = direct_children(e);
+                for (const CXCursor& ch : direct_children(base))
+                {
+                    const CXCursorKind ck = cg::clang::kind(ch);
+                    if (cg::clang::is_definition(ch)
+                        && (ck == CXCursor_FunctionDecl
+                            || ck == CXCursor_CXXMethod
+                            || ck == CXCursor_Constructor))
+                    {
+                        def = ch;
+                        break;
+                    }
+                }
+            }
+            const bool has_def =
+                !cg::clang::is_null(def) && !is_invalid_cursor(def);
+            const std::string def_file =
+                has_def ? norm(cg::clang::location(def)) : std::string{};
+            if (!def_file.empty())
+            {
+                if (!under_roots(def_file, opt))
+                    return {};
+            }
+            else if (
+                require_definition
+                || !under_roots(norm(cg::clang::location(ref)), opt))
+            {
+                return {};
+            }
+            const std::string key = function_decl_key(base);
+            std::string       inst_usr;
+            if (!key.empty() && call != nullptr && !cg::clang::is_null(*call)
+                && !own && k != CXCursor_Constructor)
+                if (const auto inst = cg::clang::template_instance_of(*call))
+                    inst_usr = inst->inst_usr;
+            return {std::move(key), std::move(inst_usr)};
+        }
+
+        auto WalkerResolve::function_target_key(
+            const CXCursor& expr,
+            const bool      require_definition) -> std::string
+        {
+            // 实例化体的 lambda→函数指针隐式转换被显式化
+            // （UnexposedExpr"operator T(*)(...)" > CallExpr > MemberRef >
+            // … > LambdaExpr，实测；模板定义体里是裸
+            // LambdaExpr，两种形态并存）。此外，传向界外类模板特化的隐式
+            // 转换构造与移动语义折叠出的 lambda 闭包构造也会把实参垫在
+            // CallExpr 之下；透明转发调用先归一为它的实参。宽度受限下探：
+            // 只允许转换形态节点（转换 CallExpr/MemberRef/Paren/Unexposed）
+            // 与上述构造绑定层垫在 LambdaExpr/取址/函数引用之上，别处不动
+            // ——宁漏勿猜边界不变。
+            CXCursor cur = peel_transparent_wrappers(expr, false, true, 6);
+            if (cg::clang::kind(cur) == CXCursor_LambdaExpr)
+            {
+                return lambda_key_of(cg::clang::location(cur));
+            }
+            if (cg::clang::kind(cur) == CXCursor_UnaryOperator)
+            {
+                const std::vector<CXCursor>    kids = direct_children(cur);
                 const std::vector<std::string> toks =
-                    cg::clang::token_spellings(e);
+                    cg::clang::token_spellings(cur);
                 if (toks.empty() || toks.front() != "&" || kids.empty())
                 {
                     return {};
                 }
-                e = unwrap_expr(kids.front());
+                cur = unwrap_expr(kids.front());
             }
-            if (cg::clang::kind(e) != CXCursor_DeclRefExpr)
+            if (cg::clang::kind(cur) != CXCursor_DeclRefExpr)
             {
                 return {};
             }
-            const CXCursor     ref = cg::clang::referenced(e);
-            const CXCursorKind rk = cg::clang::kind(ref);
-            if (rk != CXCursor_CXXMethod && rk != CXCursor_FunctionDecl
-                && rk != CXCursor_FunctionTemplate)
-            {
-                return {};
-            }
-            const std::string def_file =
-                norm(cg::clang::location(cg::clang::definition_of(ref)));
-            if (!under_roots(def_file, opt)
-                || (def_file.empty()
-                    && !under_roots(norm(cg::clang::location(ref)), opt)))
-            {
-                return {};
-            }
-            return function_decl_key(ref);
+            return resolve_function_target(
+                       cg::clang::referenced(cur),
+                       require_definition,
+                       false,
+                       nullptr)
+                .first;
         }
 
         void WalkerResolve::address_of_evidence(

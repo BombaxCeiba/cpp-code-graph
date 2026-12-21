@@ -39,6 +39,15 @@ namespace cg::db::store_detail
         /**
          * @brief 写入一条调用点并返回 site_id；同一唯一键重复写返回既有 id
          *        （本批与历史行的身份一致）。
+         *
+         * @internal 撞键路径（插入零行且按键回查到既有行）做两件事：被调是否
+         *           声明在界外（callee_external）更新成这次采集的值；虚调用站点
+         *           另合并静态接收者类型。头文件里的站点不在重写集里时，包含
+         *           它的翻译单元重新解析会让同一站点再发射一遍，编译命令的包含
+         *           路径一变，这一位就得跟着这次采集走，否则平台位的发射与全量
+         *           重建不一致。同一站点被多个翻译单元各自采集出不同的值时后写
+         *           覆盖先写：库里留下本批最后一个发射它的翻译单元给出的值。
+         *           其余采集期列保持首次写入的值。
          */
         auto upsert_call_site(const CallSiteWrite& w) -> std::int64_t;
         /** @brief 整表读取调用点（传播与 dispatch 输入），确定性顺序。 */
@@ -48,9 +57,10 @@ namespace cg::db::store_detail
          * @brief 传播装载的列裁剪读取（all_call_sites 的投影形）。
          *
          * @internal 固定点装载与写回比对不消费 callee_usr/callee_expr/
-         *           callee_param/arg_targets（间接消费走专用投影查询
-         *           indirect_site_rows/arg_target_rows，不经本行）——裁掉
-         *           四列。未选字段保持默认值；顺序与全表读逐字节一致。
+         *           callee_param/arg_targets：间接消费与回调连接改走
+         *           indirect_site_rows 等专用投影，不经本行。裁掉四列，未选
+         *           字段保持默认值，顺序与全表读逐字节一致。callee_external
+         *           在选：装载期按它决定平台名单站点要不要短路按名解析。
          */
         [[nodiscard]]
         auto load_call_sites_analysis() -> std::vector<CallSiteRow>;
@@ -291,6 +301,7 @@ namespace cg::db::store_detail
         ins.parameters.calleeUsr = to_string_param(w.callee_usr);
         ins.parameters.calleeExpr = to_string_param(w.callee_expr);
         ins.parameters.calleeParam = w.callee_param;
+        ins.parameters.calleeExternal = w.callee_external ? 1 : 0;
         const auto ins_res = impl_->run(ins);
 
         auto& sel = std::get<SITE_BY_KEY>(*impl_->st_);
@@ -307,6 +318,7 @@ namespace cg::db::store_detail
         std::int64_t found = 0;
         std::string  existing_static;
         std::string  existing_types;
+        bool         existing_external = false;
         {
             auto rows = impl_->run(sel);
             for (const auto& row : rows)
@@ -314,16 +326,28 @@ namespace cg::db::store_detail
                 found = static_cast<std::int64_t>(row.siteId);
                 existing_static = std::string{row.receiverStatic};
                 existing_types = std::string{row.receiverTypes};
+                existing_external =
+                    static_cast<std::int64_t>(row.calleeExternal) != 0;
             }
         }
-        if (ins_res.affected_rows == 0 && found != 0 && w.is_virtual
-            && !w.receiver_static.empty() && w.receiver_static != "[]")
+        if (ins_res.affected_rows == 0 && found != 0)
         {
-            merge_call_site_static_types_(
-                found,
-                existing_static,
-                existing_types,
-                w.receiver_static);
+            if (existing_external != w.callee_external)
+            {
+                auto& ext = std::get<SITE_UPDATE_EXTERNAL>(*impl_->st_);
+                ext.parameters.siteId = found;
+                ext.parameters.calleeExternal = w.callee_external ? 1 : 0;
+                impl_->run(ext);
+            }
+            if (w.is_virtual && !w.receiver_static.empty()
+                && w.receiver_static != "[]")
+            {
+                merge_call_site_static_types_(
+                    found,
+                    existing_static,
+                    existing_types,
+                    w.receiver_static);
+            }
         }
         return found;
     }
@@ -392,7 +416,8 @@ namespace cg::db::store_detail
                 cs.resolved,
                 cs.confidence,
                 cs.candidates,
-                cs.fallbackReason)
+                cs.fallbackReason,
+                cs.calleeExternal)
                 .from(cs)
                 .order_by(
                     cs.callerId.asc(),

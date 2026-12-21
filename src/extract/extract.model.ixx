@@ -162,13 +162,15 @@ export namespace cg::extract
         std::string                 parent;   // 包围记录名，自由函数为 ''
         std::optional<std::int64_t> sig_hash; // 不可计算时为 nullopt
         bool                        const_method = false;
-        SymKind kind = SymKind::Function; // function 与 method 的提示
+        SymKind kind = SymKind::Function; // 目标类别：函数形，或只有前置
+                                          // 声明的记录、枚举
     };
 
     /**
      * @brief 边终点：或是精确 unique_key（目标定义游标在本翻译单元内可达：
-     *        extends/specializes/完整类型友元/完整类型 uses），或是解析
-     *        元数据（calls/overrides/type_alias/不完整类型 uses）。
+     *        extends/specializes/完整类型友元/完整类型 uses/看得到定义的
+     *        类型别名目标），或是解析元数据（calls/overrides/只有项目内
+     *        前置声明的 uses 与类型别名目标）。
      */
     struct EdgeDst
     {
@@ -342,8 +344,17 @@ export namespace cg::extract
         std::vector<IncludeRec>  includes;
         std::vector<ImportRec>   imports; // 仅 main 文件的模块导入
         std::vector<std::string> errors;  // severity>=error 的诊断拼写
-        std::int64_t             external_dropped =
-            0; // 卫生计数器：解析前即弃的边——索引根外的 callee/基类
+        /**
+         * @brief 卫生计数器：解析前即弃的边——索引根外的 callee/基类，以及
+         *        取不到声明或声明在根外的类型别名目标。
+         *
+         * @internal 类型别名边另有一种不发边的目标不计在这里：目标是项目
+         *           之内、从模板的成员实例化出来的别名或枚举时（类模板实
+         *           例的成员别名），走查器没有登记它（登记的是模板里写出来
+         *           的那一份），它既不是“目标在项目之外”，也不进建库阶段
+         *           的解析不到。
+         */
+        std::int64_t external_dropped = 0;
         std::int64_t operator_dropped =
             0; // 卫生计数器：解析前即弃的边——运算符重载、内部名
         /**

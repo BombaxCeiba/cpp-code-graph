@@ -374,6 +374,7 @@ export namespace cg::graph
                     sum.inst_bodies_seen += results[i].ex.inst_bodies_seen;
                     sum.inst_bodies_truncated +=
                         results[i].ex.inst_bodies_truncated;
+                    sum.external_dropped += results[i].ex.external_dropped;
                 }
             }
             aggregate_run_notes_(jobs, results, first, counters, sum);

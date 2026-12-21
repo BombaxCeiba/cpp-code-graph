@@ -1,0 +1,12 @@
+[
+  {
+    "directory": ".",
+    "file": "handle_def.cpp",
+    "command": "c++ -std=c++23 -I X:/ccg-fake/toolchain/include/c++/v1 -I X:/ccg-fake/toolchain/include -c handle_def.cpp -o handle_def.o"
+  },
+  {
+    "directory": ".",
+    "file": "handle_fwd.cpp",
+    "command": "c++ -std=c++23 -I X:/ccg-fake/toolchain/include/c++/v1 -I X:/ccg-fake/toolchain/include -c handle_fwd.cpp -o handle_fwd.o"
+  }
+]

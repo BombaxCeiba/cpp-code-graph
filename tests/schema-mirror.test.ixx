@@ -81,28 +81,99 @@ namespace
         return names;
     }
 
-    // PRAGMA table_info 的列名集（第 2 列，按返回序）。语句由拥有型对象
-    // 持有：预编译失败时带回错误文本，照旧返回空集。
-    auto ddl_column_names(sqlite3* db, const char* table)
-        -> std::vector<std::string>
+    /**
+     * @brief PRAGMA table_info 的一行：列名、声明类型、是否非空、默认值
+     *        文本与主键序号。
+     */
+    struct TableInfoColumn
     {
-        std::vector<std::string> names;
+        std::string  name;
+        std::string  type;
+        bool         not_null = false;
+        std::string  default_value;
+        std::int64_t pk = 0; ///< 主键里的序号，从 1 起；0 表示不在主键里
+    };
+
+    /**
+     * @brief 读出一张表的 PRAGMA table_info 全部列行，按返回序。
+     *
+     * @internal 语句由拥有型对象持有；预编译失败时返回空向量。
+     */
+    [[nodiscard]]
+    auto table_info_columns(sqlite3* db, const char* table)
+        -> std::vector<TableInfoColumn>
+    {
+        std::vector<TableInfoColumn> out;
         const std::string sql = std::format("PRAGMA table_info({})", table);
         std::expected<cg::db::NativeStatement, std::string> prepared =
             cg::db::NativeStatement::prepare(db, sql.c_str());
         if (!prepared.has_value())
         {
-            return names;
+            return out;
         }
         while (prepared->step().has_row())
         {
-            const std::string_view name = prepared->column_text(1);
-            if (!name.empty())
+            TableInfoColumn column{
+                std::string{prepared->column_text(1)},
+                std::string{prepared->column_text(2)},
+                prepared->column_int64(3) != 0,
+                std::string{prepared->column_text(4)},
+                prepared->column_int64(5)};
+            out.push_back(std::move(column));
+        }
+        return out;
+    }
+
+    /** @brief 表的列名集，按返回序，跳过空名；表不存在或预编译失败时为空集。 */
+    auto ddl_column_names(sqlite3* db, const char* table)
+        -> std::vector<std::string>
+    {
+        std::vector<std::string> names;
+        for (const TableInfoColumn& column : table_info_columns(db, table))
+        {
+            if (!column.name.empty())
             {
-                names.emplace_back(name);
+                names.push_back(column.name);
             }
         }
         return names;
+    }
+
+    /** @brief 表的主键列名集，按主键序号升序；表不存在或预编译失败时为空集。 */
+    auto ddl_primary_key_columns(sqlite3* db, const char* table)
+        -> std::vector<std::string>
+    {
+        std::vector<TableInfoColumn> keyed;
+        for (const TableInfoColumn& column : table_info_columns(db, table))
+        {
+            if (column.pk > 0)
+            {
+                keyed.push_back(column);
+            }
+        }
+        std::ranges::sort(keyed, {}, &TableInfoColumn::pk);
+        std::vector<std::string> names;
+        names.reserve(keyed.size());
+        for (const TableInfoColumn& column : keyed)
+        {
+            names.push_back(column.name);
+        }
+        return names;
+    }
+
+    /** @brief 表里指定列的那一行声明；表或列不存在、预编译失败时无值。 */
+    [[nodiscard]]
+    auto ddl_column_decl(sqlite3* db, const char* table, const char* column)
+        -> std::optional<TableInfoColumn>
+    {
+        for (const TableInfoColumn& row : table_info_columns(db, table))
+        {
+            if (row.name == column)
+            {
+                return row;
+            }
+        }
+        return std::nullopt;
     }
 
     void ddl_matches_table_model(R& r)
@@ -140,6 +211,8 @@ namespace
         sqlite3* raw = probe->native_handle();
 
         using cg::db::tab::AnalysisSlots_;
+        using cg::db::tab::CallbackHandoffSites_;
+        using cg::db::tab::CallbackParamEvidence_;
         using cg::db::tab::CallSites_;
         using cg::db::tab::ContribEntries_;
         using cg::db::tab::Edges_;
@@ -189,6 +262,10 @@ namespace
              to_vector(model_column_names<ExternalParamArgs_>())},
             {"external_invokes",
              to_vector(model_column_names<ExternalInvokes_>())},
+            {"callback_param_evidence",
+             to_vector(model_column_names<CallbackParamEvidence_>())},
+            {"callback_handoff_sites",
+             to_vector(model_column_names<CallbackHandoffSites_>())},
             {"contrib_entries",
              to_vector(model_column_names<ContribEntries_>())},
             {"symbol_contributions",
@@ -236,6 +313,58 @@ namespace
                 r,
                 ddl == want,
                 "coord_events columns match the audit statements");
+        }
+        // 回调形参证据表的新主键与模板实例调用点索引镜像固定。
+        {
+            const std::vector<std::string> pk =
+                ddl_primary_key_columns(raw, "callback_param_evidence");
+            const std::vector<std::string> want_pk = {
+                "entry_id",
+                "owner_id",
+                "inst_usr",
+                "param_index",
+                "mode",
+                "file_id",
+                "line",
+                "col",
+                "related_key",
+                "related_param",
+                "related_inst_usr"};
+            cg::test::check(
+                r,
+                pk == want_pk,
+                "callback_param_evidence primary key includes source and "
+                "target instance columns");
+        }
+        // 平台接口认定所依赖的调用点列：整数、非空、默认 0（省略该字段的
+        // 插入落 0，项目内调用点不必显式写）。
+        {
+            const std::optional<TableInfoColumn> decl =
+                ddl_column_decl(raw, "call_sites", "callee_external");
+            cg::test::check(
+                r,
+                decl.has_value() && decl->type == "INTEGER" && decl->not_null
+                    && decl->default_value == "0",
+                "call_sites.callee_external is INTEGER NOT NULL DEFAULT 0");
+        }
+        // 回调交付事实表的主键镜像固定：前四列就是 callback_reg 边的自然键。
+        {
+            const std::vector<std::string> pk =
+                ddl_primary_key_columns(raw, "callback_handoff_sites");
+            const std::vector<std::string> want_pk = {
+                "src_id",
+                "dst_id",
+                "site_file_id",
+                "site_line",
+                "site_col",
+                "callee_id",
+                "param_index",
+                "inst_usr"};
+            cg::test::check(
+                r,
+                pk == want_pk,
+                "callback_handoff_sites primary key starts with the edge "
+                "natural key and ends with the fact subject");
         }
         // 连接先于删库文件关闭：库文件在连接开着的时候删不掉。
         probe.reset();
@@ -429,6 +558,43 @@ namespace
                 p.db == p.extract,
                 std::format("edge attr {} mirrors across fences", p.name));
         }
+        cg::test::check(
+            r,
+            d::callback_source_mask == 0x0F
+                && d::callback_source_platform == 0x01
+                && d::callback_source_called == 0x02
+                && d::callback_source_stored == 0x04
+                && d::callback_source_forwarded == 0x08,
+            "db-only callback_reg source bits stay pinned");
+        cg::test::check(
+            r,
+            cg::db::callback_param_mode_stored == 1
+                && cg::db::callback_param_mode_forwarded == 2
+                && static_cast<int>(cg::analysis::CallbackParamMode::Stored)
+                       == cg::db::callback_param_mode_stored
+                && static_cast<int>(cg::analysis::CallbackParamMode::Forwarded)
+                       == cg::db::callback_param_mode_forwarded,
+            "callback_param_evidence mode constants mirror between analysis "
+            "and db");
+        cg::test::check(
+            r,
+            cg::db::merge_edge_attrs(
+                cg::db::EdgeType::CallbackReg,
+                d::callback_source_platform,
+                d::callback_source_called)
+                    == (d::callback_source_platform | d::callback_source_called)
+                && cg::db::merge_edge_attrs(
+                       cg::db::EdgeType::CallbackReg,
+                       d::callback_source_platform | d::callback_source_called,
+                       d::callback_source_called)
+                       == (d::callback_source_platform
+                           | d::callback_source_called)
+                && cg::db::merge_edge_attrs(
+                       cg::db::EdgeType::CallbackReg,
+                       d::callback_source_mask,
+                       d::callback_source_mask | 0x30)
+                       == d::callback_source_mask,
+            "callback_reg source bits merge by bitwise OR within the mask");
     }
 
     void unique_key_formula_mirror(R& r)

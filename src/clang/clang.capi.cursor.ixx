@@ -75,6 +75,19 @@ export namespace cg::clang
     }
 
     /**
+     * @brief 游标种类是否为类型别名或枚举声明。
+     *
+     * @internal 类型别名能指到的三种声明（记录、枚举、别名）里，走查器
+     *           登记时名字取拼写的两种；记录那一种的名字口径不同。
+     */
+    [[nodiscard]]
+    inline auto is_alias_or_enum_kind(CXCursorKind k) noexcept -> bool
+    {
+        return k == CXCursor_TypedefDecl || k == CXCursor_TypeAliasDecl
+               || k == CXCursor_EnumDecl;
+    }
+
+    /**
      * @brief 游标种类是否为嵌套可调用声明（普通函数、成员函数、构造、析构与
      *        函数模板）。
      *
@@ -207,11 +220,16 @@ export namespace cg::clang
     /**
      * @brief 空游标判定：C API 的 null 与值初始化的空游标都视为空。
      *
-     * @internal `clang_Cursor_isNull` 只把 `CXCursor_NoDeclFound(71)` 当作
-     * null；值初始化的 `CXCursor{}` 其 `kind == 0`（不是任何有效游标
-     * 种类），此前会被误判为非空，导致 analysis.collect 的
-     * `referenced_callable` 对 VarDecl/FieldDecl 返回的空游标被当成真实
-     * 声明。kind==0 在 libclang 中永远不是有效游标，两个约定一起接受。
+     * @internal `clang_Cursor_isNull` 只认 `clang_getNullCursor()` 给回的
+     * 那一种游标（种类 `CXCursor_InvalidFile`，编号 70）。值初始化的
+     * `CXCursor{}` 其 `kind == 0`（不是任何有效游标种类），只看 C API
+     * 的判定会把它当成非空，analysis.collect 的 `referenced_callable` 对
+     * VarDecl/FieldDecl 返回的空游标就会被认为是真实声明；kind==0 在
+     * libclang 中永远不是有效游标，所以本函数把种类 0 一起接受。
+     * `CXCursor_NoDeclFound`（种类 71，引擎回答“问不到这样的声明”时给
+     * 回的那种）同样不在 `clang_Cursor_isNull` 认的范围里，本函数也把
+     * 它当作非空：它不是空游标，而是一个明确的“没有”，调用方要把
+     * “问不到”当成取不到来处理时得另看游标种类。
      */
     [[nodiscard]]
     auto is_null(const CXCursor& c) noexcept -> bool
@@ -1349,15 +1367,6 @@ export namespace cg::clang
     {
         return Str{detail::api().clang_getTypeSpelling(
                        detail::api().clang_getCursorResultType(c))}
-            .std_str();
-    }
-
-    /** @brief typedef 底层类型的拼写（非 typedef 游标为 ""）。 */
-    [[nodiscard]]
-    auto underlying_type_spelling(const CXCursor& c) -> std::string
-    {
-        return Str{detail::api().clang_getTypeSpelling(
-                       detail::api().clang_getTypedefDeclUnderlyingType(c))}
             .std_str();
     }
     /** @} */

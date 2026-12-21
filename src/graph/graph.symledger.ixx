@@ -11,7 +11,6 @@ export module cg.graph.symledger;
 
 import std;
 import cg.util;
-import cg.util.cstd;
 import cg.db;
 import cg.extract;
 import cg.analysis;
@@ -65,14 +64,12 @@ export namespace cg::graph
          * @brief 确死集：经唯一判死规则确认“本批之后没有任何活着的投票者”
          *        的符号集合。
          *
-         * @internal 没有公开的插入接口，只能由 reconcile 产生。名字桶警报与
-         *           删除名单只接受本类型，杜绝近似集合混入删除路径。
+         * @internal 没有公开的插入接口，只能由 reconcile 产生。删除名单只接
+         *           受本类型，杜绝近似集合混入删除路径。
          */
         class CertainDeadSymbols
         {
         public:
-            CertainDeadSymbols() = default;
-
             /**
              * @brief 唯一判死规则：对账域内一个本批没人交出来的符号行，当且
              *        仅当给它投过票的每一条条目要么是本批成功的条目、要么是
@@ -119,12 +116,6 @@ export namespace cg::graph
             auto contains(cg::db::SymId id) const -> bool
             {
                 return ids_.contains(id);
-            }
-
-            [[nodiscard]]
-            auto empty() const -> bool
-            {
-                return ids_.empty();
             }
 
             [[nodiscard]]
@@ -234,7 +225,7 @@ export namespace cg::graph
          * @internal 允许近似：重写集里实际存活的行会在阶段 A 重新写入时自动
          *           从 retired_ 复活；只有本轮确实不再写入的过期行继续跳过。
          *           与 CertainDeadSymbols 刻意分成两种类型，避免近似集合流向
-         *           删除名单或名字桶警报。
+         *           删除名单。
          */
         class ProvisionalRetireSymbols
         {
@@ -301,7 +292,6 @@ export namespace cg::graph
                 std::string                 parent;
                 std::optional<std::int64_t> sig_hash;
                 bool                        const_method = false;
-                std::uint32_t               flags = 0;
                 cg::db::FileId              file_id =
                     0; // 定义所在文件（TU 域判据，见 resolve）
             };
@@ -310,8 +300,8 @@ export namespace cg::graph
             struct ResolvedCallee
             {
                 std::optional<cg::db::SymId> id;
-                /** @brief 获胜层级（调用边恒为 1.0；其余边类可为 1.0 / 0.7 /
-                 * 0.4）。 */
+                /** @brief 获胜层级（调用边恒为 1.0；其余边类可为 1.0 /
+                 * 0.7）。 */
                 double confidence = 1.0;
             };
 
@@ -337,7 +327,6 @@ export namespace cg::graph
                     e.sig_hash = row.sig_hash;
                     e.const_method =
                         (row.flags & cg::db::sym_flags::is_const) != 0;
-                    e.flags = row.flags;
                     e.file_id = row.file_id;
                     upsert_entry(row.unique_key, std::move(e));
                 }
@@ -377,130 +366,6 @@ export namespace cg::graph
                 retired_.insert(provisional.begin(), provisional.end());
             }
 
-            /**
-             * @brief 清除提升的第 3 层歧义：本运行确死某符号后，其裸名从运行前
-             *        的多候选变为恰剩一个（或多候选中剩唯一主模板——无签名
-             *        依赖调用在第 3 层的落点）时为真。
-             *
-             * @internal
-             * 参数类型限定为 CertainDeadSymbols，桶内被命中的每个成员都已经
-             * 确证没有任何活着的投票者，不再需要事后终态复核回调。此类名字的
-             * 调用点在多余候选存活期间被作为歧义丢弃，现在可能解析成功——且
-             * 可能在语料任何位置，因为丢弃的站点不留任何存储行供悬垂边波跟踪。
-             * 按类别细分计数（函数形候选供 calls/overrides 的第 3 层类别过滤；
-             * 全类别计数覆盖 type_alias 过滤的超集，过近似安全），使清除后名字
-             * 仍歧义（无解析变化）或清空（无物可解析）的情形不升级。
-             */
-            [[nodiscard]]
-            auto purge_lifts_name_ambiguity(
-                const CertainDeadSymbols& dead) const -> bool
-            {
-                if (dead.empty())
-                {
-                    return false;
-                }
-                // CCG_DEBUG_PURGE=1：升级判定观测（爆发归因与头级缓存启用判定共
-                // 用）。命中桶逐个点名（触发名字与清除前后的候选计数），
-                // 触碰桶与清除符号数汇总——无论命中与否都打，便于把
-                // 「不升级的爆发」与「升级」区分开。
-                const bool trace_purge =
-                    cg::util::cstd::get_env("CCG_DEBUG_PURGE").has_value();
-                std::size_t touched_buckets = 0;
-                for (const auto& [name, bucket] : by_name_)
-                {
-                    std::size_t  pre_fn = 0;
-                    std::size_t  post_fn = 0;
-                    std::size_t  pre_fn_tpl = 0;
-                    std::size_t  post_fn_tpl = 0;
-                    std::size_t  pre_any = 0;
-                    std::size_t  post_any = 0;
-                    bool         touches = false;
-                    const Entry* survivor = nullptr;
-                    for (const Entry& e : bucket)
-                    {
-                        const bool is_dead = dead.contains(e.id);
-                        touches = touches || is_dead;
-                        ++pre_any;
-                        if (!is_dead)
-                        {
-                            ++post_any;
-                            survivor = &e;
-                        }
-                        if (!cg::db::is_callable(e.kind))
-                        {
-                            continue;
-                        }
-                        ++pre_fn;
-                        if (!is_dead)
-                        {
-                            ++post_fn;
-                        }
-                        if ((e.flags & cg::db::sym_flags::is_template) != 0)
-                        {
-                            ++pre_fn_tpl;
-                            if (!is_dead)
-                            {
-                                ++post_fn_tpl;
-                            }
-                        }
-                    }
-                    if (!touches || post_any == 0)
-                    {
-                        continue;
-                    }
-                    ++touched_buckets;
-                    if (pre_fn >= 2
-                        && (post_fn == 1
-                            || (post_fn >= 2 && pre_fn_tpl >= 2
-                                && post_fn_tpl == 1)))
-                    {
-                        trace_purge_bucket(
-                            trace_purge,
-                            "HIT-fn",
-                            name,
-                            pre_fn,
-                            post_fn,
-                            pre_fn_tpl,
-                            post_fn_tpl,
-                            pre_any,
-                            post_any,
-                            survivor != nullptr ? *survivor : Entry{});
-                        return true;
-                    }
-                    if (pre_any >= 2 && post_any == 1)
-                    {
-                        trace_purge_bucket(
-                            trace_purge,
-                            "HIT-any",
-                            name,
-                            pre_fn,
-                            post_fn,
-                            pre_fn_tpl,
-                            post_fn_tpl,
-                            pre_any,
-                            post_any,
-                            survivor != nullptr ? *survivor : Entry{});
-                        return true;
-                    }
-                }
-                if (trace_purge)
-                {
-                    try
-                    {
-                        std::println(
-                            std::cerr,
-                            "PURGE LIFT miss touched_buckets={} "
-                            "purged={}",
-                            touched_buckets,
-                            dead.size());
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-                return false;
-            }
-
             [[nodiscard]]
             auto by_key(const std::string& key) const
                 -> std::optional<cg::db::SymId>
@@ -518,7 +383,7 @@ export namespace cg::graph
             /**
              * @brief 是否至少一个已知符号携带此裸名——让导入器区分"项目里没有
              *        此名"（外部/未知被调用者，依赖调用噪声类）与"名字存在但
-             *        无唯一匹配"（诚实歧义）。
+             *        没有对得上的候选"。
              */
             [[nodiscard]]
             auto knows_name(const std::string& name) const -> bool
@@ -562,26 +427,24 @@ export namespace cg::graph
              * @brief 解析一个延迟边目标元数据到符号 id。
              *
              * 调用边（EdgeKind::Calls）只认精确匹配（1.0），不走名字猜测；
-             * 类型别名等其余边类仍沿用三级级联（1.0 / 0.7 / 0.4）。
+             * 其余边类（覆写、类型别名、使用）走两级级联（1.0 / 0.7），两级都
+             * 不中就是解析不到：库里叫这个名字的符号只有一个，也不是认它的
+             * 依据。类型别名边的目标看得到定义时直接带精确键，只有项目内的
+             * 前置声明才走到这里。
              *
              * @internal
-             * 类别过滤：calls/overrides 仅函数形候选；type_alias 取记录与类型
-             * 别名；uses 恒为记录——延迟 USES 目标（项目前置声明）的规范化
-             * 遍历已剥掉 typedef，终点必是记录。
+             * 类别过滤：calls/overrides 仅函数形候选；uses 与 type_alias 的候选
+             * 类别必须等于元数据里取自声明的类别（见 kind_matches）。
              * 层级：第 1 层名字 + 父类 + 命名空间 + 签名全精确（重载正确、
              * const 方法感知）；非调用边继续走第 2 层（名字 + 父类、命名空间
-             * 尾精确）与第 3 层（项目内裸名唯一，计数超 8 即足证歧义而提前截
-             * 断）。第 3 层在裸名有多个候选时为无签名的非调用边保留模板
-             * 候选回退（落在带模板标记的候选上，把握 0.4）：类型别名等边
-             * 没有函数签名，模板名与非模板同名候选并存时按模板候选归属；
-             * 调用边在第 1 层精确匹配之后已直接返回空，绝不进入这一档猜测。
+             * 尾部匹配）；调用边在第 1 层不中即返回空。
              *
              * TU 域（内部链接跨文件孪生过滤）：
              * - 定义：身份 = (父类, 命名空间, 签名, const)（第 1 层等价类）。
              *   同一身份在 ≥2 个文件各有定义行 = "跨 TU 孪生"。孪生候选仅在
              *   定义文件属于发射这条边的 TU（tu_scope，本 TU 符号定义文件的
              *   全集，含头）时可选；域内无候选则对调用边直接返回空、对其余
-             *   边类按序降级直至不解析。
+             *   边类按序降级直至不解析。孪生只在通过类别过滤的候选里找。
              */
             [[nodiscard]]
             auto resolve(
@@ -599,8 +462,14 @@ export namespace cg::graph
 
                 for (const Entry& e : cands)
                 {
-                    if (retired_.contains(e.id) || !kind_matches(edge_kind, e)
-                        || !tu_scope_eligible(tu_scope, cands, e))
+                    if (retired_.contains(e.id)
+                        || !kind_matches(edge_kind, e, meta)
+                        || !tu_scope_eligible(
+                            tu_scope,
+                            edge_kind,
+                            meta,
+                            cands,
+                            e))
                     {
                         continue;
                     }
@@ -618,8 +487,14 @@ export namespace cg::graph
                 }
                 for (const Entry& e : cands)
                 {
-                    if (retired_.contains(e.id) || !kind_matches(edge_kind, e)
-                        || !tu_scope_eligible(tu_scope, cands, e))
+                    if (retired_.contains(e.id)
+                        || !kind_matches(edge_kind, e, meta)
+                        || !tu_scope_eligible(
+                            tu_scope,
+                            edge_kind,
+                            meta,
+                            cands,
+                            e))
                     {
                         continue;
                     }
@@ -629,46 +504,6 @@ export namespace cg::graph
                         continue;
                     }
                     return ResolvedCallee{.id = e.id, .confidence = 0.7};
-                }
-                std::optional<cg::db::SymId> only;
-                std::size_t                  hits = 0;
-                std::size_t                  template_hits = 0;
-                std::optional<cg::db::SymId> sole_template;
-                for (const Entry& e : cands)
-                {
-                    if (retired_.contains(e.id) || !kind_matches(edge_kind, e)
-                        || !tu_scope_eligible(tu_scope, cands, e))
-                    {
-                        continue;
-                    }
-                    ++hits;
-                    if (hits == 1)
-                    {
-                        only = e.id;
-                    }
-                    if ((e.flags & cg::db::sym_flags::is_template) != 0)
-                    {
-                        ++template_hits;
-                        if (template_hits == 1)
-                        {
-                            sole_template = e.id;
-                        }
-                    }
-                    if (hits > 8)
-                    {
-                        break;
-                    }
-                }
-                if (hits == 1)
-                {
-                    return ResolvedCallee{.id = only, .confidence = 0.4};
-                }
-                if (hits > 1 && sole_template.has_value()
-                    && !meta.sig_hash.has_value())
-                {
-                    return ResolvedCallee{
-                        .id = sole_template,
-                        .confidence = 0.4};
                 }
                 return ResolvedCallee{};
             }
@@ -682,14 +517,19 @@ export namespace cg::graph
             /**
              * @brief 边类别对候选符号类别的过滤。
              *
-             * @internal calls/overrides 仅函数形候选；type_alias 取记录与
-             *           类型别名；uses 恒为记录——延迟 USES 目标（项目前
-             *           置声明）的规范化遍历已剥掉 typedef，终点必是记录。
+             * @internal calls/overrides 仅函数形候选。uses 与 type_alias 的
+             *           目标类别取自声明（元数据的 kind 字段），候选必须
+             *           与它同类别：uses 恒为记录（延迟目标的规范化遍历
+             *           已剥掉 typedef），type_alias 是项目内只有前置声明
+             *           的记录或枚举。同名句柄 typedef struct S S; 的别名
+             *           与记录同名、同命名空间、同父类，只差类别；把别名
+             *           放进候选，别名边就会连到它自己。
              */
             [[nodiscard]]
             static auto kind_matches(
-                cg::extract::EdgeKind edge_kind,
-                const Entry&          e) -> bool
+                cg::extract::EdgeKind          edge_kind,
+                const Entry&                   e,
+                const cg::extract::CalleeMeta& meta) -> bool
             {
                 switch (edge_kind)
                 {
@@ -697,39 +537,45 @@ export namespace cg::graph
                 case cg::extract::EdgeKind::Overrides:
                     return cg::db::is_callable(e.kind);
                 case cg::extract::EdgeKind::TypeAlias:
-                    return e.kind == cg::db::SymbolKind::Record
-                           || e.kind == cg::db::SymbolKind::TypeAlias;
                 case cg::extract::EdgeKind::Uses:
-                    return e.kind == cg::db::SymbolKind::Record;
+                    return cg::db::symbol_kind_of(
+                               static_cast<std::int64_t>(
+                                   static_cast<int>(meta.kind)))
+                           == e.kind;
                 default:
                     return true;
                 }
             }
 
             /**
-             * @brief 孪生判据：同身份（父类/命名空间/签名/const/函数形
-             *        类别）在别的文件另有一份定义。
+             * @brief 孪生判据：同身份（父类/命名空间/签名/const）在别的
+             *        文件另有一份可能是同一条边目标的定义。
              *
-             * @internal 只看未 retire 的候选。仅对域外候选求值（域内恒
-             *           可选、tu_scope 为空时短路），最坏 O(bucket)，与
-             *           各层主扫同阶。
+             * @internal 只看未 retire、且通过类别过滤的候选：同名句柄
+             *           typedef struct S S; 的别名与记录身份逐项相同，却是
+             *           两个实体，别名在别的头文件里不构成记录在别的文件
+             *           另有一份定义。仅对域外候选求值（域内恒可选、
+             *           tu_scope 为空时短路），最坏 O(bucket)，与各层主扫
+             *           同阶。
              */
             [[nodiscard]]
-            auto twin_elsewhere(const std::vector<Entry>& cands, const Entry& e)
-                const -> bool
+            auto twin_elsewhere(
+                cg::extract::EdgeKind          edge_kind,
+                const cg::extract::CalleeMeta& meta,
+                const std::vector<Entry>&      cands,
+                const Entry&                   e) const -> bool
             {
                 for (const Entry& o : cands)
                 {
                     if (o.id == e.id || retired_.contains(o.id)
-                        || o.file_id == e.file_id)
+                        || o.file_id == e.file_id
+                        || !kind_matches(edge_kind, o, meta))
                     {
                         continue;
                     }
                     if (o.parent == e.parent && o.ns == e.ns
                         && o.sig_hash == e.sig_hash
-                        && o.const_method == e.const_method
-                        && cg::db::is_callable(o.kind)
-                               == cg::db::is_callable(e.kind))
+                        && o.const_method == e.const_method)
                     {
                         return true;
                     }
@@ -747,60 +593,13 @@ export namespace cg::graph
             [[nodiscard]]
             auto tu_scope_eligible(
                 const std::unordered_set<cg::db::FileId>* tu_scope,
+                cg::extract::EdgeKind                     edge_kind,
+                const cg::extract::CalleeMeta&            meta,
                 const std::vector<Entry>&                 cands,
                 const Entry&                              e) const -> bool
             {
                 return tu_scope == nullptr || tu_scope->contains(e.file_id)
-                       || !twin_elsewhere(cands, e);
-            }
-
-            /**
-             * @brief 清除升级判定的逐桶观测行。
-             *
-             * @internal 命中桶逐个点名（触发名字与清除前后的候选计数），
-             *           CCG_DEBUG_PURGE=1 时才打印（爆发归因与头级缓存
-             *           启用判定共用的观测面）。
-             */
-            static void trace_purge_bucket(
-                bool               trace,
-                std::string_view   verdict,
-                const std::string& bucket_name,
-                std::size_t        pre_fn_n,
-                std::size_t        post_fn_n,
-                std::size_t        pre_fn_tpl_n,
-                std::size_t        post_fn_tpl_n,
-                std::size_t        pre_any_n,
-                std::size_t        post_any_n,
-                const Entry&       survivor)
-            {
-                if (!trace)
-                {
-                    return;
-                }
-                try
-                {
-                    std::println(
-                        std::cerr,
-                        "PURGE LIFT {} name='{}' pre_fn={} post_fn={} "
-                        "pre_tpl={} post_tpl={} pre_any={} post_any={} "
-                        "survivor_id={} survivor_file={} survivor_sig={}",
-                        verdict,
-                        bucket_name,
-                        pre_fn_n,
-                        post_fn_n,
-                        pre_fn_tpl_n,
-                        post_fn_tpl_n,
-                        pre_any_n,
-                        post_any_n,
-                        survivor.id,
-                        survivor.file_id,
-                        survivor.sig_hash.has_value()
-                            ? std::format("{}", *survivor.sig_hash)
-                            : std::string{"-"});
-                }
-                catch (...)
-                {
-                }
+                       || !twin_elsewhere(edge_kind, meta, cands, e);
             }
         };
 

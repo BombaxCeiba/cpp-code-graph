@@ -362,10 +362,20 @@ indexing 660 TUs under E:/src/widget (db: .ccg/main/ccg.db, mode: incremental)
   symbols: 18411  edges: 50237 (calls 44891, extends 1523, overrides 1502, ...)
   includes: 15203  imports: 135
   unresolved edges dropped: 311
+  edges dropped, target outside project: 23817
   unresolved calls recorded: 12
   template instantiations: 48 seen, 0 truncated (walk budget)
   elapsed: 41.3s   db size: 9.4 MB
 ```
+
+`edges dropped, target outside project` 统计提取阶段就没有发出的边里，
+目标在项目根之外（或取不到声明）的条数：根外的被调用函数与基类，以及
+取不到声明或声明在根外的类型别名目标。一条边计一次：调用边按调用点所
+在的行计，与发出来的调用边同一口径（成员调用走查到的调用表达式与成员
+引用两个游标、同一行的多次书写都算一条），没有外围函数的调用本来就不
+成边，不计。它只数本次运行真正解析过的翻译单元（全部跳过的增量运行是
+0），与 `unresolved edges dropped` 分账——后者数的是发出来了、建库阶段
+解析不到的边。
 
 `unresolved calls recorded` 统计写入 `unresolved_calls` 表的未解析调用
 点数（`--json` 中为 `unresolvedCalls`）。当本轮见到项目内模板实例时，
@@ -897,14 +907,17 @@ incoming
   calls        shape::area_all                src/draw.cpp:27
   used by      render::Canvas::add            src/render/canvas.hpp:21
   extends from shape::Ellipse                 src/shapes/ellipse.hpp:9
+  aliased by   shape::CircleRef               src/shapes/circle.hpp:24
 
 outgoing
   extends      shape::Shape                   src/shapes/shape.hpp:11
   calls        shape::pi                      src/shapes/circle.hpp:31
-  type_alias   shape::CircleRef               src/shapes/circle.hpp:24
 ```
 
 `uses` 边是类型使用关系（见下文）。入站行打印为 `used by`。
+`type_alias` 边从别名指向被起别名的类型（记录、枚举或另一个别名）：
+被起别名的类型在 `incoming` 里看到 `aliased by`（如上），别名自己在
+`outgoing` 里看到 `type_alias`。
 
 `--json` 形状：
 `{"symbol":{...},"incoming":{"calls":[...],"extends":[...]},"outgoing":{...}}`，
@@ -914,9 +927,16 @@ outgoing
 不是远端符号的定义位置（两者都来自站点行；缺站点时给 `"?"`）
 ——外加合并行上的 `familyOrigin`（见下文）、`dispatchStatus` /
 `dispatchSource` / `indirectTier` / `dispatchConfidence`（见下文）、
-`callback_reg` 行上的 `callbackRegistration: true`，以及默认模式
-下顶层的一个 `dispatch` 汇总对象。回调注册边用独立标签
-`registered by`（入边）/ `registers`（出边）打印；间接调用边以
+`callback_reg` 行上的 `callbackRegistration: true` 与 `callbackSources`
+来源数组，以及来源含存储或转交位时的 `callbackEvidence` 证据贡献条目
+数组（每项含 `uid`、`qualified_name`、`paramIndex`、`mode`
+（`stored` 或 `forwarded`）、`file`/`line`/`col`、可选的
+`instUsr`、`relatedKey`/`relatedParam`/`relatedInstUsr`、`entryId`、
+`entryFile` 与 `entryDigest`；实例字段非空时才出现），
+以及默认模式下顶层的一个 `dispatch` 汇总对象。回调注册边
+的独立标签按来源区分：平台名单来源与混合来源用 `registered by`（入边）
+/ `registers`（出边），只有行为归纳来源时用 `handed off by`（入边）/
+`hands off`（出边）；间接调用边以
 `indirect call` 加推断标记打印，两类都不会被误读为普通 `calls`
 边。纯静态视图（`--no-dispatch`）保留原始边类型标签
 （`callback_reg`、`indirect_calls`）与不带新标注的行。
@@ -988,7 +1008,7 @@ JSON 以一个顶层对象携带同样的计数：
 绝不暴露数字置信度（0.0 是标记，不是测量）。
 
 置信度取值有 `1.0`（高：`new Impl` 之类直接局部证据）、`0.7`
-（中：单类型 L1/L2 传播）、`0.4`（低：多个动态候选、解析歧义）
+（中：单类型 L1/L2 传播）、`0.4`（低：多个动态候选）
 与 `0.0`（标记：无动态证据——绝不当作证据，绝不显示为测量出的
 置信度）。默认证据阈值是 **0.7**：只有 1.0 / 0.7 替换家族近似。
 0.4 弱推断不点名动态目标；该站点保持家族估计。0.0 标记——
@@ -1028,11 +1048,34 @@ JSON 以一个顶层对象携带同样的计数：
 未解析的间接调用不发出 `indirect_calls` 边；其 `call_sites` 行保持
 `indirect = 1`、`fallback_reason = 'indirect_call'`。
 
-回调注册边（`callback_reg`，第 8 种边；注册者函数 → 回调目标，把握
-0.7）不是调用关系：不进入 `callers`、`callees`、`impact`、`trace`、
-`changes`。只有 `context` 按独立的 `callback_reg` 组展示（文本标签
-`registered by` / `registers`；JSON 条目带 `callbackRegistration:
-true`），零调用者 `callers` 提示会点明注册者。
+回调注册与交付边（`callback_reg`，第 8 种边；交付者函数 → 回调目标，
+把握 0.7）不是调用关系：不进入 `callers`、`callees`、`impact`、`trace`、
+`changes`。边的属性位 0-3 记录来源，多来源按位或：`0x01` 平台系统接口
+名单、`0x02` 形参在函数体内被调用、`0x04` 形参被存储、`0x08` 形参被
+转交。被调用事实来自 `call_sites.callee_param`，存储与转交事实来自
+`callback_param_evidence`；证据按事实主体（函数符号，模板实例编号）归属，
+空实例是全部实例共用的父节点。转交关系按目标主体求反向闭包（目标形参按
+主体读取规则被认定为回调形参时，转交来源节点获得转交来源位，空实例来源
+写到父节点、非空实例只写到该实例节点）。每个被认定为回调形参的函数的调用
+点按事实主体枚举取节点（通用主体加它在 `template_inst_calls` 里实际调用的
+实例；没有实例映射时只有通用主体），逐形参位取实参目标：优先直接目标键，
+其次经共享槽索引解析实参槽锚点，最后读被调函数返回槽；对每个位非零的
+（节点、形参位、目标）写一行回调交付事实 `callback_handoff_sites`，行为来源
+的边就是事实按（起点、目标、文件、行）折叠、来源位按位或的投影，逐调用点
+一对一发射，不走并集封顶。只有 `context` 按独立的 `callback_reg` 组展示：平台
+名单来源与混合来源保留文本标签 `registered by` / `registers`，只有行为归纳
+来源时用 `handed off by` / `hands off`；JSON 条目带
+`callbackRegistration: true` 与 `callbackSources` 来源名数组（`platform`、
+`called`、`stored`、`forwarded`），来源含存储或转交位时另带
+`callbackEvidence` 证据贡献条目数组（按边的自然键读 `callback_handoff_sites`，
+与 `callback_param_evidence` 按事实主体（接收方函数、形参位、实例编号）连接，
+只取模式对应来源位包含在事实行来源位里的证据行：通用证据只由通用事实行带
+出，实例证据只由同实例的事实行带出；再按 `entry_id` join
+`contrib_entries` 得主文件与命令摘要，可按主文件或条目在查询层过滤，存表
+保留全部活条目并集）。零调用者 `callers` 提示会点明来源：平台来源沿用
+`callback registration: registered as a callback by ...`，只有行为归纳来源
+时用 `callback handoff: handed over as a callback by ...`。第 8 种边在每次
+派发提交时整类清除后重发，`occurrences` 恒为 1。
 
 #### 派发解析词表（`call_sites`）
 
@@ -1195,13 +1238,15 @@ three invisible paths applies: unresolved indirect calls through
 function/member pointers (still not visible); virtual dispatch to a
 sibling override (target is virtual: yes/no, use --no-dispatch for the
 static upper bound); address taken at N site(s) below`（有则附取地址
-证据行；目标有 `callback_reg` 边时另追加一行
-`callback registration: registered as a callback by ...`），退出码 1。
+证据行；目标有平台来源或混合来源的 `callback_reg` 边时另追加一行
+`callback registration: registered as a callback by ...`，只有行为归纳
+来源时追加 `callback handoff: handed over as a callback by ...`），退出码 1。
 `--json` 把它镜像为一个带三个盲区布尔量的 `no_callers_reason`
 对象（`pointer_calls_invisible` 现在表示解析不出的间接调用仍不可见；
 `sibling_dispatch_possible`；`member_address_taken`），存在回调注册
-边时另带 `callbackRegistrars` 数组（注册者 uid、限定名、站点、
-把握）。纯静态视图（`--no-dispatch`）逐字保留派发功能上线前的主句
+或交付边时另带 `callbackRegistrars` 数组（交付者 uid、限定名、站点、
+把握、`callbackSources` 来源名数组，以及来源含存储或转交位时的
+`callbackEvidence` 证据贡献条目数组，字段与 `context` 同口径）。纯静态视图（`--no-dispatch`）逐字保留派发功能上线前的主句
 （`indirect calls through function/member pointers (never indexed)`），
 也不输出回调注册说明行与 `callbackRegistrars`。
 

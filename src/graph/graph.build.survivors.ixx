@@ -138,8 +138,8 @@ export namespace cg::graph
          *           all_failed_fids，与提交段共用同一份数据来源。本对账跑在
          *           第二遍解析与提交前新鲜度复核之后，第二遍补解析的观察者与
          *           复核重跑的结果均已在成功条目与新提取并集里，真死的键不会
-         *           因观察者迟到而漏掉名字桶警报，也不会因复核重跑而使用过时
-         *           的删除名单。
+         *           因观察者迟到而漏判，也不会因复核重跑而使用过时的删除名
+         *           单。
          */
         [[nodiscard]]
         auto reconcile_certain_dead_(
@@ -303,7 +303,7 @@ export namespace cg::graph
          *           时三锚并集去重并把键名落增量捕获名单。
          */
         [[nodiscard]]
-        auto escalate_name_buckets_(const detail::CertainDeadSymbols& dead)
+        auto collect_dead_symbol_rows_(const detail::CertainDeadSymbols& dead)
             -> std::vector<cg::db::SymId>
         {
             std::vector<cg::db::SymId> dead_symbol_rows;

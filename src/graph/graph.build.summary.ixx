@@ -223,7 +223,8 @@ export namespace cg::graph
                 const std::size_t shown = std::min<std::size_t>(top.size(), 10);
                 std::println(
                     std::cerr,
-                    "  ambiguous callees (top {} of {}):",
+                    "  unresolved targets, name in library but no match "
+                    "(top {} of {}):",
                     shown,
                     top.size());
                 for (std::size_t i = 0; i < shown; ++i)
@@ -255,7 +256,7 @@ export namespace cg::graph
                 const std::size_t shown = std::min<std::size_t>(top.size(), 10);
                 std::println(
                     std::cerr,
-                    "  unknown callees, no project symbol of that name "
+                    "  unresolved targets, no project symbol of that name "
                     "(top {} of {}, {} drops):",
                     shown,
                     top.size(),

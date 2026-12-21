@@ -194,6 +194,22 @@ export namespace cg::analysis
              */
             void load_hint_rows()
             {
+                // 上一轮槽的变量名先登记进 var 域：只由被删行支撑的槽本轮
+                // 不再产生任何行，名字不在当前行集里；失槽判定仍按上一轮
+                // 槽编号查名字域，这里补登记，避免消失槽因缺名漏判。
+                if (plan != nullptr && plan->prev_slots != nullptr)
+                {
+                    for (const cg::db::SlotId& old : *plan->prev_slots)
+                    {
+                        if (old.var == 0)
+                        {
+                            continue;
+                        }
+                        (void)intern_var_text(
+                            store.str_view_of(old.var),
+                            old.var);
+                    }
+                }
                 // ---- 快照保留槽装填 + 脏文件行集装配。半脏规则：槽源文件与
                 // 重建脏文件集相交即整槽剔除重建，重建行集扩到该槽全部源文
                 // 件（槽行可跨文件，只重读脏半边会缺行错算）；owner 符号已

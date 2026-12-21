@@ -232,7 +232,7 @@ export namespace cg::analysis
     }
 
     /**
-     * @brief 平台回调 API 种子名单（callback-param 快速路径，核实 19 条）。
+     * @brief 平台回调 API 种子名单（callback-param 快速路径，核实 30 条）。
      *
      * @internal "第 N 参会被回调执行"是平台 API 的公开契约（参数是 void*
      * 或不透明指针，类型系统零信息——名单是唯一信息源；与 dlopen 名单同
@@ -240,7 +240,10 @@ export namespace cg::analysis
      * 名单经双重核实（头文件签名与编译探测互证）。dispatch_async/sync
      * 剔除（Windows 无头）；std:: 系全部不进名单（界外模板实例化体 invoke
      * 采集走机制）。
-     * SetWindowsHookExW 为 W 版形态，A 版/宏形态后续按需补（诚实清单）。
+     * SetWindowsHookExW 与 SetWindowsHookExA 成对收录；宏形态经预处理后按
+     * 实际展开名命中。
+     * 名单只按名字查；"是不是平台接口"还要看被调函数的声明在不在项目根之外
+     * （platform_callback_slot）：项目内自己写的同名函数不算平台接口。
      */
     struct CallbackParamApi
     {
@@ -269,6 +272,16 @@ export namespace cg::analysis
         {"ReadFileEx", 5},
         {"WriteFileEx", 5},
         {"SetConsoleCtrlHandler", 1},
+        {"SetWindowsHookExA", 2},
+        {"SetUnhandledExceptionFilter", 1},
+        {"AddVectoredExceptionHandler", 2},
+        {"AddVectoredContinueHandler", 2},
+        {"EnumThreadWindows", 2},
+        {"CreateRemoteThreadEx", 4},
+        {"SetTimerQueueTimer", 2},
+        {"SetTimer", 4},
+        {"bsearch_s", 5},
+        {"at_quick_exit", 1},
     };
 
     /** @brief 命中名单返回回调参数位（1 起），未命中返回 0。 */
@@ -284,6 +297,34 @@ export namespace cg::analysis
         }
         return 0;
     }
+
+    /**
+     * @brief 平台接口的回调参数位（1 起）：被调函数的声明在项目根之外且名字
+     *        在平台名单里才返回名单里的位，其余返回 0。
+     *
+     * @internal "是不是平台接口"的唯一判据，采集的实参记录、传播装载的按名
+     *           解析短路与回调边的平台位发射三处都从这里取，不各自再判。
+     *           callee_external 是采集时按被调声明位置写定的事实。
+     */
+    [[nodiscard]]
+    constexpr auto platform_callback_slot(
+        std::string_view name,
+        bool             callee_external) -> int
+    {
+        return callee_external ? callback_param_slot(name) : 0;
+    }
+
+    /**
+     * @brief 形参行为证据的种类（callback_param_evidence.mode 封闭枚举）。
+     *
+     * @internal 数值与 cg.db::callback_param_mode_stored /
+     *           callback_param_mode_forwarded 一致（镜像测试对账）。
+     */
+    enum class CallbackParamMode : std::uint8_t
+    {
+        Stored = 1,
+        Forwarded = 2,
+    };
 
     /**
      * @brief 字段槽描述符前缀（arg_vars/related_var 携带"字段名+域"）。
@@ -433,12 +474,28 @@ export namespace cg::analysis
         return out;
     }
 
+    /** @brief 把带域描述符的容器元素槽解码结果补回 "#elem:" 槽名前缀。 */
+    [[nodiscard]]
+    inline auto wrap_container_elem_slot(
+        const std::optional<std::pair<std::string, std::string>>& decoded)
+        -> std::optional<std::pair<std::string, std::string>>
+    {
+        if (!decoded.has_value())
+        {
+            return std::nullopt;
+        }
+        return std::pair<std::string, std::string>{
+            decoded->first,
+            std::string{container_elem_slot_prefix} + decoded->second};
+    }
+
     /**
      * @brief 解析容器元素槽引用为 (owner_key, 槽名)；非本编码为 nullopt。
      *
      * @internal 裸容器名（owner 为空，由槽自身所在函数域解析）与
-     * "@fld|`<owner>`|`<name>`" 字段描述符（owner = 声明记录）两种形态；
-     * 返回的 slot_name 已带 "#elem:" 前缀，可直接供 find_slot。
+     * 带域描述符 "@fld|"、"@gvar|"、"@fnv|"（owner 依次为声明记录、全局
+     * 变量、写函数）三种形态；返回的 slot_name 已带 "#elem:" 前缀，可直接
+     * 供 find_slot。
      */
     [[nodiscard]]
     inline auto decode_container_elem_slot(std::string_view text)
@@ -452,15 +509,15 @@ export namespace cg::analysis
             text.substr(container_elem_slot_prefix.size());
         if (rest.starts_with(field_slot_prefix))
         {
-            const auto field = decode_field_slot(rest);
-            if (!field.has_value())
-            {
-                return std::nullopt;
-            }
-            return std::pair<std::string, std::string>{
-                field->first,
-                std::string{container_elem_slot_prefix}
-                    + std::string{field->second}};
+            return wrap_container_elem_slot(decode_field_slot(rest));
+        }
+        if (rest.starts_with(global_slot_prefix))
+        {
+            return wrap_container_elem_slot(decode_global_slot(rest));
+        }
+        if (rest.starts_with(fn_var_slot_prefix))
+        {
+            return wrap_container_elem_slot(decode_fn_var_slot(rest));
         }
         if (rest.empty())
         {
@@ -469,6 +526,50 @@ export namespace cg::analysis
         return std::pair<std::string, std::string>{
             std::string{},
             std::string{container_elem_slot_prefix} + std::string{rest}};
+    }
+
+    /**
+     * @brief 把槽引用解码为（属主键，槽名），并统一处理无属主回落。
+     *
+     * @internal @elem、@fld、@gvar、@fnv 前缀按编码携带的域；#elem 无属主时
+     *           属主回落到 fallback_owner；其余裸名以 fallback_owner 为属主。
+     *           空引用与前缀编码不完整时返回 nullopt。前缀解码与回落规则只此
+     *           一处，调用方只做查表。
+     */
+    [[nodiscard]]
+    inline auto decode_slot_reference(
+        std::string_view text,
+        std::string_view fallback_owner)
+        -> std::optional<std::pair<std::string, std::string>>
+    {
+        if (text.empty())
+        {
+            return std::nullopt;
+        }
+        if (text.starts_with(container_elem_slot_prefix))
+        {
+            auto elem = decode_container_elem_slot(text);
+            if (elem.has_value() && elem->first.empty())
+            {
+                elem->first = std::string{fallback_owner};
+            }
+            return elem;
+        }
+        if (text.starts_with(field_slot_prefix))
+        {
+            return decode_field_slot(text);
+        }
+        if (text.starts_with(global_slot_prefix))
+        {
+            return decode_global_slot(text);
+        }
+        if (text.starts_with(fn_var_slot_prefix))
+        {
+            return decode_fn_var_slot(text);
+        }
+        return std::pair<std::string, std::string>{
+            std::string{fallback_owner},
+            std::string{text}};
     }
 
     /**
@@ -680,14 +781,7 @@ export namespace cg::analysis
          * @brief 间接调用（函数指针/成员指针/依赖被调用者）：无家族可解析，
          *        如实落 call_sites 并以 indirect_call 降级，绝不静默丢弃。
          */
-        bool indirect = false;
-        /**
-         * @brief 平台回调 API 注册点（collect 界外名单放行的第 2 类站点）。
-         *
-         * @internal 命中 CALLBACK_PARAM_APIS：站点是"注册契约"不是调用，
-         * callee（API 本身）永不解析；契约线索边（callback_reg）的发射输入。
-         */
-        bool        api_callback = false;
+        bool        indirect = false;
         std::string receiver_name;
         /**
          * @brief 接收者形态位（双态）：name 非空时 = 接收者经
@@ -743,6 +837,16 @@ export namespace cg::analysis
          *           实参 arg_targets 并集。
          */
         int callee_param = -1;
+        /**
+         * @brief 被调函数的声明在项目根之外（采集时按声明位置写定，落库后
+         *        不改）。
+         *
+         * @internal 只有经 call_site 的普通调用点会写这一位；间接调用、运算符
+         *           调用与构造调用的站点恒为假。平台接口的认定（名字在平台
+         *           名单里且声明在界外）在实参记录、传播短路与平台位发射处
+         *           都读这一位。
+         */
+        bool callee_external = false;
     };
 
     /**
@@ -764,24 +868,6 @@ export namespace cg::analysis
         std::string file;
         int         line = 0;
         int         arg_index = 0; ///< getter 返回类型引用的 own 模板形参下标
-    };
-
-    /**
-     * @brief 一条平台回调注册契约线索（collect 产出，graph.build 写
-     *        edges 表 type=8）。
-     *
-     * @internal 回调位实参是取址函数表达式（&handler）时记录：src=执行
-     * 注册的函数，target=被注册的回调函数。宁漏勿猜——lambda/经变量中
-     * 转的注册形态不记（槽传播接管）。call_sites 侧另有 api_callback
-     * 标记的站点行（站点与线索边并存：边回答"谁被注册"，站点回答"在哪
-     * 注册"）。
-     */
-    struct CallbackRegRec
-    {
-        std::string caller_key;
-        std::string target_key;
-        std::string site_file;
-        int         site_line = 0;
     };
 
     /** @brief 单个翻译单元的分析产物（纯数据；不得携带 CXCursor）。 */
@@ -836,19 +922,48 @@ export namespace cg::analysis
         int         col = 0;
     };
 
+    /**
+     * @brief 一条回调形参行为证据（函数 F 的第 param_index 个形参被存储或被
+     *        转交的原始记录）。
+     *
+     * @internal owner_key 是函数 F 的唯一键；inst_usr 是产出这条证据的函数
+     *           实例编号，非模板函数与模板模式体为空串；param_index 0 起；
+     *           file/line/col 是证据站点坐标（头文件定义则落在头文件）；
+     *           related_key 与 related_param 只在转交目标可解析时有值，未解析
+     *           时为空串与 -1；related_inst_usr 是转交目标实例编号，目标为
+     *           普通函数、显式特化或未解析时为空串。落库按贡献条目归属，见
+     *           callback_param_evidence 表。
+     */
+    struct CallbackParamEvidenceRec
+    {
+        std::string       owner_key;
+        std::string       inst_usr;
+        int               param_index = 0;
+        CallbackParamMode mode = CallbackParamMode::Stored;
+        std::string       file;
+        int               line = 0;
+        int               col = 0;
+        std::string       related_key;
+        int               related_param = -1;
+        std::string       related_inst_usr;
+        bool operator==(const CallbackParamEvidenceRec&) const = default;
+        auto operator<=>(const CallbackParamEvidenceRec&) const = default;
+    };
+
     struct TuAnalysis
     {
         std::string                        main_file;
         std::vector<TypeHintRec>           hints;
         std::vector<CallSiteRec>           call_sites;
         std::vector<PassthroughWrapperRec> passthrough_wrappers;
-        std::vector<CallbackRegRec>        callback_regs;
         /** @brief 实例桥传入侧（界外模板实例形参收到的函数目标）。 */
         std::vector<ExternalParamArgRec> external_param_args;
         /** @brief 实例桥体内侧（界外实例体内对形参的调用点）。 */
         std::vector<ExternalInvokeRec> external_invokes;
         /** @brief lambda 表达式符号登记（operator() 形态函数 key）。 */
         std::vector<LambdaSymRec> lambda_symbols;
+        /** @brief 回调形参行为证据（被存储 / 被转交）。 */
+        std::vector<CallbackParamEvidenceRec> callback_param_evidence;
         /** @brief 界外实例化 invoke 采集触顶（超限停止，如实外露）。 */
         bool ext_invoke_capped = false;
         /** @brief

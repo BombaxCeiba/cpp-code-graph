@@ -144,6 +144,85 @@ export namespace cg::graph
         }
 
         /**
+         * @brief 本批全部观察者都在批内的非重写文件：未解析调用表对它们按
+         *        整文件清除重写处理。
+         *
+         * @internal 重写规则只在文件是种子时才保证“观察它的每个翻译单元都
+         *           在批次中”。主文件重解析而它包含的头不是种子时，头的观察
+         *           者同样全在批内，头的站点行却按“内容与观察者集合未变”原
+         *           样保留；编译命令一变（包含路径、宏定义），同一份头文件就
+         *           会产生不同的观察。未解析调用表没有出现计数可沿，这类文
+         *           件的行只有按重写文件的口径清除并重写才与全量重建一致。
+         *           观察者按运行前包含图取：不在批内的主文件沿包含边走到的
+         *           一切都有观察者不在批内。候选只取本批主文件走得到、且本批
+         *           写过符号或包含指令的文件（预编译头装载进来的声明没有包含
+         *           边，不在其中），重写集与新建文件另有整文件清除。
+         * @param walked_files 本批写过符号或包含指令的文件的新鲜键集（这里
+         *                      只取它的键）。
+         * @return 文件编号集合。
+         */
+        [[nodiscard]]
+        auto collect_reobserved_files_(
+            const CommitState& st,
+            const BatchViews&  views,
+            const FileIdCtx&   reg,
+            const std::unordered_map<
+                cg::db::FileId,
+                std::vector<cg::db::StrId>>& walked_files)
+            -> std::unordered_set<cg::db::FileId>
+        {
+            std::unordered_set<cg::db::FileId> batch_fids;
+            std::unordered_set<cg::db::FileId> outside_fids;
+            for (const TuView& tv : views.tu_views)
+            {
+                batch_fids.insert(tv.fid);
+            }
+            for (const MainPlan& p : st.plans)
+            {
+                if (p.fid != 0 && !batch_fids.contains(p.fid))
+                {
+                    outside_fids.insert(p.fid);
+                }
+            }
+            // 两路走查的播种去重集与种子列表各用各的（共用去重集会让后一路
+            // 漏掉前一路到过的文件），这里只取到达集。
+            std::unordered_set<cg::db::FileId> observed_outside;
+            {
+                std::unordered_set<cg::db::FileId> seeded;
+                std::vector<cg::db::FileId>        seeds;
+                seed_closure_(
+                    st.fwd,
+                    seeded,
+                    seeds,
+                    observed_outside,
+                    {outside_fids.begin(), outside_fids.end()});
+            }
+            std::unordered_set<cg::db::FileId> included_by_batch;
+            {
+                std::unordered_set<cg::db::FileId> seeded;
+                std::vector<cg::db::FileId>        seeds;
+                seed_closure_(
+                    st.fwd,
+                    seeded,
+                    seeds,
+                    included_by_batch,
+                    {batch_fids.begin(), batch_fids.end()});
+            }
+            std::unordered_set<cg::db::FileId> out;
+            for (const auto& walked : walked_files)
+            {
+                const cg::db::FileId fid = walked.first;
+                if (included_by_batch.contains(fid)
+                    && !observed_outside.contains(fid)
+                    && !site_rebuilt_(views, reg, fid))
+                {
+                    out.insert(fid);
+                }
+            }
+            return out;
+        }
+
+        /**
          * @brief 前向闭包播种：种子及其解析目标们并入 seeds 与 reached。
          *
          * @internal seeded 是播种去重集（多次播种间共享）；死者社会关系

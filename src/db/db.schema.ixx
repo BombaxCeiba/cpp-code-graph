@@ -211,6 +211,7 @@ export namespace cg::db
     callee_usr      TEXT    NOT NULL DEFAULT '',  -- 界外模板实例化 callee 的 USR（实例桥）
     callee_expr     TEXT    NOT NULL DEFAULT '',  -- 间接调用的被调用表达式名（变量/字段）
     callee_param    INTEGER NOT NULL DEFAULT -1,  -- 被调用表达式是本函数形参时的序号
+    callee_external INTEGER NOT NULL DEFAULT 0,   -- 被调函数的声明在项目根之外（采集时写定）
     UNIQUE(caller_id, file_id, line, col, callee_key, is_virtual, indirect)
 ))",
         "CREATE INDEX call_sites_caller ON call_sites(caller_id)",
@@ -391,6 +392,41 @@ export namespace cg::db
 ) WITHOUT ROWID)",
         "CREATE INDEX template_inst_calls_callee ON template_inst_calls("
         "callee_id)",
+
+        R"(CREATE TABLE callback_param_evidence (
+    entry_id          INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    owner_id          INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_usr          TEXT    NOT NULL DEFAULT '',
+    param_index       INTEGER NOT NULL,
+    mode              INTEGER NOT NULL,
+    file_id           INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    line              INTEGER NOT NULL,
+    col               INTEGER NOT NULL,
+    related_key       TEXT    NOT NULL DEFAULT '',
+    related_param     INTEGER NOT NULL DEFAULT -1,
+    related_inst_usr  TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (entry_id, owner_id, inst_usr, param_index, mode, file_id,
+                 line, col, related_key, related_param, related_inst_usr)
+) WITHOUT ROWID)",
+
+        // 回调交付事实（站点粒度、主体粒度）：调用者在某调用点把目标交给接收方
+        // 函数的第 N 个形参，依据是事实主体 inst_usr 的来源位。主键前四列就是
+        // callback_reg 边的自然键（起点、目标、站点文件、站点行），行为来源的边
+        // 是事实按这四列折叠、来源位按位或的行粒度投影；不引用自增的边编号。
+        R"(CREATE TABLE callback_handoff_sites (
+    src_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    dst_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id  INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line     INTEGER NOT NULL,
+    site_col      INTEGER NOT NULL,
+    callee_id     INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    param_index   INTEGER NOT NULL,
+    inst_usr      TEXT    NOT NULL DEFAULT '',
+    source_bits   INTEGER NOT NULL,
+    PRIMARY KEY (src_id, dst_id, site_file_id, site_line, site_col,
+                 callee_id, param_index, inst_usr)
+) WITHOUT ROWID)",
 
         R"(CREATE TABLE unresolved_calls (
     src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
@@ -802,7 +838,8 @@ export namespace cg::db
         Specializes = 5,
         Uses = 6,
         VirtualDispatch = 7,
-        /** @brief 平台回调注册契约线索边（analysis 管线 CallbackRegRec 产出）。
+        /** @brief 回调注册与交付线索边（来源位见 edge_attrs 的
+         * callback_source_* 常量）。
          */
         CallbackReg = 8,
         /** @brief 间接调用边（消费分流：实例桥/形参直配/槽目标集）。 */
@@ -931,12 +968,49 @@ export namespace cg::db
         /** @internal indirect_calls：有界多目标之一（GCC speculative
          * 子边同构）。 */
         inline constexpr std::uint32_t indirect_candidate = 0x20;
+        /** @brief callback_reg（type 8）：来源位集合的掩码。 */
+        inline constexpr std::uint32_t callback_source_mask = 0x0F;
+        /** @brief callback_reg 来源位：平台系统接口名单。 */
+        inline constexpr std::uint32_t callback_source_platform = 0x01;
+        /** @brief callback_reg 来源位：行为归纳，形参在函数体内被调用。 */
+        inline constexpr std::uint32_t callback_source_called = 0x02;
+        /** @brief callback_reg 来源位：行为归纳，形参被存储。 */
+        inline constexpr std::uint32_t callback_source_stored = 0x04;
+        /** @brief callback_reg 来源位：行为归纳，形参被转交。 */
+        inline constexpr std::uint32_t callback_source_forwarded = 0x08;
     } // namespace edge_attrs
 
+    /** @brief callback_param_evidence.mode 封闭枚举：形参被存储。 */
+    inline constexpr int callback_param_mode_stored = 1;
+    /** @brief callback_param_evidence.mode 封闭枚举：形参被转交。 */
+    inline constexpr int callback_param_mode_forwarded = 2;
+
     /**
-     * @brief 同一站点行的属性位再次写入时的合并规则：调用边只把“普通调用
-     *        来源”与“模板证据来源”两个来源位按位或进旧值，调用边的其余位
-     *        与其他边类型一律保持先写者胜。
+     * @brief 回调形参证据模式对应的 callback_reg 来源位。
+     *
+     * @internal 存储模式对应存储来源位，转交模式对应转交来源位；其余值
+     *           返回 0。派发提交与查询溯源共用这一份映射。
+     */
+    [[nodiscard]]
+    constexpr auto callback_source_bit_of_mode(int mode) noexcept
+        -> std::uint32_t
+    {
+        if (mode == callback_param_mode_stored)
+        {
+            return edge_attrs::callback_source_stored;
+        }
+        if (mode == callback_param_mode_forwarded)
+        {
+            return edge_attrs::callback_source_forwarded;
+        }
+        return 0;
+    }
+
+    /**
+     * @brief 同一站点行的属性位再次写入时的合并规则：回调注册边把来源位
+     *        按位或进旧值，调用边只把“普通调用来源”与“模板证据来源”两个
+     *        来源位按位或进旧值；调用边的其余位与其他边类型一律保持先写者
+     *        胜。
      *
      * @internal 站点内去重账本、边行冲突更新与定点插边三处共用本函数，
      *           关波与开波两种建库方式才落出同一行值。类型使用边的低三位
@@ -953,6 +1027,10 @@ export namespace cg::db
         std::uint32_t existing,
         std::uint32_t incoming) noexcept -> std::uint32_t
     {
+        if (type == EdgeType::CallbackReg)
+        {
+            return existing | (incoming & edge_attrs::callback_source_mask);
+        }
         if (type != EdgeType::Calls)
         {
             return existing;
@@ -1144,11 +1222,14 @@ export namespace cg::db
         std::string callee_usr;        // 界外模板实例 callee USR（实例桥）
         std::string callee_expr;       // 间接调用的被调用表达式名（消费）
         int         callee_param = -1; // 被调用表达式是本函数第 N 形参
+        /** @brief 被调函数的声明在项目根之外（采集时写定；只有同一站点被
+         *        重新采集发射时才更新，传播与派发的回填不改它）。 */
+        bool callee_external = false;
     };
 
     /**
      * @brief CallSites 查询行 -> CallSiteRow 的统一解包（装载/全量两侧共
-     *        有的三十列）。
+     *        有的三十二列）。
      *
      * @internal 两侧 select 集不同：装载路径不取 argTargets/calleeUsr/
      * calleeExpr/calleeParam 四列（行类型无该成员），含列的调用点在解包后
@@ -1202,6 +1283,7 @@ export namespace cg::db
         r.confidence = static_cast<int>(row.confidence);
         r.candidates = std::string{row.candidates};
         r.fallback_reason = std::string{row.fallbackReason};
+        r.callee_external = static_cast<std::int64_t>(row.calleeExternal) != 0;
         return r;
     }
 
@@ -1396,6 +1478,71 @@ export namespace cg::db
     };
 
     /**
+     * @brief callback_param_evidence 写载荷（形参被存储或被转交的原始证据）。
+     *
+     * @internal 一条证据一行；entry_id 由存储层按主文件与命令摘要落定，
+     *           这里不带。inst_usr 是来源实例编号，空串表示非模板函数或模板
+     *           模式体；mode 取 callback_param_mode_stored 或
+     *           callback_param_mode_forwarded；related_key/related_param
+     *           只在转交目标可解析时有值，其余为空串与 -1；related_inst_usr
+     *           是转交目标实例编号，非模板目标、显式特化或未解析时为空串。
+     */
+    struct CallbackParamEvidenceWrite
+    {
+        SymId            owner_id = 0;
+        std::string_view inst_usr{};
+        int              param_index = 0;
+        int              mode = 0;
+        FileId           file_id = 0;
+        int              line = 0;
+        int              col = 0;
+        std::string_view related_key{};
+        int              related_param = -1;
+        std::string_view related_inst_usr{};
+    };
+
+    /**
+     * @brief callback_param_evidence 查询行，连贡献条目的主文件与命令摘要。
+     *
+     * @internal entry_id 指向 contrib_entries；entry_file_id/entry_digest
+     *           是产生这条证据的编译条目身份，file_id 是证据站点所在
+     *           文件编号（两者分工，便于按条目溯源与按文件重写清除）；
+     *           inst_usr 与 related_inst_usr 分别是来源与转交目标实例编号。
+     */
+    struct CallbackParamEvidenceRow
+    {
+        std::int64_t entry_id = 0;
+        FileId       entry_file_id = 0;
+        std::string  entry_digest;
+        SymId        owner_id = 0;
+        std::string  inst_usr;
+        int          param_index = 0;
+        int          mode = 0;
+        FileId       file_id = 0;
+        int          line = 0;
+        int          col = 0;
+        std::string  related_key;
+        int          related_param = -1;
+        std::string  related_inst_usr;
+    };
+
+    /**
+     * @brief template_inst_calls 的调用点投影行：调用者、被调主模板、站点
+     *        坐标与实例编号。
+     */
+    struct TemplateInstCallSiteRow
+    {
+        SymId       caller_id = 0;
+        SymId       callee_id = 0;
+        FileId      site_file_id = 0;
+        int         site_line = 0;
+        int         site_col = 0;
+        std::string inst_usr;
+        bool        operator==(const TemplateInstCallSiteRow&) const = default;
+        auto        operator<=>(const TemplateInstCallSiteRow&) const = default;
+    };
+
+    /**
      * @brief 逐文件清除前的派生数据捕获（设计评审修正："被删行下游"的旧
      *        边见证）：该文件即将被 purge/erase 的行里，增量种子构造还需要
      *        的旧信息。
@@ -1477,6 +1624,9 @@ export namespace cg::db
         std::string_view            callee_usr;
         std::string_view            callee_expr;
         int                         callee_param = -1;
+        /** @brief 被调函数的声明在项目根之外（采集时写定；撞上既有行时后写
+         *        覆盖先写）。 */
+        bool callee_external = false;
     };
 
     /** @brief 一条 files 行，路径文本已解析。 */

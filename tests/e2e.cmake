@@ -80,8 +80,15 @@ expect_out("indexing 3 TUs" "index fresh")
 expect_out("fresh: 3" "index fresh")
 expect_out("failed: 0" "index fresh")
 expect_out("symbols: 35" "index fresh")
+# circle.hpp 里的 typedef Shape ShapeHandle 按声明连到 shape::Shape：三个 TU
+# 各发射一次、同一条站点行折叠成一行，没有解析不到的边。
 expect_out("edges: 27" "index fresh")
 expect_out("unresolved edges dropped: 0" "index fresh")
+# canvas.cpp 里 circles_.push_back(circle) 调的是标准库的成员函数，定义在
+# 项目根之外：这条边在提取阶段就不发，计目标在项目之外的丢弃。调用边按
+# 站点行计一次（成员调用走查到的调用表达式与成员引用两个游标算同一
+# 条），sample1 里这样的调用点只有这一处。
+expect_out("edges dropped, target outside project: 1" "index fresh")
 expect_out("unresolved calls recorded: 1" "index fresh")
 
 ccg_run(index "${fixture}" -o "${work}" --config main)
@@ -89,6 +96,8 @@ expect_rc(0 "index incremental")
 expect_out("skipped: all" "index incremental")
 expect_out("stale: 0" "index incremental")
 expect_out("mode: incremental" "index incremental")
+# 这个数只数本次运行真正提取过的翻译单元：全部跳过的一轮是 0。
+expect_out("edges dropped, target outside project: 0" "index incremental")
 
 # 干跑：计划只打印，不碰数据库。
 ccg_run(index "${fixture}" -o "${work}" --config main --dry-run)
@@ -2374,8 +2383,9 @@ expect_err("drain finished: 1 round" "lease7 drain result line")
 # 排空轮的工作量与提交后的库统计要进收尾摘要（曾经只打印主轮的数字）。
 # 主轮把改过的 canvas.cpp 解析了一次，排空轮被点名又解析一次：stale 按
 # 解析次数计 2；circle.cpp 与 main.cpp 两轮都没碰，skipped 仍是 2（追轮
-# 重解析的是主轮解析过的条目，不是跳过的条目）；延迟批撤掉了 canvas.cpp
-# 站点上的派发边，边数 27->26；滞后标注行必须出现。
+# 重解析的是主轮解析过的条目，不是跳过的条目）；全量索引 27 条边（类型
+# 别名边按声明连上，计入），延迟批撤掉了 canvas.cpp 站点上的派发边，边
+# 数 27->26；滞后标注行必须出现。
 expect_out("stale: 2" "lease7 drain work reaches the summary")
 expect_out("skipped: 2" "lease7 skipped counts only never-parsed entries")
 expect_out("edges: 26" "lease7 summary shows the post-drain library")

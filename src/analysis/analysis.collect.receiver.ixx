@@ -87,6 +87,23 @@ export namespace cg::analysis
             auto describe_receiver(CXCursor r, int depth = 0) -> ReceiverInfo;
 
             /**
+             * @brief 从成员调用的被调子式提取接收者信息并写入调用点记录。
+             *
+             * @param rec         待补充接收者字段的调用点记录。
+             * @param callee_expr 已解包的被调表达式游标。
+             *
+             * @internal 仅当 callee_expr 为 MemberRefExpr 且含对象子式时填充
+             *           receiver_name、receiver_is_this、receiver_owner_key 与
+             *           static_receiver_types；对象子式存在但未解出槽名时置
+             *           receiver_is_this 为真（接收者在场未解析语义，避免决议端
+             *           误走隐式 this 回退）；无对象子式的裸调用（真隐式 this）
+             *           保持 receiver_is_this 为假。
+             */
+            void apply_member_receiver(
+                CallSiteRec&    rec,
+                const CXCursor& callee_expr);
+
+            /**
              * @brief 函数体 operator= 的工厂赋值臂：模板特化槽载体被标准
              *        工厂（make_unique/make_shared）赋值时，模板实参即
              *        pointee 证据落槽。
@@ -145,11 +162,32 @@ export namespace cg::analysis
                 rec.file = file;
                 rec.line = static_cast<int>(site.line);
                 rec.col = static_cast<int>(site.column);
-                // 被调用表达式名与形参判定（消费直配的槽锚点）。
                 const std::vector<CXCursor> kids = direct_children(call);
                 if (!kids.empty())
                 {
-                    CXCursor callee = unwrap_expr(kids.front());
+                    if (is_unresolved_dependent_operator(call))
+                    {
+                        return; // 依赖重载运算符按运算符调用处理，不采集
+                    }
+                    CXCursor       callee = unwrap_expr(kids.front());
+                    const CXCursor callee_ref =
+                        cg::clang::kind(callee) == CXCursor_DeclRefExpr
+                            ? cg::clang::referenced(callee)
+                            : CXCursor{};
+                    if (cg::clang::kind(callee_ref) == CXCursor_ParmDecl)
+                    {
+                        // 不求值上下文里的形参调用不是真实调用，不采集调用行。
+                        if (is_unevaluated_call(ctx.fn_decl, call))
+                        {
+                            return;
+                        }
+                        // operator() 成员调用只接受类模板特化或依赖类型形参；
+                        // 具体类对象上的 operator() 重载按运算符调用过滤。
+                        if (operator_call_on_concrete_object(call, callee))
+                        {
+                            return;
+                        }
+                    }
                     // 件三（逃逸集·读侧）：判据见 escaped_read_anchor。
                     escaped_read_anchor(rec, kids.front());
                     // 容器下标直接调用（形态 3）：判据与发射见
@@ -605,6 +643,27 @@ export namespace cg::analysis
             }
         }
 
+        void WalkerReceiver::apply_member_receiver(
+            CallSiteRec&    rec,
+            const CXCursor& callee_expr)
+        {
+            if (cg::clang::kind(callee_expr) != CXCursor_MemberRefExpr)
+            {
+                return;
+            }
+            const std::vector<CXCursor> member_kids =
+                direct_children(callee_expr);
+            if (member_kids.empty())
+            {
+                return;
+            }
+            const ReceiverInfo info = describe_receiver(member_kids.front());
+            rec.receiver_name = info.name;
+            rec.receiver_is_this = info.via_this || info.name.empty();
+            rec.receiver_owner_key = info.owner_key;
+            rec.static_receiver_types = info.static_types;
+        }
+
         void WalkerReceiver::operator_assign_factory_store(
             const CXCursor& c,
             const Ctx&      ctx)
@@ -664,8 +723,8 @@ export namespace cg::analysis
             {
                 return;
             }
-            const auto [owner, var] = assign_slot_target(lhs, ctx);
-            if (owner.empty() || var.empty())
+            const FlowDestination dest = flow_destination_of(lhs, ctx.fn_key);
+            if (dest.owner_key.empty() || dest.var_name.empty())
             {
                 return;
             }
@@ -675,7 +734,7 @@ export namespace cg::analysis
             {
                 return;
             }
-            TypeHintRec hint = make_hint(owner, var, loc);
+            TypeHintRec hint = make_hint(dest.owner_key, dest.var_name, loc);
             hint.type_keys.assign(1, key);
             hint.source = factory == "make_unique" ? HintSource::MakeUnique
                                                    : HintSource::MakeShared;
@@ -736,7 +795,7 @@ export namespace cg::analysis
                         return;
                     }
                     const std::string target =
-                        function_target_key(unwrap_expr(kid));
+                        function_target_key(unwrap_expr(kid), true);
                     if (!target.empty())
                     {
                         out.external_param_args.push_back(
@@ -759,6 +818,12 @@ export namespace cg::analysis
             const int       ordinal)
         {
             const CXCursor arg_core = strip_casts(arg);
+            CXCursor       anchor_expr = arg_core;
+            if (is_callable_type(arg_core))
+            {
+                anchor_expr =
+                    peel_transparent_wrappers(arg_core, true, false, 6);
+            }
             if (cg::clang::kind(arg_core) == CXCursor_CallExpr)
             {
                 const CXCursor m = cg::clang::referenced(arg_core);
@@ -817,6 +882,22 @@ export namespace cg::analysis
                     }
                 }
             }
+            // 容器元素实参（v[i] / m[k]）：槽锚点为 "#elem:<容器>"，槽属主
+            // 按字段记录域 / 全局变量域 / 调用函数域解析；未登记元素槽
+            // 不记锚点（与声明期闸门同源）。
+            {
+                const FlowDestination dest =
+                    flow_destination_of(anchor_expr, rec.caller_key);
+                if (dest.is_elem)
+                {
+                    push_slot_anchor(
+                        rec,
+                        dest.var_name,
+                        dest.owner_key == rec.caller_key ? std::string{}
+                                                         : dest.owner_key);
+                    return;
+                }
+            }
             // 断链（handler-flow 解引用穿透）：解引用实参穿透记名——`*p`（p
             // 指向 record 的 一级指针）作直接调用第 ordinal 实参，且 callee
             // 第 ordinal 形 参是 record
@@ -842,9 +923,39 @@ export namespace cg::analysis
                 }
             }
             rec.arg_types.push_back(expr_type_keys(arg));
-            rec.arg_vars.push_back(ref_var_name(arg));
+            std::string arg_var =
+                flow_value_of(anchor_expr, rec.caller_key, rec.caller_key)
+                    .related_var;
+            rec.arg_vars.push_back(std::move(arg_var));
             rec.arg_call_keys.push_back(call_result_key(arg));
-            rec.arg_targets.push_back(function_target_key(arg));
+            std::string target_key;
+            // 平台接口 = 被调声明在界外且名字在平台名单里；项目内的同名函数
+            // 不是平台接口，其实参走下面的普通取键路径。被调名字取调用点记
+            // 录里的 callee（与被调声明同一份拼写），不在每个实参上重取。
+            const int platform_slot =
+                platform_callback_slot(rec.callee.name, rec.callee_external);
+            if (platform_slot > 0 && ordinal == platform_slot - 1)
+            {
+                // 平台回调位先剥外层显式转型与单子一元运算符，再交共用取键：
+                // 与运行时平台回调边发射共用同一目标键口径。
+                if (cg::clang::kind(arg_core) == CXCursor_UnaryOperator)
+                {
+                    const std::vector<CXCursor> sub = direct_children(arg_core);
+                    target_key =
+                        sub.size() == 1
+                            ? function_target_key(strip_casts(sub.front()))
+                            : std::string{};
+                }
+                else
+                {
+                    target_key = function_target_key(arg_core);
+                }
+            }
+            else
+            {
+                target_key = function_target_key(arg);
+            }
+            rec.arg_targets.push_back(std::move(target_key));
         }
 
         auto WalkerReceiver::outparam_value_evidence(const CXCursor& value)
@@ -986,37 +1097,21 @@ export namespace cg::analysis
             {
                 return;
             }
-            const CXCursor lhs = operands.front();
-            const CXCursor rhs = operands.back();
-            std::string    recv;
-            std::string    recv_owner;
-            if (cg::clang::kind(lhs) == CXCursor_MemberRefExpr)
-            {
-                const std::vector<CXCursor> mk = direct_children(lhs);
-                if (mk.empty())
-                {
-                    return;
-                }
-                const ReceiverInfo info = describe_receiver(mk.front());
-                recv = info.name;
-                recv_owner = info.owner_key;
-            }
-            else
-            {
-                recv = ref_var_name(lhs);
-            }
-            if (recv.empty())
+            const CXCursor        lhs = operands.front();
+            const CXCursor        rhs = operands.back();
+            const FlowDestination dest = flow_destination_of(lhs, ctx.fn_key);
+            if (dest.is_elem || dest.owner_key.empty() || dest.var_name.empty())
             {
                 return;
             }
-            const std::string owner =
-                recv_owner.empty() ? ctx.fn_key : recv_owner;
+            const std::string& owner = dest.owner_key;
+            const std::string& recv = dest.var_name;
             if (!elem_slot_registered(owner, recv))
             {
                 return;
             }
-            const std::string src = ref_var_name(rhs);
-            if (src.empty() || !call_result_key(rhs).empty())
+            const FlowValue flow = flow_value_of(rhs, owner, ctx.fn_key);
+            if (flow.related_var.empty() || !flow.related_key.empty())
             {
                 return; // 初始化列表/返回容器等：无元素流形态
             }
@@ -1026,15 +1121,11 @@ export namespace cg::analysis
             {
                 return;
             }
-            TypeHintRec hint = make_hint(
+            emit_container_elem_flow(
+                loc,
                 owner,
                 std::string{container_elem_slot_prefix} + recv,
-                loc);
-            hint.source = HintSource::ContainerElemFlow;
-            hint.confidence = Confidence::Medium;
-            hint.fallback_reason = "container_elem_flow";
-            hint.related_var = encode_container_elem_slot(src);
-            emit_hint(std::move(hint));
+                flow.related_var);
         }
 
     } // namespace collect_detail

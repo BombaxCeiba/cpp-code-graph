@@ -5,7 +5,8 @@ module;
  * @module cg.clang.capi.type
  *
  * @brief 类型判定域：声明类型记录走查、TypeClass 分类与逐层剥型、canonical
- *        拼写与指针/引用判定、children 收集，以及模板特化的打印实参与可读写法。
+ *        拼写与指针/引用判定、类型别名所指声明的取法、children 收集，以及
+ *        模板特化的打印实参与可读写法。
  */
 export module cg.clang.capi.type;
 
@@ -363,6 +364,54 @@ export namespace cg::clang
                 return CXCursor{};
             }
             return api().clang_getTypeDeclaration(t);
+        }
+
+        /**
+         * @brief 剥掉指针、引用、数组与 elaborated 关键字这类包装，停在写了
+         *        名字的那一层（记录、枚举或别名）。
+         *
+         * @internal 与 peel_type 的分别：不把别名规范到背后的记录——别名边
+         *           的目标就是被书写的那个别名，它背后的记录由那个别名自己
+         *           的声明发边。没有暴露的类型（类模板特化、依赖类型）取规范
+         *           类型，规范后是记录或枚举才继续，否则停在原处，由调用方按
+         *           取不到论。
+         */
+        auto peel_to_named_type(CXType t) -> CXType
+        {
+            for (int depth = 0; depth < 8; ++depth)
+            {
+                switch (t.kind)
+                {
+                case CXType_Pointer:
+                case CXType_LValueReference:
+                case CXType_RValueReference:
+                    t = api().clang_getPointeeType(t);
+                    break;
+                case CXType_ConstantArray:
+                case CXType_IncompleteArray:
+                case CXType_VariableArray:
+                case CXType_DependentSizedArray:
+                    t = api().clang_getElementType(t);
+                    break;
+                case CXType_Elaborated:
+                    t = api().clang_Type_getNamedType(t);
+                    break;
+                case CXType_Unexposed:
+                {
+                    const CXType canon = api().clang_getCanonicalType(t);
+                    if (canon.kind != CXType_Record
+                        && canon.kind != CXType_Enum)
+                    {
+                        return t;
+                    }
+                    t = canon;
+                    break;
+                }
+                default:
+                    return t;
+                }
+            }
+            return t;
         }
 
         /**
@@ -865,6 +914,34 @@ export namespace cg::clang
     {
         return detail::declaration_of_type(
             detail::api().clang_getCursorType(c));
+    }
+
+    /**
+     * @brief 类型别名声明所指的名字声明：底层类型逐层剥掉指针、引用、数组
+     *        与 elaborated 关键字这类包装后，问编译器它指的是哪个声明——
+     *        记录、枚举或另一个别名；走到另一个别名就停在别名本身。
+     *
+     * @internal 内建类型、函数类型与模板形参没有声明：
+     *           clang_getTypeDeclaration 对它们给回的是种类为 NoDeclFound 的
+     *           游标而不是空游标（is_null 不认它），这里按取不到论、返回空
+     *           游标。非别名游标的底层类型无效，同样返回空游标。
+     */
+    [[nodiscard]]
+    auto alias_target_declaration(const CXCursor& alias) -> CXCursor
+    {
+        const CXType t = detail::peel_to_named_type(
+            detail::api().clang_getTypedefDeclUnderlyingType(alias));
+        if (t.kind != CXType_Record && t.kind != CXType_Enum
+            && t.kind != CXType_Typedef)
+        {
+            return CXCursor{};
+        }
+        const CXCursor decl = detail::api().clang_getTypeDeclaration(t);
+        if (is_null(decl) || decl.kind == CXCursor_NoDeclFound)
+        {
+            return CXCursor{};
+        }
+        return decl;
     }
 
     /** @brief 游标类型所指记录/枚举的声明游标；非指针/引用为空游标。 */

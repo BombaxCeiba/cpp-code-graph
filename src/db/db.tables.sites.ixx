@@ -339,6 +339,10 @@ namespace cg::db::tab
     {
         SQLPP_NAME_TAG_GUTS(callee_param, calleeParam);
     };
+    export struct CallSites_CalleeExternal_tag
+    {
+        SQLPP_NAME_TAG_GUTS(callee_external, calleeExternal);
+    };
 
     /** @brief 调用点（schema v9）：项目内每个可解析调用一行。 */
     export struct CallSites_
@@ -553,6 +557,12 @@ namespace cg::db::tab
             using data_type = ::sqlpp::integral;
             using has_default = std::true_type;
         };
+        struct CalleeExternal
+        {
+            using _sqlpp_name_tag = CallSites_CalleeExternal_tag;
+            using data_type = ::sqlpp::integral;
+            using has_default = std::true_type;
+        };
         SQLPP_CREATE_NAME_TAG_FOR_SQL_AND_CPP(call_sites, callSites);
         template <typename T>
         using _table_columns = ::sqlpp::table_columns<
@@ -591,7 +601,8 @@ namespace cg::db::tab
             FallbackReason,
             CalleeUsr,
             CalleeExpr,
-            CalleeParam>;
+            CalleeParam,
+            CalleeExternal>;
         using _required_insert_columns = ::sqlpp::detail::type_set<
             ::sqlpp::column_t<::sqlpp::table_t<CallSites_>, CallerId>,
             ::sqlpp::column_t<::sqlpp::table_t<CallSites_>, CalleeKey>,

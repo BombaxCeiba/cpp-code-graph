@@ -116,7 +116,7 @@ namespace cg::db::store_detail
 
         /**
          * @brief 移除该文件的站点属主边、includes/imports 与派生数据行
-         *        （线索/调用点）——它们随本批 upsert 重写。
+         *        （线索/调用点/回调形参证据）——它们随本批 upsert 重写。
          *
          * @internal schema v18 起不再删除该文件上的符号行：键失配只是
          *           “本批新提取不再发射它”的事实，行生死由贡献票数仲裁
@@ -413,6 +413,18 @@ namespace cg::db::store_detail
         {
             auto& del = std::get<SITE_DELETE_FILE>(*impl_->st_);
             del.parameters.fileId = file;
+            impl_->run(del);
+        }
+        {
+            auto& del = std::get<CBP_DELETE_FILE>(*impl_->st_);
+            del.parameters.fileId = file;
+            impl_->run(del);
+        }
+        // 回调交付事实与回调注册边同生同灭：站点文件重写时边已按站点文件
+        // 清掉，事实行同样按站点文件清掉，不留“有事实无边”的残留。
+        {
+            auto& del = std::get<CHO_DELETE_SITE_FILE>(*impl_->st_);
+            del.parameters.siteFileId = file;
             impl_->run(del);
         }
     }

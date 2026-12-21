@@ -362,6 +362,62 @@ export namespace cg::clang
     }
 
     /**
+     * @brief 声明是不是从模板的成员实例化出来的：类模板实例的成员、从模板
+     *        的成员类实例化出来的类的成员都是；源码里写出来的声明不是。
+     *
+     * @internal 实例化出来的声明没有自己的源码位置，位置继承模板里那一份
+     * 声明，走查器也只登记模板里写出来的那一份。判法：先看它的语义父有
+     * 没有模板（clang_getSpecializedCursorTemplate 非空——实例才有，主模
+     * 板、普通类、命名空间没有），有就沿着模板链逐层上剥，在每一层的直接
+     * 孩子里找种类与位置都与这个声明相同的声明，找到与它不是同一个游标
+     * 的那一份即是。源码里写出来的声明要么语义父没有模板（模板自己的成
+     * 员），要么各层里同位置的那一份就是它自己（显式全特化的成员）。偏特
+     * 化实例的成员只在偏特化模式那一层找得到，成员类模板的实例的成员要
+     * 上剥两层才到写出来的那份，所以每层都要看，不能只看链的最上层。空
+     * 游标按不是论。
+     */
+    [[nodiscard]]
+    auto is_instantiated_member(const CXCursor& decl) -> bool
+    {
+        CXCursor owner = semantic_parent(decl);
+        if (is_null(owner) || is_null(specialized_template(owner)))
+        {
+            return false; // 语义父不是实例：声明就是写出来的那一份
+        }
+        const CXCursorKind   k = kind(decl);
+        const SourceLocation at = location(decl);
+        bool                 found = false;
+        for (int depth = 0; depth < 8; ++depth)
+        {
+            children(
+                owner,
+                [&](const CXCursor& member)
+                {
+                    if (kind(member) == k)
+                    {
+                        const SourceLocation here = location(member);
+                        found = found
+                                || (here.file == at.file && here.line == at.line
+                                    && here.column == at.column
+                                    && !equal_cursors(member, decl));
+                    }
+                    return false; // 只看直接孩子
+                });
+            if (found)
+            {
+                return true;
+            }
+            const CXCursor next = specialized_template(owner);
+            if (is_null(next) || equal_cursors(next, owner))
+            {
+                break;
+            }
+            owner = next;
+        }
+        return false;
+    }
+
+    /**
      * @brief 严格两阶段广度优先走查单个翻译单元内的全部项目模板实例体。
      *
      * 先从翻译单元根游标出发，统一扫描全部项目文件内的调用表达式（含函数体、

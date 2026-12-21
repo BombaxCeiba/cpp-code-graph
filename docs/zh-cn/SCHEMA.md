@@ -229,7 +229,7 @@ CREATE TABLE edges (
     confidence   REAL NOT NULL DEFAULT 1.0,    -- 静态 calls 边恒为 1.0；
                  -- virtual_dispatch 边为 1.0 / 0.7 / 0.4 / 0.0；
                  -- callback_reg 为 0.7；indirect_calls 为 0.8（精确档）/
-                 -- 0.7（候选档）；其余延迟边（如 type_alias）可为 1.0 / 0.7 / 0.4
+                 -- 0.7（候选档）；其余延迟边（如 type_alias）可为 1.0 / 0.7
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -297,15 +297,21 @@ CREATE TABLE call_sites (                 -- every project call site
     arg_types       TEXT    NOT NULL DEFAULT '[]', -- JSON array of arrays (dynamic clues only)
     arg_vars        TEXT    NOT NULL DEFAULT '[]', -- per-arg local/parameter names
     arg_call_keys   TEXT    NOT NULL DEFAULT '[]', -- per-arg @fn|... return-slot descriptors
+    arg_targets     TEXT    NOT NULL DEFAULT '[]', -- per-arg function target keys (address-of / bare-name arguments)
     receiver_types  TEXT    NOT NULL DEFAULT '[]', -- static + dynamic keys
-    -- resolved is DISPATCH resolution (virtual only); callee_resolved is the
-    -- independent "the called symbol itself resolved" fact. Non-virtual and
+    receiver_static TEXT    NOT NULL DEFAULT '[]', -- declared static receiver type set, written by parse and judged at load
+    -- callee_resolved is the independent "the called symbol itself resolved"
+    -- fact; resolved is DISPATCH resolution (virtual only). Non-virtual and
     -- indirect sites therefore have callee_resolved=1/0 with resolved=0.
-    resolved        INTEGER NOT NULL DEFAULT 0,
     callee_resolved INTEGER NOT NULL DEFAULT 0,
+    resolved        INTEGER NOT NULL DEFAULT 0,
     confidence      INTEGER NOT NULL DEFAULT 3,
     candidates      TEXT    NOT NULL DEFAULT '[]', -- JSON [{target,confidence,reason}], capped at 64
     fallback_reason TEXT    NOT NULL DEFAULT '',
+    callee_usr      TEXT    NOT NULL DEFAULT '',  -- USR of an out-of-roots template instantiation callee (instance bridge)
+    callee_expr     TEXT    NOT NULL DEFAULT '',  -- callee expression name of an indirect call (variable / field)
+    callee_param    INTEGER NOT NULL DEFAULT -1,  -- formal parameter index when the callee expression is a parameter, else -1
+    callee_external INTEGER NOT NULL DEFAULT 0,   -- callee declared outside the project roots (fixed at collect time)
     -- indirect participates in the identity: a direct inner call and the
     -- outer indirect call through its result share one source position.
     UNIQUE(caller_id, file_id, line, col, callee_key, is_virtual, indirect)
@@ -315,6 +321,32 @@ CREATE INDEX call_sites_callee ON call_sites(callee_id);
 CREATE INDEX call_sites_method ON call_sites(method_id);
 CREATE INDEX call_sites_file   ON call_sites(file_id);
 CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
+
+-- call_sites.callee_external 是采集时按被调函数的声明位置写定的事实：声明
+-- 文件在项目根之外为 1，之内为 0；间接调用、运算符调用与构造调用的站点恒为
+-- 0。平台回调接口的认定是“被调名字在平台名单里，且 callee_external 为 1”，
+-- 不按具体头文件名判。名字在名单里但声明在项目内的函数（项目自己写的同名
+-- 函数）不算平台接口：调用点解析成库内符号后，回调边由行为归纳而来，不带
+-- 平台位。
+--
+-- 调用点的被调名字在传播装载时按两档解析：名字、父、命名空间、签名全匹配
+-- （把握 1.0），或名字、父相同且命名空间尾部匹配（把握 0.7）。两档都不中
+-- 就是解析不到，不按裸名认库内唯一同名的函数：调用点的被调留空，不连被调
+-- 符号，不进行为归纳，虚派发里也没有它的边。
+--
+-- 名字在平台名单里而声明在项目内的调用点只认精确一档（按键，或名字、父、
+-- 命名空间、签名全匹配）。第二档不看签名：项目内自己前置声明、库里没有定义
+-- 的名单接口不在符号表里，按键与精确档都找不到它，若落到第二档会被认成同一
+-- 命名空间里另一个签名的同名函数，连出错误的回调边与交付事实。所以这类调
+-- 用点精确档不中就是解析不到，不出回调边，不出交付事实；库里有定义的按项目
+-- 内函数处理。
+--
+-- 头文件里的站点不在重写集里时，包含它的翻译单元重新解析会让同一站点再
+-- 发射一遍：撞上唯一键后 callee_external 更新成这次采集的值，其余采集期列
+-- 保持首次写入的值（编译命令的包含路径一变，同一个调用点看到的声明位置
+-- 就可能变）。传播与派发的解析回填不改这一列。同一站点被多个翻译单元各自
+-- 采集出不同的值时后写覆盖先写：库里留下本批最后一个发射它的翻译单元给出
+-- 的值。
 
 -- virtual_dispatch edges (type_id = 7): one row per (caller, concrete
 -- target, site). Multiple reachable inferred targets produce multiple rows
@@ -350,12 +382,19 @@ CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
 -- "_nearest_converged" suffix (all dynamic types resolved and their nearest
 -- overrides converge to one implementation: lifted to Medium 0.7).
 --
--- callback_reg edges (type_id = 8): one row per (registrar function,
--- callback target, registration site), confidence 0.7. A registrar is not
--- a caller: these edges never enter callers/callees/impact/trace/changes;
--- context renders them as their own callback_reg group (text labels
--- "registered by"/"registers"; JSON callbackRegistration: true), and the
--- callers zero-caller hint names the registrars.
+-- callback_reg edges (type_id = 8): one row per (caller function,
+-- callback target, site), confidence 0.7. attrs bits 0-3 carry source
+-- bits (0x01 platform API list, 0x02 behavior: parameter called in the
+-- function body, 0x04 behavior: parameter stored, 0x08 behavior:
+-- parameter forwarded); multiple sources on one row are ORed. The source
+-- function (registrar or handoff site) is not a caller in the calls
+-- sense: these edges never enter callers/callees/impact/trace/changes;
+-- context renders them as their own callback_reg group (platform sources:
+-- text labels "registered by" / "registers"; behavior-only sources:
+-- "handed off by" / "hands off"; JSON callbackRegistration: true plus
+-- callbackSources and callbackEvidence when stored/forwarded entries
+-- contribute), and the callers zero-caller hint names the
+-- registrars/handoff sites.
 --
 -- indirect_calls edges (type_id = 9): one row per (caller function,
 -- resolved target, site). attrs bits 0x30 carry the resolution tier:
@@ -554,11 +593,14 @@ CREATE INDEX symbol_contributions_entry ON symbol_contributions(
 -- 源码里书写的被调表达式文字、原因四类之一（dependent_uninstantiated /
 -- generic_lambda / target_not_indexed / macro_or_unrecognized）以及是否来自
 -- 模板依赖调用（is_dependent）。不连目标符号、不进 symbol_contributions
--- 记账。按 site_file_id 随重写集清理重写；与模板实例旁路表联动：有实例证据
--- 的站点不写入本表，增量中证据由无变有或由有变无时同步定点删除或补回对应
--- 行；对于 is_dependent = 1 的行，主模板在 template_seen_instances 存在至少
--- 一条 truncated = 0 记录时原因记为 target_not_indexed，没有任何已走过函数体
--- 的实例时记为 dependent_uninstantiated，并在增量切换时同步刷新。
+-- 记账。按 site_file_id 随重写集清理重写；不在重写集但观察者全在本批的文件
+-- 同样整文件清除并按本次采集重写（编译命令一变，同一份头文件给出的观察就
+-- 会变，这张表没有出现计数可沿），观察者不全在本批的文件行保持不动。与
+-- 模板实例旁路表联动：有实例证据的站点不写入本表，增量中证据由无变有或
+-- 由有变无时同步定点删除或补回对应行；对于 is_dependent = 1 的行，主模板
+-- 在 template_seen_instances 存在至少一条 truncated = 0 记录时原因记为
+-- target_not_indexed，没有任何已走过函数体的实例时记为
+-- dependent_uninstantiated，并在增量切换时同步刷新。
 CREATE TABLE unresolved_calls (
     src_id       INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
     site_file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -616,7 +658,7 @@ CREATE TABLE template_seen_instances (
 ) WITHOUT ROWID;
 CREATE INDEX template_seen_instances_src ON template_seen_instances(src_id);
 -- template_inst_calls：调用者使用项目模板实例的调用点。callers 的实例标注与
--- 按实例过滤读它。
+-- 按实例过滤读它；派发提交段整表读取后按调用点建实例映射。
 CREATE TABLE template_inst_calls (
     entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
         ON DELETE CASCADE,
@@ -630,6 +672,67 @@ CREATE TABLE template_inst_calls (
     PRIMARY KEY (entry_id, caller_id, callee_id, site_file_id, site_line, site_col, inst_usr)
 ) WITHOUT ROWID;
 CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
+
+-- ------------------------------------------ callback parameter evidence ----
+-- 回调形参行为证据表（schema v22）：函数 F 的第 N 个形参被存储或被转交的原始
+-- 证据，一条站点一行。entry_id 是按编译条目归属与替换的身份（主文件与命令
+-- 摘要经 contrib_entries 映射）；同一头文件函数被多个读者看到时，每个条目
+-- 各记自己的行；条目重读或退役时按 entry_id 整体替换或删除。owner_id 指向
+-- 函数符号（符号死亡即级联删除）；inst_usr 是产出这条证据的函数实例编号
+-- （与 template_inst_calls.inst_usr 同源），空串表示非模板函数或模板模式体
+-- （该函数全部实例共用的父节点）；file_id 是证据站点所在文件（通常是定义
+-- 该函数的头文件），头文件改写时按 file_id 清除。mode 是封闭枚举：1 表示
+-- 形参被存储（写入字段、构造函数初始化列表、容器、全局槽、结构体成员、聚合
+-- 构造或 lambda 捕获），2 表示形参被转交（作为实参传给其它调用）。转交
+-- 目标可解析时 related_key 是目标函数唯一键、related_param 是目标形参位
+-- （0 起），related_inst_usr 是目标模板实例编号；目标是普通函数或显式特化时
+-- 保留 related_key 与 related_param，related_inst_usr 为空串；界外或未解析
+-- 目标时 related_key 为空串、related_param 为 -1、related_inst_usr 为空串。
+CREATE TABLE callback_param_evidence (
+    entry_id          INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    owner_id          INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_usr          TEXT    NOT NULL DEFAULT '',
+    param_index       INTEGER NOT NULL,
+    mode              INTEGER NOT NULL,
+    file_id           INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    line              INTEGER NOT NULL,
+    col               INTEGER NOT NULL,
+    related_key       TEXT    NOT NULL DEFAULT '',
+    related_param     INTEGER NOT NULL DEFAULT -1,
+    related_inst_usr  TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (entry_id, owner_id, inst_usr, param_index, mode, file_id,
+                 line, col, related_key, related_param, related_inst_usr)
+) WITHOUT ROWID;
+
+-- ------------------------------------------- callback handoff sites ----
+-- 回调交付事实表（schema v22，站点粒度、主体粒度）：一行读作“调用者 src_id
+-- 在（site_file_id, site_line, site_col）这个调用点上，把目标 dst_id 交给了
+-- callee_id 的第 param_index 个形参，依据是主体 inst_usr 的来源位
+-- source_bits”。inst_usr 与 callback_param_evidence 用同一套事实主体：空串是
+-- 接收方函数的通用主体（非模板函数或模板模式体），非空是某个实例；
+-- source_bits 是该主体在该调用点实际生效的来源位（0x02 被调用、0x04 被存储、
+-- 0x08 被转交的并集）。主键前四列（src_id, dst_id, site_file_id, site_line）
+-- 就是 callback_reg 边的自然键：边表的身份只到行，比行更细的事实存在这里，
+-- 行为来源的 callback_reg 边是本表按这四列分组、来源位按位或的行粒度投影，
+-- 同一趟派发提交里先清后写；站点文件按文件重写时，本表该站点文件的行随该
+-- 文件的 callback_reg 边一起在 purge_file 里清除，同生同灭。起点、目标、
+-- 接收方外键到符号并级联，站点文件外键到文件并级联，与边表一致；不引用
+-- 自增的边编号。平台名单来源的边不写事实行（它的事实本来就在 call_sites
+-- 的被调名、被调是否声明在界外与实参目标里）。
+CREATE TABLE callback_handoff_sites (
+    src_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    dst_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id  INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line     INTEGER NOT NULL,
+    site_col      INTEGER NOT NULL,
+    callee_id     INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    param_index   INTEGER NOT NULL,
+    inst_usr      TEXT    NOT NULL DEFAULT '',
+    source_bits   INTEGER NOT NULL,
+    PRIMARY KEY (src_id, dst_id, site_file_id, site_line, site_col,
+                 callee_id, param_index, inst_usr)
+) WITHOUT ROWID;
 ```
 
 ## 3. 位域字典（成文契约，不是表）
@@ -664,14 +767,60 @@ CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
 `indirect_calls`：位 4-5（`0x10` / `0x20`，掩码 `0x30`）存解析档位——
 `0x10` 目标唯一（把握 0.8）、`0x20` 有界多目标之一（把握 0.7）；查询
 按这些属性位判档，绝不按把握数值猜语义。对 `virtual_dispatch`：位 0-2
-存派发方式，位 3（`0x08`）为推断证据，位 4（`0x10`）为家族级回退。
-`callback_reg` 不使用属性位（把握 0.7 是契约权重）。
+存派发方式，位 3（`0x08`）为推断证据，位 4（`0x10`）为家族级回退。对
+`callback_reg`：位 0-3（掩码 `0x0F`）存来源位——`0x01` 平台系统接口名单
+（被调名字在名单里且被调函数的声明在项目根之外，即 `call_sites.callee_external`
+为 1；项目内的同名函数不算平台接口，它的调用点照常解析成库内符号，回调边由
+行为归纳而来）、`0x02` 行为归纳（形参在函数体内被调用）、`0x04` 行为归纳
+（形参被存储）、`0x08` 行为归纳（形参被转交）；同一行多来源按位或合并。
+派发提交段把
+`call_sites.callee_param` 的被调用事实与 `callback_param_evidence` 的存储、
+转交证据按事实主体（函数符号，实例编号）合并：空实例是非模板函数或模板
+模式体，作为该函数全部实例的父节点。事实主体的枚举规则只有一条：通用主体
+是一个节点，每个实例编号各是另一个节点；一个调用点的节点是通用主体加它按
+`template_inst_calls` 实际调用的全部实例，一个事实主体的节点是通用主体加它
+自己。读取一个主体形参位的生效来源位就是把它的节点的位并起来，所以实例的
+位是通用位并上实例自己的位。转交关系按目标主体（目标函数符号，
+related_inst_usr）求反向闭包：目标形参按这条读取规则被认定为回调形参时，
+转交来源节点获得转交来源位（空实例来源加到父节点，非空实例只加到该实例
+节点）。边发射时对每个调用点取它的节点，逐形参位解析实参目标（直接目标键、
+实参槽锚点或返回槽），对每个位非零的（节点、形参位、目标）写一行
+`callback_handoff_sites` 交付事实；行为来源的边就是事实按（起点、目标、文件、
+行）分组、来源位按位或的投影，同一趟里先清空事实表再写事实、先清回调边再写
+边，所以边与事实不会不一致。显式可调用类型形参转给未解析目标时按回调形参
+处理，模板依赖类型形参转给未解析目标不产生证据。平台名单来源的边只记边，
+它的事实本来就在 `call_sites` 的被调名、被调是否声明在界外与实参目标里，
+按自然键能回到调用点。
+第 8 种边在每次派发提交时整类清除后重发，故其 `occurrences` 恒为 1，不随
+重索引累加。
+
+回调注册边的证据贡献条目不在边上另存：查询时按边的自然键（起点、目标、
+站点文件、站点行）读 `callback_handoff_sites`，与 `callback_param_evidence`
+按 `owner_id = callee_id`、`param_index`、`inst_usr` 连接（事实主体对事实
+主体），再按 `entry_id` join `contrib_entries` 得到条目主文件与命令摘要；取回
+后只保留模式对应的来源位（`callback_source_bit_of_mode`）包含在同一主体事实
+行来源位并集里的证据行——通用证据只由通用事实行带出，实例证据只由同实例的
+事实行带出，过滤按这个调用点、这个主体实际生效的来源位做，不按整条边的属性
+做。被调用位的证据仍不进溯源（它的事实是 `call_sites.callee_param`）。需要按
+单个主文件或单个条目查看时在查询层按这两项过滤，存表时保留全部活条目的并集
+而不静默择一。
 
 同一站点行被多次观察时的属性位合并规则（`cg::db::merge_edge_attrs`）：
-只有调用边把“普通调用来源”（`0x08`）与“模板实例证据来源”（`0x10`）两个
-位按位或进已有值，调用边的其余位与其他边类型一律保持先写者胜；站点内
-去重账本、边行冲突更新与定点插边三处同一条规则，关波与开波两种建库方式
-因此落出同一行值。
+回调注册边把来源位（`0x01`-`0x08`，掩码 `0x0F`）按位或进已有值；调用边
+把“普通调用来源”（`0x08`）与“模板实例证据来源”（`0x10`）两个位按位或
+进已有值，调用边的其余位与其他边类型一律保持先写者胜；站点内去重账本、
+边行冲突更新与定点插边三处同一条规则，关波与开波两种建库方式因此落出
+同一行值。
+
+`callback_param_evidence.mode` 是封闭枚举：`1` 表示形参被存储，`2` 表示
+形参被转交；转交目标可解析时填目标函数唯一键与目标形参下标（0 起），目标
+为模板实例时另填目标模板实例编号，普通函数与显式特化的 `related_inst_usr`
+为空串；界外或未解析目标时 `related_key` 为空串、`related_param` 为 `-1`、
+`related_inst_usr` 为空串。同一站点下不同实例、不同目标的原始观测各占一行，
+主键包含来源实例与转交目标三元组，不按站点撤掉或丢弃冲突目标。该表与“形参
+被调用”的 `call_sites.callee_param` 分开存放：后者仍由调用点表承载（没有
+实例列，按通用模式记到空实例主体），读取时若需合并两类回调形参事实，由查询
+层统一拼读，不把被调用抄进本表。
 
 `call_sites` 里由模板实例产出的虚调用点：一个模板调用点被多个实参类型
 实例化成不同虚方法时，按 `(caller_id, file_id, line, col, callee_key)`
@@ -906,14 +1055,13 @@ EXCLUDE_FROM_BUILD、不再传入 compile db）。直接脏的主文件与内容
 并重写：反向扩张会到达它播种的一切的每个观察者，所以重写集合中的
 每个文件的所有观察者都在本批里（或者它是全新文件）。未到达的文件
 保持其行不动；它们的内容与观察者集合都没变，所以已存储的行已经等于
-完整重建索引会写入的内容。第二波重新解析那些边引用了正被清除的符号
-的 TU（悬空边重解析：否则干净的文件中的站点被重写，与完整重建索引
-重新解析它们的方式完全一致；被清除的符号从解析器退役，因此不会有
-新内容落到本轮要删的行上），并吸收来自 include 编辑、新增 TU 与删除
-TU 的观察者集合变化。失败与磁盘缺失的主文件像被删除的条目一样播种
-其前向 include 闭包：它们曾经观察过的一切都失去它们的出现增量，于是
-其余观察者重新解析，计数器也不再数这个死 TU。同样的观察者退出播种
-也覆盖主文件解析重数（PARSE-MULTIPLICITY）变化：出现计数器按每个
+完整重建索引会写入的内容。第二遍解析吸收来自 include 编辑、新增 TU
+与删除 TU 的观察者集合变化，不重解析边引用了被清除符号的 TU（干净
+文件里的站点等观察它的翻译单元下次重新解析）。失败与磁盘缺失的主
+文件像被删除的条目一样播种其前向 include 闭包：它们曾经观察过的一切
+都失去它们的出现增量，于是其余观察者重新解析，计数器也不再数这个
+死 TU。同样的观察者退出播种也覆盖主文件解析重数
+（PARSE-MULTIPLICITY）变化：出现计数器按每个
 (main, command digest) 解析计一次增量，因此当主文件的存活条目数变化
 时 —— 两条分叉重复条目中的一条被删除（每条幸存摘要仍然匹配，所以
 没有这条规则时运行会报告全部跳过，被删的解析永远成为一个幽灵
@@ -932,15 +1080,27 @@ content hash，恰是全新完整运行会哈希的值。解析器把重写覆�
 每个运行前符号退役（阶段 A 会复活它重新 upsert 的一切），因此不会有
 任何边解析到同一事务要删除的行上。
 
-清除消歧：清除一个裸名原有多个 tier-3 候选、清除后只剩一个（或只剩
-唯一主模板）的符号，可以让此前因歧义被丢弃（AMBIGUOUS-DROPPED）的
-调用点变得可解析 —— 而被丢弃的站点不会留下任何可供悬空边波次跟随的
-行，所以这些站点可能位于任何干净文件中。该探针看到的清除集合是完整
-（FULL）覆盖清除：重写覆盖文件的过期键（包括头文件 —— 从头文件删除
-一个死类与从主文件删除一样会定义 F3 类）加上被抹除/失败/缺失的文件
-与父级级联的子项。当它以这种方式消除了某个名字的歧义，本次运行升级
-为完整重解析覆盖（每个被跟踪文件加入重写集合，正是 `--full` 所用的
-播种方式）—— 唯一一种重解析结果等同于完整重建索引的状态。
+延迟边解析：调用边只认精确匹配（名字、父类、命名空间、签名哈希与
+`const` 属性全部对上），不按名字猜测。类型别名边与使用边的目标按声明
+取身份：目标看得到定义时边直接带目标的精确键（类型别名的目标可以是
+记录、枚举或另一个别名），只有项目内的前置声明才带着名字元数据进入
+这里的按名解析。按名解析对覆写（`overrides`）、类型别名（`type_alias`）、
+使用（`uses`）这几种延迟边分两档：名字、父类、命名空间、签名全匹配
+（把握 1.0），或名字与父类相同且命名空间尾部匹配（把握 0.7）；两档都
+不中就是解析不到，不按裸名认库内唯一同名的符号。候选符号的类别必须
+等于目标元数据里取自声明的类别（类型别名边是记录或枚举，使用边恒为记
+录）；候选的定义文件不在发射这条边的翻译单元之内时，别的文件里若有
+同身份的另一份定义就不选它，这个判定也只在同类别候选里做：C 语言惯
+用的同名句柄（`typedef struct lua_State lua_State;`）的别名与记录只差
+类别，别名不会成为它自己的类型别名边的目标。目标就是别名自己这个符号
+时（同一作用域里重复声明的同名别名）不发边、不计丢弃。清除符号让某个
+裸名的候选从多个剩到一个，不是任何边得以解析的依据。类型别名边的目标
+取不到声明（内建类型、函数类型、模板形参）或声明在项目根之外时不发
+边，在提取阶段计一次目标在项目之外的丢弃，不进 `unresolved edges
+dropped`；这类丢弃按本次运行解析过的翻译单元求和，报在索引摘要的
+`edges dropped, target outside project: N` 一行里。目标是从类模板的
+成员实例化出来的别名或枚举时（类模板实例的成员别名、成员枚举）也不发
+边——库里只有模板里写出来的那一份——目标在项目之内，不计丢弃。
 
 路径同一性：抽取出的路径被逐段重新拼成磁盘上的实际大小写，然后恢复
 本次运行的根前缀（上文大小写漂移规则 6：被统一重新拼写的树仍会收敛
@@ -955,9 +1115,11 @@ content hash，恰是全新完整运行会哈希的值。解析器把重写覆�
 过该文件，旧哈希背后的字节也已不存在。
 
 已知边界（已有文档记录）：来自干净文件、本可对本次运行新增（ADDED）
-符号重新解析的边不会被重试 —— 未解析的被调方不入库，因此没有可重试
-的对象；等价性套件的加文件用例因此新增一个独立 TU。（删除方向 ——
-清除消除歧义 —— 由上面的升级机制覆盖。）
+符号重新解析的边不会被重试 —— 认不出目标的调用点只把被调表达式文字
+与原因写进 `unresolved_calls`，没有可供重新解析的目标元数据，要等观察
+它的翻译单元下次重新解析；等价性套件的加文件用例因此新增一个独立 TU。
+删除方向同理：干净文件里的延迟边即使因清除而重新满足解析条件，也要
+等观察它的翻译单元下次重新解析才重新发射，本次运行不做补救。
 
 ## 8. 查询支撑形态
 

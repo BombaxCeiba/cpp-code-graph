@@ -2,7 +2,7 @@
  * @module cg.analysis.propagate.symbollookup
  *
  * @brief 数据库符号之上的分层解析索引：按编号、唯一键、名字查符号行，
- *        以及方法引用的三层级联解析。
+ *        以及方法引用的两层级联解析。
  *
  * @internal 类 SymbolLookup 由 run 构造一次，上下文借引用持有；判据
  *           与图构建的索引期解析同款。
@@ -20,7 +20,7 @@ export namespace cg::analysis
     namespace propagate_detail
     {
 
-        /** @brief 数据库符号之上的分层解析（1.0/0.7/0.4 三档与 graph.build
+        /** @brief 数据库符号之上的分层解析（1.0/0.7 两档与 graph.build
          * 索引期解析同判据，0.7 档的 ns 尾匹配共用
          * cg::analysis::ns_tail_match 单一实现）。 */
         class SymbolLookup
@@ -143,8 +143,11 @@ export namespace cg::analysis
             }
 
             /**
-             * @brief 三层级联：名字+父+命名空间+签名（1.0）、名字+父+命名空间
-             *        尾（0.7）、项目内裸名唯一/唯一主模板（0.4）。
+             * @brief 两层级联：名字+父+命名空间+签名（1.0）、名字+父+命名空间
+             *        尾（0.7）。
+             *
+             * @internal 两档都不中返回空：只凭名字在库里唯一不足以认定被调
+             *           者，父与命名空间必须对得上。
              */
             [[nodiscard]]
             auto resolve(const MethodRef& meta, Confidence& conf) const
@@ -157,8 +160,9 @@ export namespace cg::analysis
                 }
                 for (const cg::db::IndexRow* e : it->second)
                 {
-                    if (!function_like(e->kind) || e->parent != meta.parent
-                        || e->ns != meta.ns || e->sig_hash != meta.sig_hash
+                    if (!cg::db::is_callable(e->kind)
+                        || e->parent != meta.parent || e->ns != meta.ns
+                        || e->sig_hash != meta.sig_hash
                         || (e->flags & cg::db::sym_flags::is_const) != 0
                                != meta.const_method)
                     {
@@ -169,7 +173,8 @@ export namespace cg::analysis
                 }
                 for (const cg::db::IndexRow* e : it->second)
                 {
-                    if (!function_like(e->kind) || e->parent != meta.parent
+                    if (!cg::db::is_callable(e->kind)
+                        || e->parent != meta.parent
                         || !ns_tail_match(e->ns, meta.ns))
                     {
                         continue;
@@ -177,43 +182,10 @@ export namespace cg::analysis
                     conf = Confidence::Medium;
                     return e->id;
                 }
-                std::optional<std::int64_t> only;
-                std::size_t                 hits = 0;
-                for (const cg::db::IndexRow* e : it->second)
-                {
-                    if (!function_like(e->kind))
-                    {
-                        continue;
-                    }
-                    ++hits;
-                    if (hits == 1)
-                    {
-                        only = e->id;
-                    }
-                    if (hits > 8)
-                    {
-                        break;
-                    }
-                }
-                if (hits == 1)
-                {
-                    conf = Confidence::Low;
-                    return only;
-                }
                 return std::nullopt;
             }
 
         private:
-            /** @brief 符号种类是否函数样（函数、方法、构造、析构）。 */
-            [[nodiscard]]
-            static bool function_like(cg::db::SymbolKind k)
-            {
-                return k == cg::db::SymbolKind::Function
-                       || k == cg::db::SymbolKind::Method
-                       || k == cg::db::SymbolKind::Constructor
-                       || k == cg::db::SymbolKind::Destructor;
-            }
-
             std::unordered_map<std::int64_t, const cg::db::IndexRow*> by_id_;
             // 透明哈希：by_key(string_view) 的热路径直查免临时键拷贝。
             cg::util::StringMap<std::int64_t>                         by_key_;

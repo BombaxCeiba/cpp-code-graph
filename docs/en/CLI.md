@@ -422,10 +422,24 @@ indexing 660 TUs under E:/src/widget (db: .ccg/main/ccg.db, mode: incremental)
   symbols: 18411  edges: 50237 (calls 44891, extends 1523, overrides 1502, ...)
   includes: 15203  imports: 135
   unresolved edges dropped: 311
+  edges dropped, target outside project: 23817
   unresolved calls recorded: 12
   template instantiations: 48 seen, 0 truncated (walk budget)
   elapsed: 41.3s   db size: 9.4 MB
 ```
+
+`edges dropped, target outside project` counts the edges never emitted at
+the extraction stage because the target lies outside the project roots or
+has no declaration: out-of-root callees and base classes, plus type alias
+targets that reach no declaration or are declared outside the roots. One
+edge counts once: a call edge counts per site line, the same rule as the
+emitted call edges (the call expression and the member reference of one
+member call, and repeated calls written on one line, all count as one),
+and a call with no enclosing function could never become an edge and is
+not counted. It counts only the translation units parsed in this run (an
+incremental run that skips everything reports 0) and is kept apart from
+`unresolved edges dropped`, which counts the edges that were emitted and
+then failed to resolve at the build stage.
 
 `unresolved calls recorded` reports the rows written into `unresolved_calls`
 (`unresolvedCalls` in `--json`). When any project template instantiation was
@@ -1053,15 +1067,18 @@ incoming
   calls        shape::area_all                src/draw.cpp:27
   used by      render::Canvas::add            src/render/canvas.hpp:21
   extends from shape::Ellipse                 src/shapes/ellipse.hpp:9
+  aliased by   shape::CircleRef               src/shapes/circle.hpp:24
 
 outgoing
   extends      shape::Shape                   src/shapes/shape.hpp:11
   calls        shape::pi                      src/shapes/circle.hpp:31
-  type_alias   shape::CircleRef               src/shapes/circle.hpp:24
 ```
 
 `uses` edges are the type-usage relations (below). Inbound rows print as
-`used by`.
+`used by`. A `type_alias` edge runs from the alias to the aliased type
+(a record, an enum or another alias): the aliased type sees `aliased by`
+under `incoming` (as above), and the alias itself sees `type_alias` under
+`outgoing`.
 
 `--json` shape: `{"symbol":{...},"incoming":{"calls":[...],"extends":[...]},"outgoing":{...}}`
 with each edge entry `{uid, kind, qualified_name, file, line, occurrences, confidence}`
@@ -1069,13 +1086,21 @@ with each edge entry `{uid, kind, qualified_name, file, line, occurrences, confi
 text line prints, not the far symbol's definition location (both come from
 the site row; a missing site yields `"?"`) — plus `familyOrigin` on merged
 rows, below, `dispatchStatus` / `dispatchSource` / `indirectTier` /
-`dispatchConfidence` (below), `callbackRegistration: true` on `callback_reg`
-rows, and a top-level `dispatch` summary object in the default mode.
-Callback registration rows print with the distinct labels `registered by`
-(incoming) and `registers` (outgoing); indirect call rows print as
-`indirect call` with their inferred-call marker, so neither is mistaken for
-a plain `calls` edge. In the pure static view (`--no-dispatch`) the raw edge
-type labels (`callback_reg`, `indirect_calls`) and unannotated rows are kept.
+`dispatchConfidence` (below), `callbackRegistration: true` and
+`callbackSources` on `callback_reg` rows, `callbackEvidence` (contributing
+evidence entries when the source includes stored or forwarded bits: each
+entry has `uid`, `qualified_name`, `paramIndex`, `mode` (`stored` or
+`forwarded`), `file`/`line`/`col`, optional `instUsr`,
+`relatedKey`/`relatedParam`/`relatedInstUsr`, `entryId`, `entryFile` and
+`entryDigest`; instance fields appear only when non-empty), and a top-level `dispatch`
+summary object in the default mode. Callback registration rows use
+source-dependent labels: platform and mixed sources print `registered by`
+(incoming) / `registers` (outgoing), while behavior-only sources print
+`handed off by` (incoming) / `hands off` (outgoing); indirect call rows
+print as `indirect call` with their inferred-call marker, so neither is
+mistaken for a plain `calls` edge. In the pure static view (`--no-dispatch`)
+the raw edge type labels (`callback_reg`, `indirect_calls`) and unannotated
+rows are kept.
 
 #### Override-family merging (context / callers / callees / impact / trace / changes)
 
@@ -1152,7 +1177,7 @@ measurement).
 
 Confidence values are `1.0` (high: direct local evidence such as
 `new Impl`), `0.7` (medium: single-type L1/L2 propagation), `0.4` (low:
-multiple dynamic candidates, ambiguous resolution) and `0.0` (marker:
+multiple dynamic candidates) and `0.0` (marker:
 no dynamic evidence — never treated as evidence and never shown as a
 measured confidence). The default evidence threshold is **0.7**: only
 1.0 / 0.7 replace the family approximation. A 0.4 weak inference does
@@ -1199,12 +1224,51 @@ attribute-bit tiers (never inferred from the confidence number):
 Unresolved indirect calls still emit no `indirect_calls` edge; their
 `call_sites` row keeps `indirect = 1` and `fallback_reason = 'indirect_call'`.
 
-Callback registrations (`callback_reg` edges, edge type 8; registrar
-function -> callback target, confidence 0.7) are not call relations. They
-never appear in `callers`, `callees`, `impact`, `trace`, or `changes`. Only
-`context` displays them, as their own `callback_reg` group (text labels
-`registered by` / `registers`; JSON entries carry `callbackRegistration:
-true`), and the zero-caller `callers` hint names the registrars.
+Callback registration and handoff edges (`callback_reg`, edge type 8;
+supplier function -> callback target, confidence 0.7) are not call relations.
+They never appear in `callers`, `callees`, `impact`, `trace`, or `changes`.
+Bits 0-3 of the edge attrs record sources, ORed across multiple sources:
+`0x01` platform system API list, `0x02` parameter called in the function
+body, `0x04` parameter stored, `0x08` parameter forwarded. Called facts
+come from `call_sites.callee_param`; stored and forwarded facts come from
+`callback_param_evidence` and belong to a fact subject (function symbol,
+template instantiation USR), where the empty instantiation is the parent
+node shared by all instantiations. Forwarding relations are closed in
+reverse by target subject (when a target formal parameter is a callback
+parameter under the subject read rule, the forwarding source node gains the
+forwarded source bit: an empty-instantiation source writes to the parent
+node, a non-empty source only to that instantiation node). For each call
+site of a function recognized as having a callback parameter, the nodes come
+from the fact subject enumeration (the generic subject plus the
+instantiations it actually calls as recorded in `template_inst_calls`; a call
+site without an instantiation mapping has only the generic subject). The
+argument target is then resolved per formal
+parameter position: direct target key first, then the argument slot anchor
+through the shared slot index, then the callee return slot; one callback
+handoff fact row (`callback_handoff_sites`) is written for every (node,
+parameter position, target) whose bits are non-zero, and the behavior-sourced
+edge is exactly those facts grouped by (source, target, file, line) with the
+source bits ORed — emitted one call site and target at a time without the
+union cap. Only `context`
+displays them, as their own `callback_reg` group: platform and mixed sources
+keep the text labels `registered by` / `registers`, behavior-only sources
+use `handed off by` / `hands off`; JSON entries carry
+`callbackRegistration: true` plus a `callbackSources` array of source names
+(`platform`, `called`, `stored`, `forwarded`), and `callbackEvidence` when
+the source includes stored or forwarded bits (the edge's natural key reads
+`callback_handoff_sites`, joined with `callback_param_evidence` by fact
+subject — callee function, parameter position, instantiation USR — keeping
+only evidence rows whose mode's source bit is contained in the fact rows'
+source bits: generic evidence is brought out only by generic fact rows and
+instance evidence only by fact rows of the same instance; `entry_id` is
+joined to `contrib_entries` for the entry main file and command digest;
+filter by main file or entry in the query layer while storage keeps the union
+of all live entries). The
+zero-caller `callers` hint names the sites: platform sources keep
+`callback registration: registered as a callback by ...`, while
+behavior-only sources print `callback handoff: handed over as a callback by
+...`. Edge type 8 is cleared as a whole and re-emitted on every dispatch
+commit, so `occurrences` is always 1.
 
 #### Dispatch resolution vocabulary (`call_sites`)
 
@@ -1384,12 +1448,17 @@ function/member pointers (still not visible); virtual dispatch to a sibling
 override (target is virtual: yes/no, use --no-dispatch for the static upper
 bound); address taken at N site(s) below` (+ the address-taken evidence
 lines when any, and a `callback registration: registered as a callback by
-...` line when the target has `callback_reg` edges), exit 1. `--json`
+...` line for platform or mixed sources, or a `callback handoff: handed over
+as a callback by ...` line for behavior-only sources, when the target has
+`callback_reg` edges), exit 1. `--json`
 mirrors this as a `no_callers_reason` object with the three blind-spot
 booleans (`pointer_calls_invisible` now means unresolved indirect calls
 remain invisible; `sibling_dispatch_possible`; `member_address_taken`),
-plus a `callbackRegistrars` array (registrar uid, qualified name, site,
-confidence) when callback registrations exist. In the pure static view
+plus a `callbackRegistrars` array (supplier uid, qualified name, site,
+confidence, `callbackSources` source-name array, and `callbackEvidence`
+contributing-entry array with the same fields as `context` when the source
+includes stored or forwarded bits) when callback registration or handoff
+edges exist. In the pure static view
 (`--no-dispatch`) the pre-dispatch sentence is kept verbatim
 (`indirect calls through function/member pointers (never indexed)`), and
 neither the callback registration line nor `callbackRegistrars` is emitted.

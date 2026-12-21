@@ -48,6 +48,28 @@ export namespace cg::analysis
                 const Ctx&                   ctx);
 
             /**
+             * @brief 变量声明初始化即函数目标的取址证据发射。
+             *
+             * @param owner_key       线索归属键（函数键或全局变量键）。
+             * @param var             变量名。
+             * @param loc             声明位置。
+             * @param target          function_target_key 取到的函数目标键。
+             * @param confidence      置信度。
+             * @param fallback_reason 原因标签。
+             *
+             * @internal 局部声明初始化与全局函数指针声明初始化共用同一形状：
+             *           目标键入 type_keys，来源复用 AddressOfObject；发射
+             *           入口只有这一个。
+             */
+            void emit_function_seed(
+                const std::string&               owner_key,
+                const std::string&               var,
+                const cg::clang::SourceLocation& loc,
+                const std::string&               target,
+                Confidence                       confidence,
+                std::string_view                 fallback_reason);
+
+            /**
              * @brief 从初始化/返回表达式推导线索；返回是否产出了动态线索。
              */
             void hint_from_expr(
@@ -56,7 +78,8 @@ export namespace cg::analysis
                 const std::string& var,
                 const std::string& file,
                 int                line,
-                int                col);
+                int                col,
+                const std::string& fn_key = {});
 
             /**
              * @brief 调用表达式的线索推导（hint_from_expr 的调用表达式分支）。
@@ -77,15 +100,14 @@ export namespace cg::analysis
                 const std::string& file,
                 int                line,
                 int                col,
+                const std::string& fn_key,
                 TypeHintRec&       hint,
                 Emit&&             with_source)
             {
                 // 运算符调用绝不提供对象创建证据：range-for 绑定与智能指针
                 // 接收者是 `operator*`/`operator->`
                 // 调用，其静态元素类型不是 动态类型。
-                if (const CXCursor any_ref = cg::clang::referenced(expr);
-                    !cg::clang::is_null(any_ref)
-                    && cg::clang::spelling(any_ref).starts_with("operator"))
+                if (is_operator_call(expr))
                 {
                     return;
                 }
@@ -119,7 +141,14 @@ export namespace cg::analysis
                         shell_factory_pointee_argument(expr, factory_ref);
                     if (!cg::clang::is_null(source))
                     {
-                        hint_from_expr(source, owner, var, file, line, col);
+                        hint_from_expr(
+                            source,
+                            owner,
+                            var,
+                            file,
+                            line,
+                            col,
+                            fn_key);
                         return;
                     }
                     if (is_shell_static_factory_shape(factory_ref))
@@ -158,7 +187,8 @@ export namespace cg::analysis
                                 var,
                                 file,
                                 line,
-                                col);
+                                col,
+                                fn_key);
                         }
                         return;
                     }
@@ -168,7 +198,14 @@ export namespace cg::analysis
                             shell_pointee_argument(expr, any_ref);
                         if (!cg::clang::is_null(source))
                         {
-                            hint_from_expr(source, owner, var, file, line, col);
+                            hint_from_expr(
+                                source,
+                                owner,
+                                var,
+                                file,
+                                line,
+                                col,
+                                fn_key);
                             return;
                         }
                         // 壳构造无 T* 形参位（默认/拷贝/move 构造）：落点槽
@@ -184,6 +221,24 @@ export namespace cg::analysis
                             && is_pointer_shell_cached(shell_cls))
                         {
                             shell_copy_source_alias(expr, any_ref, owner, var);
+                            return;
+                        }
+                    }
+                    if (is_callable_type(expr))
+                    {
+                        if (const CXCursor bound =
+                                constructor_binding_operand(expr, any_ref);
+                            !cg::clang::is_null(bound)
+                            && !cg::clang::equal_cursors(bound, expr))
+                        {
+                            hint_from_expr(
+                                bound,
+                                owner,
+                                var,
+                                file,
+                                line,
+                                col,
+                                fn_key);
                             return;
                         }
                     }
@@ -285,7 +340,8 @@ export namespace cg::analysis
                     std::string{return_slot},
                     norm(loc),
                     static_cast<int>(loc.line),
-                    static_cast<int>(loc.column));
+                    static_cast<int>(loc.column),
+                    ctx.fn_key);
             }
 
             /**
@@ -426,20 +482,68 @@ export namespace cg::analysis
             return true;
         }
 
+        void WalkerHint::emit_function_seed(
+            const std::string&               owner_key,
+            const std::string&               var,
+            const cg::clang::SourceLocation& loc,
+            const std::string&               target,
+            const Confidence                 confidence,
+            const std::string_view           fallback_reason)
+        {
+            TypeHintRec hint = make_hint(owner_key, var, loc);
+            hint.type_keys = {target};
+            hint.source = HintSource::AddressOfObject;
+            hint.confidence = confidence;
+            hint.fallback_reason = std::string{fallback_reason};
+            emit_hint(std::move(hint));
+        }
+
         void WalkerHint::hint_from_expr(
             const CXCursor&    expr,
             const std::string& owner,
             const std::string& var,
             const std::string& file,
             int                line,
-            int                col)
+            int                col,
+            const std::string& fn_key)
         {
             const CXCursorKind outer_kind = cg::clang::kind(expr);
             const CXCursor     inner = unwrap_expr(expr);
             if (cg::clang::kind(inner) != outer_kind)
             {
-                hint_from_expr(inner, owner, var, file, line, col);
+                hint_from_expr(inner, owner, var, file, line, col, fn_key);
                 return;
+            }
+            if (const std::string target = function_target_key(expr);
+                !target.empty())
+            {
+                emit_function_seed(
+                    owner,
+                    var,
+                    cg::clang::SourceLocation{
+                        file,
+                        static_cast<unsigned>(line),
+                        static_cast<unsigned>(col)},
+                    target,
+                    Confidence::High,
+                    "fn_target_seed");
+                return;
+            }
+            if (is_callable_type(expr))
+            {
+                const CXCursor wrapped = identity_wrapper_operand(expr);
+                if (!cg::clang::equal_cursors(wrapped, expr))
+                {
+                    hint_from_expr(
+                        wrapped,
+                        owner,
+                        var,
+                        file,
+                        line,
+                        col,
+                        fn_key);
+                    return;
+                }
             }
             // 转型声称行：与既有转型臂/别名行并行
             // 落库（行键含 source，天然不冲突），类型只在传播终态槽为空时
@@ -513,7 +617,8 @@ export namespace cg::analysis
                             var,
                             file,
                             line,
-                            col);
+                            col,
+                            fn_key);
                     }
                     return;
                 }
@@ -557,7 +662,8 @@ export namespace cg::analysis
                             var,
                             file,
                             line,
-                            col);
+                            col,
+                            fn_key);
                     }
                     return;
                 }
@@ -565,7 +671,10 @@ export namespace cg::analysis
                 // 保留；其余情形只记录操作数的传播边（变量别名 / 返回槽），
                 // 由传播（函数内/全局）从真实动态证据取得类型。
                 hint.type_keys = expr_type_keys(expr);
-                hint.related_var = ref_var_name(expr);
+                hint.related_var =
+                    is_callable_type(expr)
+                        ? flow_value_of(expr, owner, fn_key).related_var
+                        : ref_var_name(expr);
                 hint.related_key = call_result_key(expr);
                 if (hint.related_var.empty() && hint.related_key.empty()
                     && hint.type_keys.empty())
@@ -597,7 +706,10 @@ export namespace cg::analysis
             }
             case CXCursor_DeclRefExpr:
             {
-                hint.related_var = ref_var_name(expr);
+                hint.related_var =
+                    is_callable_type(expr)
+                        ? flow_value_of(expr, owner, fn_key).related_var
+                        : ref_var_name(expr);
                 if (!hint.related_var.empty())
                 {
                     with_source(HintSource::LocalCopy, Confidence::Medium);
@@ -613,6 +725,7 @@ export namespace cg::analysis
                     file,
                     line,
                     col,
+                    fn_key,
                     hint,
                     with_source);
                 return;
@@ -646,7 +759,7 @@ export namespace cg::analysis
             }
             if (!typed_pointer_shell(field))
             {
-                ctor_plain_field_init(owner, var, loc, file, init, ctx);
+                ctor_plain_field_init(owner, var, loc, init, ctx);
                 return;
             }
             const auto [alias, hint_expr] = shell_store_rhs(init, ctx);
@@ -668,7 +781,8 @@ export namespace cg::analysis
                     var,
                     file,
                     static_cast<int>(loc.line),
-                    static_cast<int>(loc.column));
+                    static_cast<int>(loc.column),
+                    ctx.fn_key);
             }
         }
 
@@ -698,8 +812,8 @@ export namespace cg::analysis
             {
                 return;
             }
-            const auto [owner, var] = assign_slot_target(lhs, ctx);
-            if (owner.empty() || var.empty())
+            const FlowDestination dest = flow_destination_of(lhs, ctx.fn_key);
+            if (dest.owner_key.empty() || dest.var_name.empty())
             {
                 return;
             }
@@ -709,11 +823,12 @@ export namespace cg::analysis
             {
                 return;
             }
-            const bool is_field = lk == CXCursor_MemberRefExpr;
+            const bool is_field = dest.is_field;
             const auto [alias, hint_expr] = shell_store_rhs(kids.back(), ctx);
             if (!alias.empty())
             {
-                TypeHintRec hint = make_hint(owner, var, loc);
+                TypeHintRec hint =
+                    make_hint(dest.owner_key, dest.var_name, loc);
                 hint.source =
                     is_field ? HintSource::FieldFlow : HintSource::LocalCopy;
                 hint.confidence = Confidence::Medium;
@@ -727,11 +842,12 @@ export namespace cg::analysis
             {
                 hint_from_expr(
                     hint_expr,
-                    owner,
-                    var,
+                    dest.owner_key,
+                    dest.var_name,
                     file,
                     static_cast<int>(loc.line),
-                    static_cast<int>(loc.column));
+                    static_cast<int>(loc.column),
+                    ctx.fn_key);
             }
         }
 
@@ -777,7 +893,8 @@ export namespace cg::analysis
                 rec.receiver_name,
                 norm(loc),
                 static_cast<int>(loc.line),
-                static_cast<int>(loc.column));
+                static_cast<int>(loc.column),
+                ctx.fn_key);
         }
 
         void WalkerHint::iid_lock_call(

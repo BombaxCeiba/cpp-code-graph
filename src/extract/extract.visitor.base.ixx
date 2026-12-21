@@ -86,6 +86,12 @@ export namespace cg::extract
                 std::size_t edge = 0;
             };
             cg::util::StringMap<SiteSight> call_sites;
+            /**
+             * @internal 目标在项目根之外而没有发边的调用站点，按与
+             *           call_sites 同一个键各记一次：成员调用会走查到调用表
+             *           达式与成员引用两个游标，丢弃只按站点行计一次。
+             */
+            cg::util::StringSet dropped_call_sites;
 
             cg::util::StringMap<std::string> path_cache_;
 
@@ -234,6 +240,23 @@ export namespace cg::extract
                 const std::string&               file) -> SymbolRec;
 
             /**
+             * @brief 构造类型别名或枚举声明的符号记录：位置与作用域四件套
+             *        之外，名字取拼写。
+             *
+             * @internal 登记符号与算键都走这一个函数：别名边指向另一个
+             * 别名或枚举时写的精确键，与那个符号入库时的键出自同一份构
+             * 造。记录不走它——记录登记时取显示名（特化要接回实参）。
+             * 拿它算键时交给它的声明得是走查器登记的那一份，前提写在
+             * symbol_key_of 那里。
+             */
+            [[nodiscard]]
+            auto base_type_symbol(
+                const CXCursor&                  c,
+                SymKind                          kind,
+                const cg::clang::SourceLocation& loc,
+                const std::string&               file) -> SymbolRec;
+
+            /**
              * @brief 把项目内记录声明游标规范为与分析层同源的记录唯一键
              *        （类模板特化折回项目内主模板定义；普通类优先取定义位置）。
              */
@@ -241,18 +264,40 @@ export namespace cg::extract
             auto record_key_of_decl(const CXCursor& decl) -> std::string;
 
             /**
-             * @brief 在项目允许清单与主模板折叠策略下，把一个记录声明游标
-             *        （来自声明类型走查）解析为 USES 边终点。
+             * @brief 声明游标按某种符号类别入库时的唯一键（别名与枚举用）。
+             *
+             * @internal 走 base_type_symbol，与走查器登记那个符号是同一份
+             * 构造。前提是交给它的声明就是走查器登记的那一份：从模板的
+             * 成员实例化出来的声明（类模板实例的成员）不走查登记，登记的
+             * 是模板里那一份，对实例里的成员算出的键与库里的键不同——这种
+             * 目标在别名边里由 is_instantiated_member 先行排除，不交给
+             * 这里。
+             */
+            [[nodiscard]]
+            auto symbol_key_of(const CXCursor& decl, SymKind kind)
+                -> std::string;
+
+            /**
+             * @brief 在项目允许清单与主模板折叠策略下，把一个类型所指的声明
+             *        游标解析为边终点：使用边来自声明类型走查，类型别名边来
+             *        自别名底层类型所指的声明。两种边共用这一份目标认定。
              *
              * @internal
-             * 与 extends 相同的存储立场：根内已定义主模板的特化（隐式或显式）
-             * 落到主模板的节点，因为那是符号侧铸造的唯一节点。外部记录（std、
-             * 系统头）完全不产边——std 类型是文档化的 USES 非目标（其定义在
-             * 索引根之外）；作为外部模板实参嵌套的项目类型仍会浮出，因为类型
-             * 走查会递归进实参。定义在本翻译单元不可见的项目前向声明延迟到
-             * 名字解析（定义活在另一个翻译单元的解析里）。特化：折叠到主
-             * 模板，绝不信任特化游标自己的位置（隐式实例化携带使用点位置，
-             * 会键落空）。
+             * 记录：与 extends 相同的存储立场——根内已定义主模板的特化（隐式
+             * 或显式）落到主模板的节点，因为那是符号侧铸造的唯一节点。外部
+             * 记录（std、系统头）完全不产边——std 类型是文档化的 USES 非目标
+             * （其定义在索引根之外）；作为外部模板实参嵌套的项目类型仍会浮
+             * 出，因为类型走查会递归进实参。定义在本翻译单元不可见的项目前
+             * 向声明延迟到名字解析（定义活在另一个翻译单元的解析里）。特化：
+             * 折叠到主模板，绝不信任特化游标自己的位置（隐式实例化携带使用
+             * 点位置，会键落空）。
+             * 另一个别名与枚举：只有类型别名边会把这两种目标交进来（使用边
+             * 的类型走查把别名规范到背后的记录、不收枚举），声明在项目根之内
+             * 才有节点。别名声明自身就是定义，直接写精确键；枚举看得到定义写
+             * 精确键，项目内只有前置声明才按名延迟。精确键与目标入库的键逐
+             * 字相同，前提是交进来的声明就是走查器登记的那一份——从模板的成
+             * 员实例化出来的声明（类模板实例的成员）登记的是模板里那一份，
+             * 这种目标由别名边先行排除（见 alias_of），到不了这里。
              */
             [[nodiscard]]
             bool uses_dst_of(const CXCursor& decl, EdgeDst& dst);
@@ -376,6 +421,17 @@ export namespace cg::extract
             return s;
         }
 
+        inline auto WalkerBase::base_type_symbol(
+            const CXCursor&                  c,
+            SymKind                          kind,
+            const cg::clang::SourceLocation& loc,
+            const std::string&               file) -> SymbolRec
+        {
+            SymbolRec s = base_symbol(c, kind, loc, file);
+            s.name = cg::clang::spelling(c);
+            return s;
+        }
+
         inline auto WalkerBase::record_key_of_decl(const CXCursor& decl)
             -> std::string
         {
@@ -401,8 +457,49 @@ export namespace cg::extract
                 rec->file);
         }
 
+        inline auto WalkerBase::symbol_key_of(
+            const CXCursor& decl,
+            SymKind         kind) -> std::string
+        {
+            const cg::clang::SourceLocation at = cg::clang::location(decl);
+            return make_unique_key(base_type_symbol(decl, kind, at, norm(at)));
+        }
+
         inline bool WalkerBase::uses_dst_of(const CXCursor& decl, EdgeDst& dst)
         {
+            switch (cg::clang::kind(decl))
+            {
+            case CXCursor_TypedefDecl:
+            case CXCursor_TypeAliasDecl:
+                // 另一个别名：声明自身就是定义，声明在项目根内才有节点。
+                if (!under_roots(norm(cg::clang::location(decl)), opt))
+                {
+                    return false;
+                }
+                dst.key = symbol_key_of(decl, SymKind::TypeAlias);
+                dst.is_key = true;
+                return true;
+            case CXCursor_EnumDecl:
+            {
+                const CXCursor def = cg::clang::definition_of(decl);
+                if (!cg::clang::is_null(def)
+                    && under_roots(norm(cg::clang::location(def)), opt))
+                {
+                    dst.key = symbol_key_of(def, SymKind::Enumeration);
+                    dst.is_key = true;
+                    return true;
+                }
+                if (under_roots(norm(cg::clang::location(decl)), opt))
+                {
+                    dst.meta = type_callee_meta(decl, SymKind::Enumeration);
+                    dst.is_key = false;
+                    return true; // 项目内只有前置声明的枚举：按名延迟
+                }
+                return false;
+            }
+            default:
+                break;
+            }
             const CXCursor prim = cg::clang::specialized_template(decl);
             if (!cg::clang::is_null(prim))
             {
@@ -441,15 +538,11 @@ export namespace cg::extract
             if (cg::clang::is_record_kind(cg::clang::kind(decl))
                 && under_roots(norm(cg::clang::location(decl)), opt))
             {
-                dst.meta = CalleeMeta{};
-                dst.meta.name = display_name_of(decl);
-                dst.meta.ns = ns_path_of(decl);
-                dst.meta.parent = parent_record_name(decl);
-                dst.meta.kind = SymKind::Record;
+                dst.meta = type_callee_meta(decl, SymKind::Record);
                 dst.is_key = false;
                 return true; // 项目前向声明：按名延迟
             }
-            return false; // 外部类型（std/系统）：不产 USES 边
+            return false; // 外部类型（std/系统）：不产边
         }
 
         inline void WalkerBase::uses_edges_of(

@@ -231,7 +231,7 @@ CREATE TABLE edges (
                  -- virtual_dispatch edges use 1.0 / 0.7 / 0.4 / 0.0;
                  -- callback_reg uses 0.7; indirect_calls uses 0.8 (exact) /
                  -- 0.7 (candidate); other deferred edges (e.g. type_alias)
-                 -- use 1.0 / 0.7 / 0.4
+                 -- use 1.0 / 0.7
     occurrences  INTEGER NOT NULL DEFAULT 1,   -- UPSERT ... occurrences =
                  -- occurrences + 1 (excluded) on conflict
 );
@@ -301,15 +301,21 @@ CREATE TABLE call_sites (                 -- every project call site
     arg_types       TEXT    NOT NULL DEFAULT '[]', -- JSON array of arrays (dynamic clues only)
     arg_vars        TEXT    NOT NULL DEFAULT '[]', -- per-arg local/parameter names
     arg_call_keys   TEXT    NOT NULL DEFAULT '[]', -- per-arg @fn|... return-slot descriptors
+    arg_targets     TEXT    NOT NULL DEFAULT '[]', -- per-arg function target keys (address-of / bare-name arguments)
     receiver_types  TEXT    NOT NULL DEFAULT '[]', -- static + dynamic keys
-    -- resolved is DISPATCH resolution (virtual only); callee_resolved is the
-    -- independent "the called symbol itself resolved" fact. Non-virtual and
+    receiver_static TEXT    NOT NULL DEFAULT '[]', -- declared static receiver type set, written by parse and judged at load
+    -- callee_resolved is the independent "the called symbol itself resolved"
+    -- fact; resolved is DISPATCH resolution (virtual only). Non-virtual and
     -- indirect sites therefore have callee_resolved=1/0 with resolved=0.
-    resolved        INTEGER NOT NULL DEFAULT 0,
     callee_resolved INTEGER NOT NULL DEFAULT 0,
+    resolved        INTEGER NOT NULL DEFAULT 0,
     confidence      INTEGER NOT NULL DEFAULT 3,
     candidates      TEXT    NOT NULL DEFAULT '[]', -- JSON [{target,confidence,reason}], capped at 64
     fallback_reason TEXT    NOT NULL DEFAULT '',
+    callee_usr      TEXT    NOT NULL DEFAULT '',  -- USR of an out-of-roots template instantiation callee (instance bridge)
+    callee_expr     TEXT    NOT NULL DEFAULT '',  -- callee expression name of an indirect call (variable / field)
+    callee_param    INTEGER NOT NULL DEFAULT -1,  -- formal parameter index when the callee expression is a parameter, else -1
+    callee_external INTEGER NOT NULL DEFAULT 0,   -- callee declared outside the project roots (fixed at collect time)
     -- indirect participates in the identity: a direct inner call and the
     -- outer indirect call through its result share one source position.
     UNIQUE(caller_id, file_id, line, col, callee_key, is_virtual, indirect)
@@ -319,6 +325,48 @@ CREATE INDEX call_sites_callee ON call_sites(callee_id);
 CREATE INDEX call_sites_method ON call_sites(method_id);
 CREATE INDEX call_sites_file   ON call_sites(file_id);
 CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
+
+-- call_sites.callee_external is a fact fixed at collect time from the
+-- location of the callee declaration: 1 when the declaring file lies outside
+-- the project roots, 0 when inside; indirect calls, operator calls and
+-- constructor calls are always 0. A platform callback API is recognized by
+-- "the callee name is in the platform list AND callee_external is 1", never
+-- by a specific header name. A function whose name is in the list but which
+-- is declared inside the project (a same-name function written by the
+-- project) is not a platform API: its call site resolves to the in-library
+-- symbol as usual, its callback edges come from behavior induction and carry
+-- no platform bit.
+--
+-- At propagation load time a call site's callee name resolves in two tiers:
+-- a full match on name, parent, namespace and signature (confidence 1.0), or
+-- the same name and parent with a namespace-tail match (confidence 0.7).
+-- When neither tier matches the callee is unresolved, and a library symbol
+-- that merely happens to be the only one with that bare name is not taken:
+-- the call site keeps no callee, links no callee symbol, enters no behavior
+-- induction and has no virtual-dispatch edge.
+--
+-- A call site whose callee name is in the platform list but is declared
+-- inside the project accepts the exact tier only (by key, or a full match on
+-- name, parent, namespace and signature). The second tier ignores the
+-- signature: a listed API that the project only forward-declares and that is
+-- defined nowhere in the library is absent from the symbol table, so neither
+-- the key lookup nor the exact tier finds it, and the second tier would take
+-- it for a same-name function with another signature in the same namespace,
+-- producing a wrong callback edge and a wrong handoff fact. Such a call site
+-- therefore stays unresolved when the exact tier misses: no callback edge and
+-- no handoff fact. A listed name defined in the library is handled as an
+-- in-project function.
+--
+-- When a header site lies outside the rewrite set, reparsing a translation
+-- unit that includes it emits the same site again: on the unique-key
+-- collision callee_external is updated to the value collected this time,
+-- while the other collect-time columns keep their first-written values (a
+-- changed include path in the compile command can move the declaration a
+-- call site sees). The resolution write-back of propagation and dispatch
+-- never touches this column. When several translation units collect
+-- different values for the same site, the later write replaces the earlier
+-- one: the stored value is the one given by the last translation unit in the
+-- batch to emit the site.
 
 -- virtual_dispatch edges (type_id = 7): one row per (caller, concrete
 -- target, site). Multiple reachable inferred targets produce multiple rows
@@ -354,12 +402,19 @@ CREATE INDEX call_sites_open   ON call_sites(resolved) WHERE resolved = 0;
 -- "_nearest_converged" suffix (all dynamic types resolved and their nearest
 -- overrides converge to one implementation: lifted to Medium 0.7).
 --
--- callback_reg edges (type_id = 8): one row per (registrar function,
--- callback target, registration site), confidence 0.7. A registrar is not
--- a caller: these edges never enter callers/callees/impact/trace/changes;
--- context renders them as their own callback_reg group (text labels
--- "registered by"/"registers"; JSON callbackRegistration: true), and the
--- callers zero-caller hint names the registrars.
+-- callback_reg edges (type_id = 8): one row per (caller function,
+-- callback target, site), confidence 0.7. attrs bits 0-3 carry source
+-- bits (0x01 platform API list, 0x02 behavior: parameter called in the
+-- function body, 0x04 behavior: parameter stored, 0x08 behavior:
+-- parameter forwarded); multiple sources on one row are ORed. The source
+-- function (registrar or handoff site) is not a caller in the calls
+-- sense: these edges never enter callers/callees/impact/trace/changes;
+-- context renders them as their own callback_reg group (platform sources:
+-- text labels "registered by" / "registers"; behavior-only sources:
+-- "handed off by" / "hands off"; JSON callbackRegistration: true plus
+-- callbackSources and callbackEvidence when stored/forwarded entries
+-- contribute), and the callers zero-caller hint names the
+-- registrars/handoff sites.
 --
 -- indirect_calls edges (type_id = 9): one row per (caller function,
 -- resolved target, site). attrs bits 0x30 carry the resolution tier:
@@ -560,7 +615,11 @@ CREATE INDEX symbol_contributions_entry ON symbol_contributions(
 -- target_not_indexed, macro_or_unrecognized), and whether the site originated
 -- from a dependent call inside a template body (is_dependent). Does not link to
 -- a target symbol and does not vote in symbol_contributions. Purged and
--- rewritten per site_file_id with the rewrite set, and synchronized with the
+-- rewritten per site_file_id with the rewrite set; a file outside the rewrite
+-- set whose observers are all in the batch is purged and rewritten the same
+-- way (a changed compile command changes what the same header yields, and
+-- this table carries no occurrence count), while a file with observers
+-- outside the batch keeps its rows. Synchronized with the
 -- template side tables: sites with instantiation evidence are omitted,
 -- incremental transitions between evidenced and unevidenced delete or restore
 -- the row, and for is_dependent = 1 rows the reason is target_not_indexed when
@@ -632,7 +691,8 @@ CREATE TABLE template_seen_instances (
 CREATE INDEX template_seen_instances_src ON template_seen_instances(src_id);
 -- template_inst_calls: call sites where a caller uses a project template
 -- instantiation. Read by the callers instantiation annotation and by
--- per-instantiation filtering.
+-- per-instantiation filtering; the dispatch commit stage reads the whole
+-- table to build its per-call-site instantiation map.
 CREATE TABLE template_inst_calls (
     entry_id     INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
         ON DELETE CASCADE,
@@ -646,6 +706,82 @@ CREATE TABLE template_inst_calls (
     PRIMARY KEY (entry_id, caller_id, callee_id, site_file_id, site_line, site_col, inst_usr)
 ) WITHOUT ROWID;
 CREATE INDEX template_inst_calls_callee ON template_inst_calls(callee_id);
+
+-- ------------------------------------------ callback parameter evidence ----
+-- Callback parameter behavior evidence (schema v22): raw per-site rows saying
+-- that parameter N of function F was stored or forwarded. entry_id carries
+-- entry ownership and replacement identity (main file plus command digest via
+-- contrib_entries); when the same header function is seen by several readers,
+-- each entry records its own rows, and re-reading or retiring an entry replaces
+-- or removes only that entry's rows. owner_id points at the function symbol
+-- (symbol death cascades); inst_usr is the producing function instantiation
+-- USR (the same source as template_inst_calls.inst_usr), and the empty string
+-- marks a non-template function or template pattern body (the parent node
+-- shared by every instantiation of the function); file_id is the evidence
+-- site's file (usually the header defining the function), cleared by file on
+-- header rewrite. mode is a closed enum: 1 means the parameter is stored
+-- (written to a field, constructor initializer list, container, global slot,
+-- struct member, aggregate or lambda capture), 2 means it is forwarded (passed
+-- as a call argument). When the forwarding target resolves, related_key is the
+-- target function unique key, related_param is the target formal parameter
+-- index (0-based), and related_inst_usr is the target template instantiation
+-- USR when the target is a template instantiation; for a plain function or an
+-- explicit specialization, related_key and related_param are kept and
+-- related_inst_usr is the empty string; for an out-of-roots or unresolved
+-- target, related_key is the empty string, related_param is -1 and
+-- related_inst_usr is the empty string.
+CREATE TABLE callback_param_evidence (
+    entry_id          INTEGER NOT NULL REFERENCES contrib_entries(entry_id)
+        ON DELETE CASCADE,
+    owner_id          INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    inst_usr          TEXT    NOT NULL DEFAULT '',
+    param_index       INTEGER NOT NULL,
+    mode              INTEGER NOT NULL,
+    file_id           INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    line              INTEGER NOT NULL,
+    col               INTEGER NOT NULL,
+    related_key       TEXT    NOT NULL DEFAULT '',
+    related_param     INTEGER NOT NULL DEFAULT -1,
+    related_inst_usr  TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (entry_id, owner_id, inst_usr, param_index, mode, file_id,
+                 line, col, related_key, related_param, related_inst_usr)
+) WITHOUT ROWID;
+
+-- ------------------------------------------- callback handoff sites ----
+-- Callback handoff facts (schema v22, site granularity and subject
+-- granularity): a row reads "caller src_id, at the call site (site_file_id,
+-- site_line, site_col), handed target dst_id to parameter param_index of
+-- callee_id, justified by the source_bits of subject inst_usr". inst_usr is
+-- the same fact subject as in callback_param_evidence: the empty string is the
+-- callee's generic subject (a non-template function or a template pattern
+-- body), a non-empty value is one instantiation; source_bits are the source
+-- bits actually in effect for that subject at that call site (OR of 0x02
+-- called, 0x04 stored, 0x08 forwarded). The first four primary key columns
+-- (src_id, dst_id, site_file_id, site_line) are the natural key of a
+-- callback_reg edge: edge identity stops at the line, facts finer than a line
+-- live here, and a behavior-sourced callback_reg edge is this table grouped
+-- by those four columns with the source bits ORed — the line-granularity
+-- projection. Both are cleared and rewritten in the same dispatch commit;
+-- when a site file is rewritten, purge_file clears this table's rows of that
+-- site file together with that file's callback_reg edges, so they live and
+-- die together. src, dst and callee reference symbols with cascade,
+-- the site file references files with cascade, exactly like the edges table;
+-- no auto-increment edge id is referenced. Platform-list edges write no fact
+-- rows (their facts already are the callee name, the outside-roots flag and
+-- the argument targets in call_sites).
+CREATE TABLE callback_handoff_sites (
+    src_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    dst_id        INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    site_file_id  INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    site_line     INTEGER NOT NULL,
+    site_col      INTEGER NOT NULL,
+    callee_id     INTEGER NOT NULL REFERENCES symbols(sym_id) ON DELETE CASCADE,
+    param_index   INTEGER NOT NULL,
+    inst_usr      TEXT    NOT NULL DEFAULT '',
+    source_bits   INTEGER NOT NULL,
+    PRIMARY KEY (src_id, dst_id, site_file_id, site_line, site_col,
+                 callee_id, param_index, inst_usr)
+) WITHOUT ROWID;
 ```
 
 ## 3. Bitfield dictionaries (documented contract, not tables)
@@ -685,16 +821,94 @@ resolution tier — `0x10` unique target (confidence 0.8), `0x20` one of a
 bounded multi-target set (confidence 0.7); queries judge the tier by these
 bits, never by the numeric confidence. For `virtual_dispatch`: bits 0-2
 carry dispatch kind, bit 3 (`0x08`) inferred evidence, bit 4 (`0x10`)
-family-level fallback. `callback_reg` uses no attrs bits (confidence 0.7
-is the contract weight).
+family-level fallback. For `callback_reg`: bits 0-3 (mask `0x0F`) hold
+source bits — `0x01` platform system API list (the callee name is in the
+list and the callee is declared outside the project roots, i.e.
+`call_sites.callee_external` is 1; a same-name function declared inside the
+project is not a platform API: its call site resolves to the in-library
+symbol as usual and its callback edges come from behavior induction),
+`0x02` behavior: parameter
+called in the function body, `0x04` behavior: parameter stored, `0x08`
+behavior: parameter forwarded; multiple sources on the same row are ORed.
+The dispatch commit stage merges the called facts in
+`call_sites.callee_param` with the stored and forwarded evidence in
+`callback_param_evidence` by fact subject (function symbol, instantiation
+USR): the empty instantiation is a non-template function or template pattern
+body and serves as the parent node of every instantiation of the function.
+There is exactly one enumeration rule for fact subjects: the generic subject
+is one node and every instantiation USR is another node; the nodes of a call
+site are the generic subject plus every instantiation it actually calls
+according to `template_inst_calls`, and the nodes of a fact subject are the
+generic subject plus itself. Reading a subject's effective source bits per
+formal parameter position ORs the bits of its nodes, so an instantiation's
+bits are the generic bits OR its own bits. It
+computes a reverse closure over forwarding relations by target subject
+(target function symbol, related_inst_usr): when the target formal parameter
+is a callback parameter under this read rule, the forwarding source
+node gains the forwarded source bit (an empty-instantiation source writes to
+the parent node, a non-empty source only to that instantiation node). For
+edge emission each call site takes its nodes, resolves the argument target
+per formal parameter position (direct target key, argument slot anchor, or
+return slot), and writes one `callback_handoff_sites` fact row for every
+(node, parameter position, target) whose bits are non-zero; the
+behavior-sourced edge is exactly those facts grouped by (source, target,
+file, line) with the source bits ORed. The fact table is cleared before the
+facts are written and the callback edges are cleared before they are written,
+all in the same pass, so edges and facts cannot disagree. An explicit
+callable parameter forwarded to an unresolved target
+counts as a callback parameter; a template-dependent parameter forwarded to
+an unresolved target produces no evidence. Platform-list edges record only
+the edge — their facts already are the callee name, the outside-roots flag
+and the argument targets in
+`call_sites`, which the natural key maps back to. Edge type 8 is cleared as a
+whole
+and re-emitted on every dispatch commit, so its `occurrences` stays 1 and
+never grows across re-indexing.
+
+Evidence contributing entries for a callback edge are not stored on the
+edge: at query time the edge's natural key (source, target, site file, site
+line) reads `callback_handoff_sites`, joined with `callback_param_evidence`
+on `owner_id = callee_id`, `param_index` and `inst_usr` (fact subject to fact
+subject), and `entry_id` is joined to `contrib_entries` for the entry main
+file and command digest. After fetching, only evidence rows whose mode's
+source bit (`callback_source_bit_of_mode`) is contained in the ORed source
+bits of that subject's fact rows are kept — generic evidence is brought out
+only by generic fact rows and instance evidence only by fact rows of the same
+instance — filtered by the bits actually in effect for this call site and
+this subject rather than by the whole edge's attributes. Evidence for the
+called bit still stays out of provenance (its facts are
+`call_sites.callee_param`). Viewing a
+single main file or entry is done by filtering on those two fields in the
+query layer; storage keeps the union of all live entries instead of silently
+picking one.
 
 Merge rule for attribute bits when the same site row is observed more than
-once (`cg::db::merge_edge_attrs`): only call edges OR the direct-call
-provenance bit (`0x08`) and the template-evidence provenance bit (`0x10`)
-into the stored value; every other bit of a call edge and every other edge
-type stays first-writer-wins. The in-batch site ledger, the edge-row
-conflict update and the targeted edge insert all apply the same rule, so
-building with waves off and with waves on yields the same row.
+once (`cg::db::merge_edge_attrs`): callback registration edges OR the source
+bits (`0x01`-`0x08`, mask `0x0F`) into the stored value; call edges OR the
+direct-call provenance bit (`0x08`) and the template-evidence provenance
+bit (`0x10`) into the stored value, while every other bit of a call edge
+and every other edge type stays first-writer-wins. The in-batch site
+ledger, the edge-row conflict update and the targeted edge insert all apply
+the same rule, so building with waves off and with waves on yields the same
+row.
+
+`callback_param_evidence.mode` is a closed enum: `1` means the parameter is
+stored and `2` means it is forwarded. When the forwarding target resolves,
+`related_key` and `related_param` hold the target function unique key and
+target formal parameter index (0-based), and `related_inst_usr` additionally
+holds the target template instantiation USR when the target is a template
+instantiation; for a plain function or an explicit specialization,
+`related_inst_usr` is the empty string; for an out-of-roots or unresolved
+target, `related_key` is the empty string, `related_param` is `-1` and
+`related_inst_usr` is the empty string.
+Observations of the same site with different instantiations or targets each
+keep their own row; the primary key includes the source instantiation and the
+forwarding target triple, so sites are neither withdrawn nor conflicting
+targets dropped. The table is kept separate from the "parameter called" fact
+in `call_sites.callee_param`: the latter stays in the call-site table without
+an instantiation column (recorded under the generic empty-instantiation
+subject), and any unified callback-parameter query reads both rather than
+copying called sites into this table.
 
 Virtual call sites produced from template instantiations in `call_sites`:
 when one template call site is instantiated with several argument types into
@@ -953,14 +1167,13 @@ coverage is COMPLETE: the backward expansion reaches every observer of
 everything it seeds, so every file in the rewrite set has all its observers
 in the batch (or is brand new). Unreached files keep their rows untouched;
 their content and observer set are unchanged, so the stored rows already
-equal what a full re-index would write. A second wave re-parses TUs whose
-edges referenced symbols being purged (dangling-edge re-resolution: sites in
-otherwise clean files are rewritten exactly as a full re-index re-resolves
-them; purged symbols are retired from the resolver so nothing new lands on
-a row that dies this run) and pulls in observer-set changes from include
-edits, new TUs, and dropped TUs. Failed and disk-missing mains seed their
-forward include closure exactly like dropped entries: everything they used
-to observe loses their occurrence bump, so the remaining observers re-parse
+equal what a full re-index would write. A second pass pulls in observer-set
+changes from include edits, new TUs, and dropped TUs; it does not re-parse
+TUs whose edges referenced symbols being purged (sites in otherwise clean
+files wait for the translation unit observing them to be reparsed next).
+Failed and disk-missing mains seed their forward include closure exactly
+like dropped entries: everything they used to observe loses their
+occurrence bump, so the remaining observers re-parse
 and the counters stop counting the dead TU. The same observer-exit seeding
 covers a PARSE-MULTIPLICITY change of a main: occurrence counters count one
 bump per (main, command digest) parse, so when a main's live entry count
@@ -985,18 +1198,42 @@ a fresh full run would hash. The resolver retires every pre-run symbol of
 rewrite-covered files (phase A revives whatever it re-upserts), so no edge
 ever resolves onto a row the same transaction deletes.
 
-Purge-lifted ambiguity: purging a symbol whose bare name had several
-tier-3 candidates and is left with exactly one (or with a sole primary
-template) can make previously AMBIGUOUS-DROPPED call sites resolvable —
-and a dropped site leaves no row a dangling-edge wave could follow, so the
-sites may sit in any clean file. The purge set this probe sees is the FULL
-coverage purge: stale keys of rewrite-covered files (headers included — a
-dead class removed from a header defines the F3 class just as a main does)
-plus erased/failed/missing files and parent-cascade children. When it lifts
-a name this way
-the run escalates to full re-parse coverage (every tracked file joins the
-rewrite set, exactly the seeding `--full` uses), the only state whose
-re-resolution equals a full re-index's.
+Deferred-edge resolution: a call edge links its symbol by exact match
+only (name, parent record, namespace, signature hash and `const`
+qualification all equal) and never guesses by name. The targets of
+`type_alias` and `uses` edges take their identity from the declaration:
+when the target's definition is visible the edge carries the target's
+exact key directly (a type alias may point at a record, an enum or
+another alias), and only a project-internal forward declaration enters
+the name-based resolution here with name metadata. That name-based
+resolution applies to the deferred edges `overrides`, `type_alias` and
+`uses` in two tiers: a full match on name, parent, namespace and
+signature (confidence 1.0), or the same name and parent with a
+namespace-tail match (confidence 0.7). When neither tier matches the
+edge is unresolved, and a library symbol that merely happens to be the
+only one with that bare name is not taken. A candidate must have the
+kind the target metadata took from the declaration (record or enum for
+`type_alias`, always record for `uses`). When a candidate is defined in
+a file outside the emitting translation unit, it is skipped if another
+file holds another definition with the same identity, and that check
+also looks only at candidates of that kind: in the C idiom of a
+same-name opaque handle (`typedef struct lua_State lua_State;`) the
+alias and the record differ only in kind, so the alias never becomes the
+target of its own `type_alias` edge. A repeated declaration whose target
+is the alias itself emits no edge and counts no drop. Reducing the
+same-name candidates of a bare name from several to one by purging is
+not what makes any edge resolve.
+When a type alias reaches no declaration (built-in types, function
+types, template parameters) or the declaration lies outside the project
+roots, no `type_alias` edge is emitted; the extraction stage counts one
+drop for a target outside the project, which does not enter
+`unresolved edges dropped`; these drops are summed over the translation
+units parsed in this run and reported in the index summary line
+`edges dropped, target outside project: N`. A member alias or member enum
+instantiated from a class template (a member of a class template
+instance) emits no edge either — only the member written in the template
+is in the library — and counts no drop, since the target lies inside the
+project.
 
 Path identity: extracted paths are re-spelled to each segment's on-disk
 case and then the run's root prefix is restored (case-drift rule 6 above:
@@ -1014,10 +1251,15 @@ a fresh full run of that tree never hashed the file, and the bytes behind
 the old hash no longer exist.
 
 Known boundary (documented): edges from clean files that could NEWLY resolve
-against symbols ADDED this run are not retried — unresolved callees are not
-stored, so there is nothing to retry against; the equivalence suite's
-add-file case therefore adds an independent TU. (The REMOVAL direction —
-a purge lifting an ambiguity — is covered by the escalation above.)
+against symbols ADDED this run are not retried — a call site whose target
+is not recognized stores only its callee expression text and reason in
+`unresolved_calls`, with no target metadata to re-resolve against, and
+waits for the translation unit observing it to be reparsed next; the
+equivalence suite's add-file case therefore adds an independent TU. The
+REMOVAL direction is the same boundary: even when a purge leaves deferred
+edges in a clean file resolvable again, they too are re-emitted only when
+a translation unit observing that file is reparsed next; this run makes
+no attempt to redo them.
 
 ## 8. Query support shapes
 

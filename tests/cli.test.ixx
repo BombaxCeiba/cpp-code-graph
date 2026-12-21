@@ -6405,6 +6405,32 @@ namespace
         return json_member(object, key).has_value();
     }
 
+    /** @brief JSON 对象某成员是否为期望顺序的字符串数组。 */
+    [[nodiscard]]
+    auto json_string_array_equals(
+        JsonView                                object,
+        std::string_view                        key,
+        std::initializer_list<std::string_view> want) -> bool
+    {
+        const JsonView value = json_member(object, key);
+        if (!value.has_value() || !value->is_array()
+            || value->size() != want.size())
+        {
+            return false;
+        }
+        std::size_t i = 0;
+        for (const std::string_view expected : want)
+        {
+            const JsonView item = value->at(i++);
+            if (!item.has_value() || !item->is_string()
+                || *item->as_string() != expected)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** @brief 在 JSON 数组里按 qualified_name 找条目。 */
     [[nodiscard]]
     auto json_find_named(JsonView array, std::string_view name) -> JsonView
@@ -6443,6 +6469,8 @@ namespace
         db::SymId   pure_dst = 0;
         db::SymId   cb_reg = 0;
         db::SymId   cb_target = 0;
+        db::SymId   cb_called_reg = 0;
+        db::SymId   cb_called_target = 0;
         std::string cb_target_key;
     };
 
@@ -6467,7 +6495,7 @@ namespace
     }
 
     /** @brief 写入合成语料的一条边。 */
-    void put_cli_edge(
+    auto put_cli_edge(
         db::GraphStore&  store,
         const db::FileId file,
         db::SymId        from,
@@ -6475,9 +6503,9 @@ namespace
         db::EdgeType     type,
         int              line,
         std::uint32_t    attrs = 0,
-        double           confidence = 1.0)
+        double           confidence = 1.0) -> db::EdgeId
     {
-        store.upsert_edge(
+        return store.upsert_edge(
             {.src = from,
              .dst = to,
              .type = type,
@@ -6526,6 +6554,18 @@ namespace
             put_cli_fn_symbol(store, seed.file, seed.stem, "cb_reg", 120);
         seed.cb_target =
             put_cli_fn_symbol(store, seed.file, seed.stem, "cb_target", 130);
+        seed.cb_called_reg = put_cli_fn_symbol(
+            store,
+            seed.file,
+            seed.stem,
+            "cb_called_reg",
+            121);
+        seed.cb_called_target = put_cli_fn_symbol(
+            store,
+            seed.file,
+            seed.stem,
+            "cb_called_target",
+            131);
         (void)
             put_cli_fn_symbol(store, seed.file, seed.stem, "plain_target", 140);
         put_cli_edge(
@@ -6601,7 +6641,16 @@ namespace
             seed.cb_target,
             db::EdgeType::CallbackReg,
             101,
-            0,
+            db::edge_attrs::callback_source_platform,
+            0.7);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.cb_called_reg,
+            seed.cb_called_target,
+            db::EdgeType::CallbackReg,
+            111,
+            db::edge_attrs::callback_source_called,
             0.7);
         seed.cb_target_key =
             cg::db::get_symbol(store, seed.cb_target)->unique_key;
@@ -7990,6 +8039,10 @@ namespace
                 && json_string_equals(regs->at(0), "qualified_name", "cb_reg")
                 && json_int_equals(regs->at(0), "line", 101)
                 && json_has_member(regs->at(0), "confidence")
+                && json_string_array_equals(
+                    regs->at(0),
+                    "callbackSources",
+                    {"platform"})
                 && taken.has_value() && taken->size() == 1
                 && json_int_equals(taken->at(0), "line", 55),
             "zero callers JSON carries callback registrars and evidence");
@@ -8055,6 +8108,10 @@ namespace
             ctx_json.rc == 0 && in_cb.has_value() && in_cb->size() == 1
                 && json_int_equals(in_cb->at(0), "uid", seed.cb_reg)
                 && json_bool_equals(in_cb->at(0), "callbackRegistration", true)
+                && json_string_array_equals(
+                    in_cb->at(0),
+                    "callbackSources",
+                    {"platform"})
                 && json_int_equals(in_cb->at(0), "line", 101)
                 && json_string_equals(in_cb->at(0), "dispatchStatus", "none")
                 && !json_has_member(in_cb->at(0), "dispatchSource")
@@ -8074,11 +8131,538 @@ namespace
                 && ctx_reg.out.find("cb_target") != std::string::npos
                 && ctx_reg.out.find("callback_reg") == std::string::npos,
             "context outgoing callback registration reads as registers");
+
+        const CapturedCli handoff = capture_cli(
+            scratch.base,
+            "handoff",
+            {"callers", "cb_called_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            handoff.rc == 1
+                && handoff.out.find(
+                       "callback handoff: handed over as a callback by "
+                       "cb_called_reg")
+                       != std::string::npos
+                && handoff.out.find("registered as a callback")
+                       == std::string::npos,
+            "behavior-only zero callers hint uses the neutral handoff wording");
+
+        const CapturedCli handoff_j = capture_cli(
+            scratch.base,
+            "handoff_j",
+            {"callers",
+             "cb_called_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document handoff_jd = json::Document::parse(handoff_j.out);
+        const JsonView hregs = handoff_jd.root().get("callbackRegistrars");
+        cg::test::check(
+            r,
+            handoff_j.rc == 1 && hregs.has_value() && hregs->size() == 1
+                && json_int_equals(hregs->at(0), "uid", seed.cb_called_reg)
+                && json_string_equals(
+                    hregs->at(0),
+                    "qualified_name",
+                    "cb_called_reg")
+                && json_string_array_equals(
+                    hregs->at(0),
+                    "callbackSources",
+                    {"called"}),
+            "behavior-only zero callers JSON carries the called source name");
+
+        const CapturedCli ctx_handoff = capture_cli(
+            scratch.base,
+            "ctx_handoff",
+            {"context", "cb_called_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_handoff.rc == 0
+                && ctx_handoff.out.find("\n  handed off by")
+                       != std::string::npos
+                && ctx_handoff.out.find("cb_called_reg") != std::string::npos
+                && ctx_handoff.out.find("registered by") == std::string::npos
+                && ctx_handoff.out.find("callback_reg") == std::string::npos,
+            "context incoming behavior callback edge uses the neutral label");
+
+        const CapturedCli ctx_handoff_j = capture_cli(
+            scratch.base,
+            "ctx_handoff_j",
+            {"context",
+             "cb_called_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ctx_handoff_jd =
+            json::Document::parse(ctx_handoff_j.out);
+        const JsonView ctx_handoff_in =
+            json_member(ctx_handoff_jd.root().get("incoming"), "callback_reg");
+        cg::test::check(
+            r,
+            ctx_handoff_j.rc == 0 && ctx_handoff_in.has_value()
+                && ctx_handoff_in->size() == 1
+                && json_int_equals(
+                    ctx_handoff_in->at(0),
+                    "uid",
+                    seed.cb_called_reg)
+                && json_bool_equals(
+                    ctx_handoff_in->at(0),
+                    "callbackRegistration",
+                    true)
+                && json_string_array_equals(
+                    ctx_handoff_in->at(0),
+                    "callbackSources",
+                    {"called"})
+                && json_int_equals(ctx_handoff_in->at(0), "line", 111),
+            "context JSON exposes behavior source names");
+
+        const CapturedCli ctx_handoff_reg = capture_cli(
+            scratch.base,
+            "ctx_handoff_reg",
+            {"context", "cb_called_reg", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_handoff_reg.rc == 0
+                && ctx_handoff_reg.out.find("\n  hands off")
+                       != std::string::npos
+                && ctx_handoff_reg.out.find("cb_called_target")
+                       != std::string::npos
+                && ctx_handoff_reg.out.find("callback_reg")
+                       == std::string::npos,
+            "context outgoing behavior callback edge uses the neutral label");
     }
 
     const cg::test::Registrar reg_zero_callers_callback{
         "cli.commands.zero_callers_callback_hint",
         &zero_callers_callback_hint_cli};
+
+    /** @brief 回调证据溯源合成图：一条存储来源边及其交付事实、证据与条目。 */
+    struct CliCallbackProvenanceSeed
+    {
+        db::FileId file = 0;
+        db::SymId  supplier = 0;
+        db::SymId  receiver = 0;
+        db::SymId  target = 0;
+    };
+
+    [[nodiscard]]
+    auto seed_cli_callback_provenance(db::GraphStore& store)
+        -> CliCallbackProvenanceSeed
+    {
+        CliCallbackProvenanceSeed seed;
+        const std::string stem = "e:/synthetic/cli_callback_provenance.cpp";
+        seed.file = store.upsert_file(stem);
+        seed.supplier =
+            put_cli_fn_symbol(store, seed.file, stem, "prov_supplier", 1);
+        seed.receiver =
+            put_cli_fn_symbol(store, seed.file, stem, "prov_receiver", 5);
+        seed.target =
+            put_cli_fn_symbol(store, seed.file, stem, "prov_target", 20);
+        db::CallbackParamEvidenceWrite row;
+        row.owner_id = seed.receiver;
+        row.param_index = 0;
+        row.mode = db::callback_param_mode_stored;
+        row.file_id = seed.file;
+        row.line = 5;
+        row.col = 1;
+        const std::vector<db::CallbackParamEvidenceWrite> rows = {row};
+        store.replace_callback_param_evidence_of_entry(
+            seed.file,
+            "prov-digest",
+            rows);
+        put_cli_edge(
+            store,
+            seed.file,
+            seed.supplier,
+            seed.target,
+            db::EdgeType::CallbackReg,
+            30,
+            db::edge_attrs::callback_source_stored,
+            0.7);
+        // 交付事实按边的自然键落一行：通用主体把目标交给接收方第 0
+        // 位，存储来源。
+        const std::vector<db::CallbackHandoffWrite> facts = {
+            {.src_id = seed.supplier,
+             .dst_id = seed.target,
+             .site_file_id = seed.file,
+             .site_line = 30,
+             .site_col = 1,
+             .callee_id = seed.receiver,
+             .param_index = 0,
+             .inst_usr = {},
+             .source_bits = db::edge_attrs::callback_source_stored}};
+        store.replace_callback_handoff_sites(facts);
+        return seed;
+    }
+
+    /**
+     * @brief 存储来源回调边的中性文案、来源数组与证据贡献条目 JSON。
+     */
+    void callback_closure_provenance_cli(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{fs::absolute(
+            fs::temp_directory_path() / "ccg-cli-callback-provenance")};
+        const fs::path       db_file = cli_query_db_path(scratch.base / "db");
+        CliCallbackProvenanceSeed seed;
+        {
+            db::GraphStore store{db_file.string()};
+            seed = seed_cli_callback_provenance(store);
+        }
+        const std::string out_dir = (scratch.base / "db").string();
+
+        const CapturedCli zero = capture_cli(
+            scratch.base,
+            "zero",
+            {"callers", "prov_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            zero.rc == 1
+                && zero.out.find(
+                       "callback handoff: handed over as a callback by "
+                       "prov_supplier")
+                       != std::string::npos
+                && zero.out.find("cli_callback_provenance.cpp:30")
+                       != std::string::npos
+                && zero.out.find("registered as a callback")
+                       == std::string::npos,
+            "stored-source zero callers hint uses the neutral handoff "
+            "wording");
+
+        const CapturedCli zero_j = capture_cli(
+            scratch.base,
+            "zero_j",
+            {"callers",
+             "prov_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document zd = json::Document::parse(zero_j.out);
+        const JsonView       regs = zd.root().get("callbackRegistrars");
+        const JsonView zero_ev = regs.has_value() && regs->size() == 1
+                                     ? regs->at(0)->get("callbackEvidence")
+                                     : JsonView{};
+        cg::test::check(
+            r,
+            zero_j.rc == 1 && regs.has_value() && regs->size() == 1
+                && json_int_equals(regs->at(0), "uid", seed.supplier)
+                && json_string_array_equals(
+                    regs->at(0),
+                    "callbackSources",
+                    {"stored"})
+                && zero_ev.has_value() && zero_ev->size() == 1
+                && json_int_equals(zero_ev->at(0), "uid", seed.receiver)
+                && json_string_equals(
+                    zero_ev->at(0),
+                    "qualified_name",
+                    "prov_receiver")
+                && json_int_equals(zero_ev->at(0), "paramIndex", 0)
+                && json_string_equals(zero_ev->at(0), "mode", "stored")
+                && json_int_equals(zero_ev->at(0), "line", 5)
+                && json_int_equals(zero_ev->at(0), "col", 1)
+                && json_string_equals(
+                    zero_ev->at(0),
+                    "entryFile",
+                    "e:/synthetic/cli_callback_provenance.cpp")
+                && json_string_equals(
+                    zero_ev->at(0),
+                    "entryDigest",
+                    "prov-digest")
+                && zero_ev->at(0)->get("entryId").has_value()
+                && !json_has_member(zero_ev->at(0), "instUsr")
+                && !json_has_member(zero_ev->at(0), "relatedInstUsr"),
+            "zero callers JSON exposes stored source and contributing entry "
+            "provenance");
+
+        const CapturedCli ctx_text = capture_cli(
+            scratch.base,
+            "ctx_text",
+            {"context", "prov_target", "-o", out_dir, "--config", "main"});
+        cg::test::check(
+            r,
+            ctx_text.rc == 0
+                && ctx_text.out.find("\n  handed off by") != std::string::npos
+                && ctx_text.out.find("prov_supplier") != std::string::npos
+                && ctx_text.out.find("registered by") == std::string::npos,
+            "context text uses the neutral label for stored callback edges");
+
+        const CapturedCli ctx_json = capture_cli(
+            scratch.base,
+            "ctx_json",
+            {"context",
+             "prov_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ctxd = json::Document::parse(ctx_json.out);
+        const JsonView       in_cb =
+            json_member(ctxd.root().get("incoming"), "callback_reg");
+        const JsonView ctx_ev = in_cb.has_value() && in_cb->size() == 1
+                                    ? in_cb->at(0)->get("callbackEvidence")
+                                    : JsonView{};
+        cg::test::check(
+            r,
+            ctx_json.rc == 0 && in_cb.has_value() && in_cb->size() == 1
+                && json_bool_equals(in_cb->at(0), "callbackRegistration", true)
+                && json_string_array_equals(
+                    in_cb->at(0),
+                    "callbackSources",
+                    {"stored"})
+                && ctx_ev.has_value() && ctx_ev->size() == 1
+                && json_string_equals(ctx_ev->at(0), "mode", "stored")
+                && json_string_equals(
+                    ctx_ev->at(0),
+                    "entryDigest",
+                    "prov-digest")
+                && json_string_equals(
+                    ctx_ev->at(0),
+                    "entryFile",
+                    "e:/synthetic/cli_callback_provenance.cpp")
+                && !json_has_member(ctx_ev->at(0), "instUsr")
+                && !json_has_member(ctx_ev->at(0), "relatedInstUsr"),
+            "context JSON carries source names and contributing entry "
+            "provenance for stored callback edges");
+    }
+
+    const cg::test::Registrar reg_callback_closure_provenance{
+        "cli.commands.callback_closure_provenance",
+        &callback_closure_provenance_cli};
+
+    /** @brief 回调证据按事实主体归属：同一被调函数的多个实例证据只由同实例的
+     *         交付事实带出。 */
+    struct CliCallbackInstanceSeed
+    {
+        db::FileId file = 0;
+        db::SymId  call_a = 0;
+        db::SymId  dispatch = 0;
+        db::SymId  target = 0;
+        db::EdgeId edge_a = 0;
+    };
+
+    /** @brief 写入按实例归属的回调证据、回调注册边与交付事实夹具。 */
+    [[nodiscard]]
+    auto seed_cli_callback_instance(db::GraphStore& store)
+        -> CliCallbackInstanceSeed
+    {
+        CliCallbackInstanceSeed seed;
+        const std::string       stem = "e:/synthetic/cli_callback_instance.cpp";
+        seed.file = store.upsert_file(stem);
+        seed.call_a = put_cli_fn_symbol(store, seed.file, stem, "call_a", 1);
+        // call_b 既没有回调边也没有交付事实，只作为 context 命令的查询对象，
+        // 编号用不上。
+        (void)put_cli_fn_symbol(store, seed.file, stem, "call_b", 2);
+        seed.dispatch =
+            put_cli_fn_symbol(store, seed.file, stem, "dispatch_overload", 5);
+        seed.target =
+            put_cli_fn_symbol(store, seed.file, stem, "cb_target", 20);
+        const std::string target_key =
+            db::get_symbol(store, seed.target)->unique_key;
+
+        const std::vector<db::CallbackParamEvidenceWrite> rows = {
+            {.owner_id = seed.dispatch,
+             .inst_usr = {},
+             .param_index = 1,
+             .mode = db::callback_param_mode_forwarded,
+             .file_id = seed.file,
+             .line = 5,
+             .col = 1,
+             .related_key = target_key,
+             .related_param = 0,
+             .related_inst_usr = {}},
+            {.owner_id = seed.dispatch,
+             .inst_usr = "inst_a",
+             .param_index = 1,
+             .mode = db::callback_param_mode_forwarded,
+             .file_id = seed.file,
+             .line = 5,
+             .col = 1,
+             .related_key = target_key,
+             .related_param = 0,
+             .related_inst_usr = "target_inst_a"},
+            {.owner_id = seed.dispatch,
+             .inst_usr = "inst_b",
+             .param_index = 1,
+             .mode = db::callback_param_mode_forwarded,
+             .file_id = seed.file,
+             .line = 5,
+             .col = 1,
+             .related_key = target_key,
+             .related_param = 0,
+             .related_inst_usr = "target_inst_b"}};
+        store.replace_callback_param_evidence_of_entry(
+            seed.file,
+            "ev-digest",
+            rows);
+        seed.edge_a = put_cli_edge(
+            store,
+            seed.file,
+            seed.call_a,
+            seed.target,
+            db::EdgeType::CallbackReg,
+            40,
+            db::edge_attrs::callback_source_forwarded,
+            0.7);
+        // 交付事实只落在第 40 行第 5 列这一个站点上：通用主体与 TagA 实例
+        // （inst_a）各一行，没有 TagB 实例的事实行。
+        const std::vector<db::CallbackHandoffWrite> facts = {
+            {.src_id = seed.call_a,
+             .dst_id = seed.target,
+             .site_file_id = seed.file,
+             .site_line = 40,
+             .site_col = 5,
+             .callee_id = seed.dispatch,
+             .param_index = 1,
+             .inst_usr = {},
+             .source_bits = db::edge_attrs::callback_source_forwarded},
+            {.src_id = seed.call_a,
+             .dst_id = seed.target,
+             .site_file_id = seed.file,
+             .site_line = 40,
+             .site_col = 5,
+             .callee_id = seed.dispatch,
+             .param_index = 1,
+             .inst_usr = "inst_a",
+             .source_bits = db::edge_attrs::callback_source_forwarded}};
+        store.replace_callback_handoff_sites(facts);
+        return seed;
+    }
+
+    /**
+     * @brief context 的 callbackEvidence 按事实主体归属。
+     *
+     * @internal TagA 调用点的交付事实带出通用证据与 TagA 实例证据，TagB 实例
+     *           证据不出现；call_b 没有行为边也没有事实行，不挂证据。
+     */
+    void callback_evidence_instance_filter_cli(R& r)
+    {
+        namespace fs = std::filesystem;
+        cg::test::ScratchDir scratch{fs::absolute(
+            fs::temp_directory_path() / "ccg-cli-callback-instance")};
+        const fs::path       db_file = cli_query_db_path(scratch.base / "db");
+        CliCallbackInstanceSeed seed;
+        {
+            db::GraphStore store{db_file.string()};
+            seed = seed_cli_callback_instance(store);
+        }
+        const std::string out_dir = (scratch.base / "db").string();
+
+        {
+            db::GraphStore store{db_file.string()};
+            const std::vector<db::CallbackParamEvidenceRow> rows_a =
+                store.callback_handoff_evidence(
+                    seed.call_a,
+                    seed.target,
+                    seed.file,
+                    40);
+            bool a_generic = false;
+            bool a_tag_a = false;
+            bool a_tag_b = false;
+            for (const db::CallbackParamEvidenceRow& row : rows_a)
+            {
+                a_generic = a_generic || row.inst_usr.empty();
+                a_tag_a = a_tag_a || row.inst_usr == "inst_a";
+                a_tag_b = a_tag_b || row.inst_usr == "inst_b";
+            }
+            cg::test::check(
+                r,
+                seed.edge_a != 0 && rows_a.size() == 2 && a_generic && a_tag_a
+                    && !a_tag_b,
+                "evidence query brings out the generic row and the instance "
+                "row of the call site's own instantiation only");
+        }
+
+        const CapturedCli ctx_json = capture_cli(
+            scratch.base,
+            "ctx_json",
+            {"context",
+             "cb_target",
+             "--json",
+             "-o",
+             out_dir,
+             "--config",
+             "main"});
+        const json::Document ctxd = json::Document::parse(ctx_json.out);
+        const JsonView       in_cb =
+            json_member(ctxd.root().get("incoming"), "callback_reg");
+        const JsonView evidence = in_cb.has_value() && in_cb->size() == 1
+                                      ? in_cb->at(0)->get("callbackEvidence")
+                                      : JsonView{};
+        bool           saw_generic = false;
+        bool           generic_fields_clean = true;
+        bool           saw_tag_a = false;
+        bool           saw_tag_b = false;
+        if (evidence.has_value())
+        {
+            for (std::size_t i = 0; i < evidence->size(); ++i)
+            {
+                const JsonView entry = evidence->at(i);
+                if (!json_has_member(entry, "instUsr"))
+                {
+                    saw_generic = true;
+                    generic_fields_clean =
+                        generic_fields_clean
+                        && !json_has_member(entry, "relatedInstUsr");
+                    continue;
+                }
+                if (json_string_equals(entry, "instUsr", "inst_a"))
+                {
+                    saw_tag_a = true;
+                    cg::test::check(
+                        r,
+                        json_string_equals(
+                            entry,
+                            "relatedInstUsr",
+                            "target_inst_a"),
+                        "instance evidence JSON carries relatedInstUsr only "
+                        "when the target instance is non-empty");
+                }
+                if (json_string_equals(entry, "instUsr", "inst_b"))
+                {
+                    saw_tag_b = true;
+                }
+            }
+        }
+        cg::test::check(
+            r,
+            ctx_json.rc == 0 && in_cb.has_value() && in_cb->size() == 1
+                && json_int_equals(in_cb->at(0), "uid", seed.call_a)
+                && json_string_array_equals(
+                    in_cb->at(0),
+                    "callbackSources",
+                    {"forwarded"})
+                && evidence.has_value() && evidence->size() == 2 && saw_generic
+                && generic_fields_clean && saw_tag_a && !saw_tag_b
+                && ctx_json.out.find("inst_b") == std::string::npos,
+            "context callbackEvidence keeps the generic row and the called "
+            "instance row only, omitting the other instantiation");
+
+        const CapturedCli ctx_b = capture_cli(
+            scratch.base,
+            "ctx_b",
+            {"context", "call_b", "--json", "-o", out_dir, "--config", "main"});
+        const json::Document ctx_b_doc = json::Document::parse(ctx_b.out);
+        cg::test::check(
+            r,
+            ctx_b.rc == 0
+                && !json_member(
+                        ctx_b_doc.root().get("outgoing"),
+                        "callback_reg")
+                        .has_value()
+                && ctx_b.out.find("callbackEvidence") == std::string::npos,
+            "context for the TagB call site has no callback edge or evidence");
+    }
+
+    const cg::test::Registrar reg_callback_evidence_instance_filter{
+        "cli.commands.callback_evidence_instance_filter",
+        &callback_evidence_instance_filter_cli};
 
 } // namespace
 

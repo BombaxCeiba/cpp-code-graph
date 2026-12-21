@@ -26,6 +26,7 @@ namespace
     namespace fs = std::filesystem;
 
     constexpr std::string_view fixture_dir = CCG_SAMPLE1_DIR;
+    constexpr std::string_view alias_fixture_dir = CCG_ALIAS_DIR;
 
     [[nodiscard]]
     auto root() -> std::string
@@ -302,7 +303,10 @@ namespace
             sum.fresh == 3 && sum.stale == 0 && sum.skipped == 0,
             "first run counts everything fresh");
         cg::test::check(r, sum.failed == 0, "no failed TUs");
-        cg::test::check(r, sum.unresolved == 0, "every project edge resolved");
+        // 没有解析不到的项目边：circle.hpp 里的 typedef Shape ShapeHandle
+        // 的目标按声明取身份——底层类型所指的声明是 shape::Shape 的定义，
+        // 直接带精确键连上，不再走按名解析。
+        cg::test::check(r, sum.unresolved == 0, "no unresolved project edge");
         cg::test::check(r, sum.symbols > 30, "symbol count sane");
         cg::test::check(
             r,
@@ -320,6 +324,8 @@ namespace
             r,
             sum.edges_by_type[static_cast<int>(db::EdgeType::Specializes)] == 1,
             "one specializes edge (Box<T*> -> Box)");
+        // 类型别名边一条：三个 TU 都包含 circle.hpp、都发射 ShapeHandle ->
+        // Shape，同一条站点行由唯一约束折叠成一行（与 extends 边同理）。
         cg::test::check(
             r,
             sum.edges_by_type[static_cast<int>(db::EdgeType::TypeAlias)] == 1,
@@ -519,7 +525,7 @@ namespace
         cg::test::check(
             r,
             third.unresolved == 0,
-            "forced run still resolves all");
+            "forced run resolves the typedef edge by declaration as before");
         const auto st3 = db::stats(store);
         cg::test::check(
             r,
@@ -809,6 +815,7 @@ namespace
         total.pch_fallbacks = 3;
         total.pch_fallback_ok = 2;
         total.pch_fallback_failed = 1;
+        total.external_dropped = 2;
         total.roots = {"e:/corpus"};
         total.mode = "incremental";
         total.covered_files = {"e:/corpus/bad.cpp", "e:/corpus/canvas.cpp"};
@@ -831,6 +838,7 @@ namespace
         round.dispatch_fallback_sites = 0;
         round.dispatch_stale_files = 946;
         round.unresolved = 33215;
+        round.external_dropped = 977;
         round.analysis_rounds = 0;
         round.elapsed_seconds = 212;
         round.pch_fallbacks = 2;
@@ -870,7 +878,7 @@ namespace
         cg::test::check(
             r,
             total.elapsed_seconds == 215 && total.unresolved == 33215
-                && total.analysis_rounds == 1,
+                && total.external_dropped == 979 && total.analysis_rounds == 1,
             "work counters add across rounds");
         cg::test::check(
             r,
@@ -3102,15 +3110,17 @@ namespace
         "graph.failure-recovery-keeps-emitted-symbols",
         &failure_recovery_keeps_emitted_symbols};
 
-    // 实测大库事故的真实触发形状：上一条回归的四轮翻转走的是
-    // "新摘要 -> 初始解析成功 -> 计划段统计正确"的路径，对修复 A 的对账
-    // 拦截分支零区分力。本用例按代码次序钉住事故链：failure_skip 计划
-    // （失败记录在手、世界未变）在计划段统计冻结成 all_failed_fids 之后，
-    // 被陈旧闭包提升（本例经"清除同名孪生之一提升裸名歧义"把全部存量
-    // 文件入种子集）重解析并成功——提交段必须以发射事实跳过对它的全败
-    // 清除，否则刚发射的符号与指向它们的类型线索同事务内被删，提交以
-    // 外键失败整轮回滚（或符号静默丢失）。同样关波/波式两臂各跑一遍。
-    void name_lift_parse_scope_closed_rounds(R& r, bool fb)
+    // 实测大库事故的回归形状：failure_skip 计划（失败记录在手、世界未
+    // 变）在计划段统计冻结成 all_failed_fids 之后，若被邻居文件的改写
+    // 拉进解析范围并重解析成功，提交段必须以发射事实跳过对它的全败清
+    // 除，否则刚发射的符号与指向它们的类型线索同事务内被删，提交以外
+    // 键失败整轮回滚（或符号静默丢失）。解析范围封死于包含闭包与配置
+    // 变更之后，邻居文件改写（本例摘掉同名孪生之一）拉不动它——本用例
+    // 按代码次序钉住这条事故链的两端：a 保持 failure_skip、符号保持清
+    // 除、失败行保留，提交不回滚，而真正的全败清除照常工作。上一条回
+    // 归的四轮翻转走的是"新摘要 -> 初始解析成功 -> 计划段统计正确"的
+    // 路径，对这里的对账拦截分支零区分力。同样关波/波式两臂各跑一遍。
+    void neighbor_rewrite_parse_scope_closed_rounds(R& r, bool fb)
     {
         namespace cc = cg::clang;
         const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
@@ -3124,7 +3134,8 @@ namespace
             std::chrono::steady_clock::now().time_since_epoch().count();
         const cg::test::ScratchDir scratch{
             fs::temp_directory_path()
-            / ("ccg-graph-stale-lift-" + arm + "-" + std::to_string(stamp))};
+            / ("ccg-graph-neighbor-rewrite-" + arm + "-"
+               + std::to_string(stamp))};
         const fs::path&   base = scratch.base;
         const std::string root = cg::util::norm_path(base.generic_string());
         // a.cpp：翻绿主角（函数 + 局部变量引用，供分析层产出指向函数
@@ -3138,9 +3149,9 @@ namespace
             "}\n"
             "int main() { return flip(1); }\n");
         // x.cpp / y.cpp：同名 internal-linkage 孪生。轮 3 重写 y.cpp 摘
-        // 掉其孪生 -> 名字 twin 从 2 候选变 1 -> purge_lifts_name_ambiguity
-        // 为真 -> 全部存量文件入陈旧闭包种子集 -> a 的 failure_skip 计划
-        // 被提升重解析。
+        // 掉其孪生（名字 twin 从 2 候选变 1）；解析范围封死于包含闭包
+        // 与配置变更，存量文件不进陈旧闭包种子集，a 的 failure_skip 计
+        // 划不得因此被拉进解析范围重解析。
         scratch.put(
             base / "x.cpp",
             "static int twin() { return 1; }\n"
@@ -3160,7 +3171,7 @@ namespace
         cg::test::check(
             r,
             commands.size() == 3,
-            arm_tag + "stale-lift fixture loads three commands");
+            arm_tag + "neighbor-rewrite fixture loads three commands");
         if (commands.size() != 3)
         {
             return;
@@ -3184,7 +3195,7 @@ namespace
         std::vector<cc::CompileCommand> failing =
             commands_with_tag(commands, 0, "-DA=2");
         failing[0].preordained_failure =
-            "parse-failed: stale-lift probe entry failure";
+            "parse-failed: neighbor-rewrite probe entry failure";
         const cg::graph::IndexSummary second =
             run_index_commands(store, opt, failing);
         cg::test::check(
@@ -3195,20 +3206,19 @@ namespace
             r,
             !flip_fn_in_graph(store, root, "a.cpp"),
             arm_tag + "the all-failed purge clears flip's symbols");
-        // 轮 3（层级正交化后的形态）：a 以与失败记录完全相同的摘要 A=2
-        // 再次出现、注入摘除（世界对 a 未变 -> failure_skip）；y.cpp 改
-        // 写摘掉其孪生（y 重解析 -> doomed 含 y::twin -> 名字 twin 歧义
-        // 提升 -> 分析层升级开关置位）。解析范围=包含闭包∪配置变更，
-        // 名字桶警报无权把 a 塞进解析范围——a 保持 failure_skip，其符
-        // 号保持清除、失败行保留，重试由摘要变化驱动。提交事务整体不
-        // 得因外键回滚。
+        // 轮 3：a 以与失败记录完全相同的摘要 A=2 再次出现、注入摘除
+        // （世界对 a 未变 -> failure_skip）；y.cpp 改写摘掉其孪生（y 重
+        // 解析 -> doomed 含 y::twin）。解析范围=包含闭包∪配置变更，
+        // 邻居文件的改写与清除无权把 a 塞进解析范围——a 保持
+        // failure_skip，其符号保持清除、失败行保留，重试由摘要变化驱
+        // 动。提交事务整体不得因外键回滚。
         scratch.put(base / "y.cpp", "int other() { return 3; }\n");
-        std::vector<cc::CompileCommand> lifted = failing;
-        lifted[0].preordained_failure.clear();
+        std::vector<cc::CompileCommand> retried = failing;
+        retried[0].preordained_failure.clear();
         bool committed = true;
         try
         {
-            (void)run_index_commands(store, opt, lifted);
+            (void)run_index_commands(store, opt, retried);
         }
         catch (const std::exception&)
         {
@@ -3218,14 +3228,14 @@ namespace
             r,
             committed,
             arm_tag
-                + "the post-lift commit survives without a foreign-key "
-                  "rollback");
+                + "the commit after the neighbor rewrite survives without "
+                  "a foreign-key rollback");
         cg::test::check(
             r,
             !flip_fn_in_graph(store, root, "a.cpp"),
             arm_tag
-                + "the name-bucket lift no longer re-parses the "
-                  "failure_skip entry");
+                + "the neighbor rewrite does not pull the failure_skip "
+                  "entry into the parse scope");
         cg::test::check(
             r,
             !db::all_failures(store).empty(),
@@ -3235,7 +3245,7 @@ namespace
         std::vector<cc::CompileCommand> failing2 =
             commands_with_tag(commands, 0, "-DA=3");
         failing2[0].preordained_failure =
-            "parse-failed: stale-lift probe second failure";
+            "parse-failed: neighbor-rewrite probe second failure";
         const cg::graph::IndexSummary fourth =
             run_index_commands(store, opt, failing2);
         cg::test::check(
@@ -3244,15 +3254,15 @@ namespace
             arm_tag + "a genuinely all-failed round still purges symbols");
     }
 
-    void name_lift_parse_scope_closed(R& r)
+    void neighbor_rewrite_keeps_parse_scope_closed(R& r)
     {
-        name_lift_parse_scope_closed_rounds(r, false);
-        name_lift_parse_scope_closed_rounds(r, true);
+        neighbor_rewrite_parse_scope_closed_rounds(r, false);
+        neighbor_rewrite_parse_scope_closed_rounds(r, true);
     }
 
-    const cg::test::Registrar reg_name_lift_scope{
-        "graph.name-lift-parse-scope-closed",
-        &name_lift_parse_scope_closed};
+    const cg::test::Registrar reg_neighbor_rewrite_scope{
+        "graph.neighbor-rewrite-keeps-parse-scope-closed",
+        &neighbor_rewrite_keeps_parse_scope_closed};
 
     /** @brief 按指定编译器与标准开关拼装 compile_commands 条目 JSON 文本。 */
     [[nodiscard]]
@@ -4302,13 +4312,14 @@ namespace
             }
         }
 
-        // 旧格式版本号（4）必须被拒绝。
+        // 上一版的格式版本号（6，别名边还是只有名字的元数据）必须被拒绝：
+        // 旧分区整片作废，不会把老形态的别名边回放出来。
         std::string stale = blob;
-        stale[0] = static_cast<char>(4);
+        stale[0] = static_cast<char>(6);
         cg::test::check(
             r,
             !cg::graph::headcache::detail::decode_partition(stale).has_value(),
-            "headcache rejects stale payload format version 4");
+            "headcache rejects stale payload format version 6");
     }
 
     /**
@@ -5086,9 +5097,40 @@ namespace
     }
 
     /**
-     * @brief 未解析调用表全四类落表、不记账、汇总单列计数，同时保留类型别名边。
+     * @brief 断言别名节点恰有一条外出类型别名边，连到 `target`，把握 1.0。
+     *
+     * @internal 类型别名边目标形态的用例共用。别名或目标节点查不到时不再报
+     *           边的断言：查找失败已由 find_one 报过。
      */
-    void unresolved_calls_recorded_and_alias_preserved(R& r)
+    void check_type_alias_edge_to(
+        db::GraphStore&  store,
+        R&               r,
+        db::SymId        alias_id,
+        db::SymId        target,
+        std::string_view what)
+    {
+        if (alias_id == 0 || target == 0)
+        {
+            return;
+        }
+        const std::vector<db::EdgeRow> edges =
+            db::edges_of(store, alias_id, true, db::EdgeType::TypeAlias);
+        cg::test::check(
+            r,
+            edges.size() == 1 && edges.front().dst == target
+                && edges.front().confidence == 1.0,
+            std::format(
+                "{} -> {} resolves exactly ({})",
+                name_of(store, alias_id),
+                name_of(store, target),
+                what));
+    }
+
+    /**
+     * @brief 未解析调用表全四类落表、不记账、汇总单列计数；目标在命名空间里
+     *        的类型别名边按声明连到目标、把握 1.0，不计入丢弃数。
+     */
+    void unresolved_calls_recorded_and_alias_resolved(R& r)
     {
         const cg::test::ScratchDir scratch =
             make_temp_scratch("ccg-unres-table-");
@@ -5152,6 +5194,9 @@ namespace
             const std::string arm = wave ? "[wave] " : "[classic] ";
             db::GraphStore    store{":memory:"};
             const auto sum = run_memory_index(store, proj_root, cdb_path);
+            // 丢弃数是 0：defs.cpp 里 detail::Handle = Target 这条类型别名边
+            // 的目标按声明取身份，Target 的定义就在同一个文件里，直接带精
+            // 确键连上。四个未解析调用点落表、不计入丢弃数。
             cg::test::check(
                 r,
                 sum.failed == 0 && sum.unresolved == 0
@@ -5221,28 +5266,28 @@ namespace
                     voter_file_names(store, fake_id)
                         == std::set<std::string>{"defs.cpp"},
                     arm + "definition vote of unlinked symbol stays intact");
-                const auto alias_edges = db::edges_of(
+                check_type_alias_edge_to(
                     store,
-                    alias_id,
-                    true,
-                    db::EdgeType::TypeAlias);
-                cg::test::check(
                     r,
-                    alias_edges.size() == 1 && alias_edges[0].dst == target_id
-                        && alias_edges[0].confidence == 0.4,
-                    arm + "type_alias edge keeps 0.4 tier resolution");
+                    alias_id,
+                    target_id,
+                    arm
+                        + "type_alias edge to a namespaced target by "
+                          "declaration");
             }
         }
     }
 
     /**
-     * @brief 同名候选并存类模板与普通结构体时，无签名的类型别名边回退到
-     *        唯一模板候选（把握 0.4）；同场景的调用边不按名猜测。
+     * @brief 同名候选并存类模板与普通结构体时，类型别名边按声明连到别名写法
+     *        实际指向的那个（plain::ShapeAlias = Shape 在 plain 里，目标是
+     *        plain::Shape 而不是另一个命名空间里的类模板），把握 1.0；同场景
+     *        的调用边没有精确目标，仍不按名猜测。
      */
-    void type_alias_unique_template_fallback(R& r)
+    void type_alias_takes_declared_target_not_same_name_template(R& r)
     {
         const cg::test::ScratchDir scratch =
-            make_temp_scratch("ccg-alias-tmpl-fallback-");
+            make_temp_scratch("ccg-alias-tpl-sole-");
         const fs::path    proj = scratch.base / "proj";
         const std::string proj_root =
             cg::util::norm_path(proj.generic_string());
@@ -5272,33 +5317,565 @@ namespace
 
         db::GraphStore store{":memory:"};
         const auto     sum = run_memory_index(store, proj_root, cdb_path);
+        // 丢弃数是 0：plain::ShapeAlias = Shape 的目标按声明取身份，写的是
+        // 精确键，不经过按名解析；库里叫 Shape 的符号有两个与此无关。
+        // caller.cpp 里对全局 ::Shape(int) 声明的调用是未解析调用点，落表
+        // 不计入丢弃数。
         cg::test::check(
             r,
-            sum.failed == 0,
-            "alias template fallback fixture indexes cleanly");
+            sum.failed == 0 && sum.unresolved == 0,
+            "alias template fixture indexes cleanly with nothing dropped");
 
         const db::SymId alias_id =
             find_one(store, "plain::ShapeAlias", r, "plain::ShapeAlias");
         const db::SymId tpl_id = find_one(store, "tpl::Shape", r, "tpl::Shape");
+        const db::SymId plain_id =
+            find_one(store, "plain::Shape", r, "plain::Shape");
         const db::SymId call_guess_id =
             find_one(store, "call_guess", r, "call_guess");
-        if (alias_id == 0 || tpl_id == 0 || call_guess_id == 0)
+        if (alias_id == 0 || tpl_id == 0 || plain_id == 0 || call_guess_id == 0)
         {
             return;
         }
-        const std::vector<db::EdgeRow> alias_edges =
-            db::edges_of(store, alias_id, true, db::EdgeType::TypeAlias);
-        cg::test::check(
+        check_type_alias_edge_to(
+            store,
             r,
-            alias_edges.size() == 1 && alias_edges[0].dst == tpl_id
-                && alias_edges[0].confidence == 0.4,
-            "type_alias edge falls back to the sole template candidate at 0.4");
+            alias_id,
+            plain_id,
+            "type_alias edge takes the declared target, not the same-name "
+            "class template tpl::Shape");
         cg::test::check(
             r,
             db::edges_of(store, call_guess_id, true, db::EdgeType::Calls)
                 .empty(),
             "calls edge stays unlinked instead of guessing by name");
     }
+
+    /**
+     * @brief 使用边不按裸名认目标：命名空间里的类型只有前置声明、库里没有
+     *        它的定义时，返回类型与形参类型对它的提及不连到库里另一个命名
+     *        空间（含全局）的同名记录，每次发射各计一条丢弃；定义在另一个
+     *        主文件里的类型照常按 1.0 连上。关波与开波两种建库方式结论相同。
+     */
+    void uses_forward_declaration_not_taken_by_bare_name(R& r)
+    {
+        const cg::test::ScratchDir scratch = make_temp_scratch("ccg-uses-fwd-");
+        const fs::path             proj = scratch.base / "proj";
+        const std::string          proj_root =
+            cg::util::norm_path(proj.generic_string());
+        scratch.put(
+            proj / "use_fwd.cpp",
+            "namespace alpha {\n"
+            "struct Node;\n"
+            "}\n"
+            "alpha::Node* make_node() { return nullptr; }\n"
+            "void take_node(alpha::Node* n) { (void)n; }\n"
+            "namespace a {\n"
+            "namespace gfx {\n"
+            "struct Sym;\n"
+            "}\n"
+            "}\n"
+            "a::gfx::Sym* make_sym() { return nullptr; }\n"
+            "namespace alpha {\n"
+            "struct Edge;\n"
+            "}\n"
+            "alpha::Edge* make_edge() { return nullptr; }\n");
+        scratch.put(
+            proj / "use_def.cpp",
+            "struct Node { int v; };\n"
+            "namespace gfx {\n"
+            "struct Sym { int s; };\n"
+            "}\n"
+            "namespace alpha {\n"
+            "struct Edge { int e; };\n"
+            "}\n");
+        scratch.put(
+            proj / "compile_commands.json",
+            "[" + plain_cdb_item(proj_root, proj_root + "/use_fwd.cpp") + ","
+                + plain_cdb_item(proj_root, proj_root + "/use_def.cpp") + "]");
+        const std::string cdb_path = cg::util::norm_path(
+            (proj / "compile_commands.json").generic_string());
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("1");
+            }
+            const std::string arm = wave ? "[wave] " : "[classic] ";
+            db::GraphStore    store{":memory:"};
+            const auto sum = run_memory_index(store, proj_root, cdb_path);
+            // 丢弃数里的 3 是 use_fwd.cpp 三次解析不到的使用边发射：
+            // make_node 的返回类型 alpha::Node、take_node 的形参类型
+            // alpha::Node、make_sym 的返回类型 a::gfx::Sym。三个站点都在
+            // 主文件里，只被这一个翻译单元各发射一次，每次失败各计一条；
+            // use_def.cpp 只定义记录、不发射使用边，make_edge 那一条解析
+            // 成功不计。
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.unresolved == 3,
+                std::format(
+                    "{}uses fixture indexes cleanly and drops the three "
+                    "unresolvable uses emissions (failed={}, unresolved={})",
+                    arm,
+                    sum.failed,
+                    sum.unresolved));
+
+            const db::SymId global_node_id = find_one(store, "Node", r, "Node");
+            const db::SymId gfx_sym_id =
+                find_one(store, "gfx::Sym", r, "gfx::Sym");
+            const db::SymId alpha_edge_id =
+                find_one(store, "alpha::Edge", r, "alpha::Edge");
+            const db::SymId make_node_id =
+                find_one(store, "make_node", r, "make_node");
+            const db::SymId take_node_id =
+                find_one(store, "take_node", r, "take_node");
+            const db::SymId make_sym_id =
+                find_one(store, "make_sym", r, "make_sym");
+            const db::SymId make_edge_id =
+                find_one(store, "make_edge", r, "make_edge");
+            if (global_node_id == 0 || gfx_sym_id == 0 || alpha_edge_id == 0
+                || make_node_id == 0 || take_node_id == 0 || make_sym_id == 0
+                || make_edge_id == 0)
+            {
+                continue;
+            }
+
+            const auto global_node = db::get_symbol(store, global_node_id);
+            const auto gfx_sym = db::get_symbol(store, gfx_sym_id);
+            cg::test::check(
+                r,
+                global_node.has_value()
+                    && global_node->kind == db::SymbolKind::Record
+                    && gfx_sym.has_value()
+                    && gfx_sym->kind == db::SymbolKind::Record,
+                arm + "the bare-name candidates are records in the library");
+            const db::FindResult fwd_node =
+                db::find_symbols(store, "alpha::Node", db::SymbolFilter{});
+            const db::FindResult fwd_sym =
+                db::find_symbols(store, "a::gfx::Sym", db::SymbolFilter{});
+            cg::test::check(
+                r,
+                fwd_node.matches.empty() && fwd_sym.matches.empty(),
+                arm + "the forward-declared types own no symbol row");
+            for (const db::SymId source_fn :
+                 {make_node_id, take_node_id, make_sym_id})
+            {
+                cg::test::check(
+                    r,
+                    db::edges_of(store, source_fn, true, db::EdgeType::Uses)
+                        .empty(),
+                    std::format(
+                        "{}{} mentions a forward-declared type without a "
+                        "definition and has no uses edge",
+                        arm,
+                        name_of(store, source_fn)));
+            }
+            const std::vector<db::EdgeRow> make_edge_uses =
+                db::edges_of(store, make_edge_id, true, db::EdgeType::Uses);
+            cg::test::check(
+                r,
+                make_edge_uses.size() == 1
+                    && make_edge_uses.front().dst == alpha_edge_id
+                    && make_edge_uses.front().confidence == 1.0
+                    && make_edge_uses.front().attrs
+                           == db::edge_attrs::uses_site_return,
+                arm
+                    + "make_edge -> alpha::Edge uses edge resolves exactly "
+                      "across main files");
+        }
+    }
+
+    /**
+     * @brief 类型别名边的目标按声明取身份（夹具 alias，头文件只被一个主文件
+     *        包含）：看得到定义的目标按精确键连上、把握 1.0——目标在命名空间里
+     *        的记录、另一个别名、枚举、指针与引用与数组包装、类模板的特化；
+     *        项目内只有前置声明的目标按名延迟后精确命中（把握 1.0，定义在
+     *        另一个主文件里）；目标在项目根之外的记录不进库；没有任何解析
+     *        不到的边。
+     */
+    void type_alias_target_identity_forms(R& r)
+    {
+        const std::string proj = std::string{alias_fixture_dir} + "/proj";
+        const std::string proj_root = cg::util::norm_path(proj);
+        const std::string cdb_path =
+            cg::util::norm_path(proj + "/compile_commands.json");
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, proj_root, cdb_path);
+        // 九条别名边全部连上（八个看得到定义的目标带精确键，一个前置声明
+        // 按名延迟后命中）；ExtAlias、Count、Holder::value_type 三个不发边
+        // 的别名在提取阶段就计为目标在项目之外的丢弃，运行汇总里恰是这三
+        // 次（两个翻译单元都没有别的丢弃来源），不进建库阶段的丢弃数。
+        cg::test::check(
+            r,
+            sum.failed == 0 && sum.tus == 2 && sum.unresolved == 0
+                && sum.external_dropped == 3
+                && sum.edges_by_type[static_cast<int>(db::EdgeType::TypeAlias)]
+                       == 9,
+            std::format(
+                "alias fixture: two TUs, nine type_alias edges, nothing "
+                "unresolved, three drops for targets outside the project "
+                "(failed={}, tus={}, unresolved={}, outside={}, alias={})",
+                sum.failed,
+                sum.tus,
+                sum.unresolved,
+                sum.external_dropped,
+                sum.edges_by_type[static_cast<int>(db::EdgeType::TypeAlias)]));
+
+        // 接着不强制再跑一遍：两个翻译单元都没过时，这次运行没有提取任何
+        // 翻译单元，这个数是 0——它只数本次运行真正提取过的翻译单元；库里
+        // 的九条别名边照旧。
+        {
+            cg::graph::IndexOptions opt;
+            opt.roots = {proj_root};
+            opt.progress = false;
+            opt.compile_db_path = cdb_path;
+            const cg::graph::IndexSummary again =
+                run_index_commands(store, opt, cg::clang::load(cdb_path, {}));
+            cg::test::check(
+                r,
+                again.mode == "incremental" && again.fresh == 0
+                    && again.stale == 0 && again.external_dropped == 0
+                    && again.edges_by_type[static_cast<int>(
+                           db::EdgeType::TypeAlias)]
+                           == 9,
+                std::format(
+                    "alias fixture: a run that extracts nothing reports no "
+                    "drop for targets outside the project (mode={}, fresh={}, "
+                    "stale={}, outside={}, alias={})",
+                    again.mode,
+                    again.fresh,
+                    again.stale,
+                    again.external_dropped,
+                    again.edges_by_type[static_cast<int>(
+                        db::EdgeType::TypeAlias)]));
+        }
+
+        const db::SymId rec =
+            find_one(store, "af::inner::Rec", r, "af::inner::Rec");
+        const db::SymId rec_alias =
+            find_one(store, "af::RecAlias", r, "af::RecAlias");
+        const db::SymId hue = find_one(store, "af::Hue", r, "af::Hue");
+        const db::SymId box = find_one(store, "af::Box", r, "af::Box");
+        const db::SymId late =
+            find_one(store, "af::later::Late", r, "af::later::Late");
+        cg::test::check(
+            r,
+            db::find_symbols(store, "ext::Ext", db::SymbolFilter{})
+                .matches.empty(),
+            "the record declared outside the project roots owns no symbol");
+
+        // 每个别名恰一条外出类型别名边，连到下面点名的目标，把握 1.0。
+        struct Form
+        {
+            std::string_view alias;
+            db::SymId        target;
+            std::string_view what;
+        };
+        const std::array<Form, 9> forms{{
+            {"af::RecAlias", rec, "record in a namespace"},
+            {"af::RecPtr", rec, "pointer wrapper"},
+            {"af::RecRef", rec, "reference wrapper"},
+            {"af::RecArr", rec, "array wrapper"},
+            {"af::Elab", rec, "elaborated keyword"},
+            {"af::RecAgain", rec_alias, "another alias"},
+            {"af::HueAlias", hue, "enumeration"},
+            {"af::IntBox", box, "class template specialization -> primary"},
+            {"af::LateAlias", late, "project-internal forward declaration"},
+        }};
+        for (const Form& form : forms)
+        {
+            check_type_alias_edge_to(
+                store,
+                r,
+                find_one(store, form.alias, r, form.alias),
+                form.target,
+                form.what);
+        }
+    }
+
+    const cg::test::Registrar reg_alias_target_forms{
+        "graph.type_alias_target_identity_forms",
+        &type_alias_target_identity_forms};
+
+    /**
+     * @brief 类模板的成员当类型别名边的目标：只有源码里写出来的成员（普通
+     *        类的成员、显式全特化的成员）有节点，别名连到它、把握 1.0；从
+     *        模板成员实例化出来的目标（类模板实例的成员、偏特化实例的成
+     *        员、成员类模板实例的成员、显式实例化定义的成员）不发边，所以
+     *        没有任何解析不到的边，库里也没有带实例实参的成员节点。
+     */
+    void type_alias_target_template_member_forms(R& r)
+    {
+        const std::string proj =
+            std::string{alias_fixture_dir} + "/member/proj";
+        const std::string proj_root = cg::util::norm_path(proj);
+        const std::string cdb_path =
+            cg::util::norm_path(proj + "/compile_commands.json");
+
+        db::GraphStore store{":memory:"};
+        const auto     sum = run_memory_index(store, proj_root, cdb_path);
+        // 四条别名边全部连上（目标都是写出来的成员，带精确键）；五个实例化
+        // 成员目标不发边、不进任何计数。
+        cg::test::check(
+            r,
+            sum.failed == 0 && sum.tus == 1 && sum.unresolved == 0
+                && sum.edges_by_type[static_cast<int>(db::EdgeType::TypeAlias)]
+                       == 4,
+            std::format(
+                "member-target fixture: one TU, four type_alias edges, "
+                "nothing unresolved (failed={}, tus={}, unresolved={}, "
+                "alias={})",
+                sum.failed,
+                sum.tus,
+                sum.unresolved,
+                sum.edges_by_type[static_cast<int>(db::EdgeType::TypeAlias)]));
+
+        const db::SymId leaf =
+            find_one(store, "am::Plain::leaf", r, "am::Plain::leaf");
+        const db::SymId kind =
+            find_one(store, "am::Plain::Kind", r, "am::Plain::Kind");
+        const db::SymId spec_ptype = find_one(
+            store,
+            "am::Host<char>::ptype",
+            r,
+            "am::Host<char>::ptype");
+        const db::SymId spec_penum = find_one(
+            store,
+            "am::Host<char>::Penum",
+            r,
+            "am::Host<char>::Penum");
+
+        // 写出来的成员：别名恰一条外出类型别名边，连到它，把握 1.0。
+        struct Linked
+        {
+            std::string_view alias;
+            db::SymId        target;
+            std::string_view what;
+        };
+        const std::array<Linked, 4> linked{{
+            {"am::PlainLeaf", leaf, "member alias of a plain class"},
+            {"am::PlainKind", kind, "member enum of a plain class"},
+            {"am::ExplicitAlias",
+             spec_ptype,
+             "member alias of an explicit specialization"},
+            {"am::ExplicitEnum",
+             spec_penum,
+             "member enum of an explicit specialization"},
+        }};
+        for (const Linked& form : linked)
+        {
+            check_type_alias_edge_to(
+                store,
+                r,
+                find_one(store, form.alias, r, form.alias),
+                form.target,
+                form.what);
+        }
+
+        // 实例化成员目标：别名自己有节点，没有外出类型别名边；库里没有带
+        // 实例实参的成员节点。
+        for (const std::string_view silent :
+             {"am::ImplicitAlias",
+              "am::PartialAlias",
+              "am::ImplicitEnum",
+              "am::InstDefAlias",
+              "am::NestedAlias"})
+        {
+            const db::SymId alias_id = find_one(store, silent, r, silent);
+            if (alias_id == 0)
+            {
+                continue;
+            }
+            const std::vector<db::EdgeRow> edges =
+                db::edges_of(store, alias_id, true, db::EdgeType::TypeAlias);
+            cg::test::check(
+                r,
+                edges.empty(),
+                std::format("{} has no outgoing type_alias edge", silent));
+        }
+        cg::test::check(
+            r,
+            db::find_symbols(store, "am::Host<int>::ptype", db::SymbolFilter{})
+                    .matches.empty()
+                && db::find_symbols(
+                       store,
+                       "am::Host<int*>::ptype",
+                       db::SymbolFilter{})
+                       .matches.empty(),
+            "members of template instances own no symbols");
+    }
+
+    const cg::test::Registrar reg_alias_member_forms{
+        "graph.type_alias_target_template_member_forms",
+        &type_alias_target_template_member_forms};
+
+    /**
+     * @brief C 语言惯用的同名句柄（typedef struct X X;）当类型别名边的
+     *        目标：别名与记录同名、同命名空间、同父类，只差类别。按名延迟
+     *        的边连到另一个主文件里的定义（记录与枚举都是），把握 1.0，
+     *        不连到别名自己，也不连到另一个命名空间里的同名记录；项目里
+     *        只有前置声明的句柄解析不到，计入丢弃数；目标就是别名自己的
+     *        重复声明没有边。全库没有起点与终点相同的类型别名边。关波与
+     *        开波两种建库方式结论相同。
+     */
+    void type_alias_same_name_handle_never_self_loop(R& r)
+    {
+        const std::string proj = std::string{alias_fixture_dir} + "/idiom/proj";
+        const std::string proj_root = cg::util::norm_path(proj);
+        const std::string cdb_path =
+            cg::util::norm_path(proj + "/compile_commands.json");
+
+        for (const bool wave : {false, true})
+        {
+            const cg::test::EnvScope wave_env{"CCG_WAVE_SIZE"};
+            if (wave)
+            {
+                wave_env.set("1");
+            }
+            const std::string arm = wave ? "[wave] " : "[classic] ";
+            db::GraphStore    store{":memory:"};
+            const auto sum = run_memory_index(store, proj_root, cdb_path);
+            // 类型别名边五条：Early、Late 带精确键；Named、hid::S、
+            // hid::Color 按名延迟后命中另一个主文件里的定义。丢弃数 2：
+            // Never 与 hid::Gone 在项目里只有前置声明、没有定义。Again
+            // 的两个声明不发边，不计丢弃。
+            cg::test::check(
+                r,
+                sum.failed == 0 && sum.tus == 2 && sum.unresolved == 2
+                    && sum.edges_by_type[static_cast<int>(
+                           db::EdgeType::TypeAlias)]
+                           == 5,
+                std::format(
+                    "{}handle fixture: two TUs, five type_alias edges, two "
+                    "unresolved (failed={}, tus={}, unresolved={}, alias={})",
+                    arm,
+                    sum.failed,
+                    sum.tus,
+                    sum.unresolved,
+                    sum.edges_by_type[static_cast<int>(
+                        db::EdgeType::TypeAlias)]));
+
+            const std::vector<db::EdgeRow> alias_edges =
+                db::edges_of_type(store, db::EdgeType::TypeAlias);
+            std::size_t self_loops = 0;
+            for (const db::EdgeRow& e : alias_edges)
+            {
+                self_loops += e.src == e.dst ? 1 : 0;
+            }
+            cg::test::check(
+                r,
+                self_loops == 0,
+                std::format(
+                    "{}no type_alias edge joins a symbol to itself (got {})",
+                    arm,
+                    self_loops));
+
+            // 五条边各一条，连到下面点名的目标，把握 1.0。两端的键都只比
+            // 前三段（类别、作用域、名字），目标文件只比末尾的文件名。
+            struct Linked
+            {
+                std::string_view src_key;
+                std::string_view dst_key;
+                std::string_view dst_file;
+            };
+            const std::array<Linked, 5> linked{{
+                {"type_alias||Early|", "record||Early|", "handle.hpp"},
+                {"type_alias||Late|", "record||Late|", "handle.hpp"},
+                {"type_alias||Named|", "record||Named|", "handle_def.cpp"},
+                {"type_alias|hid|S|", "record|hid|S|", "handle_def.cpp"},
+                {"type_alias|hid|Color|", "enum|hid|Color|", "handle_def.cpp"},
+            }};
+            for (const Linked& form : linked)
+            {
+                std::size_t found = 0;
+                bool        exact = false;
+                for (const db::EdgeRow& e : alias_edges)
+                {
+                    const auto src = db::get_symbol(store, e.src);
+                    if (!src.has_value()
+                        || !src->unique_key.starts_with(form.src_key))
+                    {
+                        continue;
+                    }
+                    ++found;
+                    const auto dst = db::get_symbol(store, e.dst);
+                    exact = dst.has_value()
+                            && dst->unique_key.starts_with(form.dst_key)
+                            && dst->file.ends_with(form.dst_file)
+                            && e.confidence == 1.0;
+                }
+                cg::test::check(
+                    r,
+                    found == 1 && exact,
+                    std::format(
+                        "{}{} -> {} defined in {} exactly",
+                        arm,
+                        form.src_key,
+                        form.dst_key,
+                        form.dst_file));
+            }
+
+            // 没有外出类型别名边的三个别名都是符号：从未定义的 Never 与
+            // hid::Gone（它们的边解析不到，计入丢弃数），以及重复声明、
+            // 目标就是自己的 Again。
+            for (const std::string_view silent :
+                 {"type_alias||Never|",
+                  "type_alias|hid|Gone|",
+                  "type_alias||Again|"})
+            {
+                std::size_t symbols = 0;
+                std::size_t edges = 0;
+                for (const db::IndexRow& row : db::all_symbol_index_rows(store))
+                {
+                    if (!row.unique_key.starts_with(silent))
+                    {
+                        continue;
+                    }
+                    ++symbols;
+                    edges += db::edges_of(
+                                 store,
+                                 row.id,
+                                 true,
+                                 db::EdgeType::TypeAlias)
+                                 .size();
+                }
+                cg::test::check(
+                    r,
+                    symbols == 1 && edges == 0,
+                    std::format(
+                        "{}{} is one symbol without an outgoing type_alias "
+                        "edge (symbols={}, edges={})",
+                        arm,
+                        silent,
+                        symbols,
+                        edges));
+            }
+
+            // 另一个命名空间里的同名记录与全局句柄的延迟边无关：它没有
+            // 进入的类型别名边。
+            const db::SymId other_named =
+                find_one(store, "other::Named", r, "other::Named");
+            cg::test::check(
+                r,
+                other_named != 0
+                    && db::edges_of(
+                           store,
+                           other_named,
+                           false,
+                           db::EdgeType::TypeAlias)
+                           .empty(),
+                arm
+                    + "the same-named record in another namespace is not "
+                      "taken by bare name");
+        }
+    }
+
+    const cg::test::Registrar reg_alias_handle_idiom{
+        "graph.type_alias_same_name_handle_never_self_loop",
+        &type_alias_same_name_handle_never_self_loop};
 
     /**
      * @brief
@@ -6826,7 +7403,7 @@ namespace
     }
 
     /** @brief 写入一条带属性位与把握的边。 */
-    void put_typed_edge(
+    auto put_typed_edge(
         db::GraphStore&  store,
         const db::FileId f,
         db::SymId        from,
@@ -6834,9 +7411,9 @@ namespace
         db::EdgeType     type,
         int              line,
         std::uint32_t    attrs = 0,
-        double           confidence = 1.0)
+        double           confidence = 1.0) -> db::EdgeId
     {
-        store.upsert_edge(
+        return store.upsert_edge(
             {.src = from,
              .dst = to,
              .type = type,
@@ -6867,22 +7444,24 @@ namespace
             exact ? 0.8 : 0.7);
     }
 
-    /** @brief 写入一条回调注册契约边。 */
-    void put_callback_reg_edge(
+    /** @brief 写入一条回调注册边（默认平台来源位）。 */
+    auto put_callback_reg_edge(
         db::GraphStore&  store,
         const db::FileId f,
         db::SymId        registrar,
         db::SymId        target,
-        int              line)
+        int              line,
+        std::uint32_t    attrs = db::edge_attrs::callback_source_platform)
+        -> db::EdgeId
     {
-        put_typed_edge(
+        return put_typed_edge(
             store,
             f,
             registrar,
             target,
             db::EdgeType::CallbackReg,
             line,
-            0,
+            attrs,
             0.7);
     }
 
@@ -7660,7 +8239,14 @@ namespace
         const db::SymId   reg2 = put_fn_symbol(store, f, stem, "cb_reg2", 2);
         const db::SymId target = put_fn_symbol(store, f, stem, "cb_target", 10);
         put_callback_reg_edge(store, f, reg1, target, 101);
-        put_callback_reg_edge(store, f, reg2, target, 102);
+        put_callback_reg_edge(
+            store,
+            f,
+            reg2,
+            target,
+            102,
+            db::edge_attrs::callback_source_platform
+                | db::edge_attrs::callback_source_called);
 
         cg::test::check(
             r,
@@ -7737,19 +8323,154 @@ namespace
         {
             has_reg1 =
                 has_reg1
-                || (e.src == reg1 && e.site_line == 101 && e.confidence == 0.7);
-            has_reg2 = has_reg2 || (e.src == reg2 && e.site_line == 102);
+                || (e.src == reg1 && e.site_line == 101 && e.confidence == 0.7
+                    && e.attrs == db::edge_attrs::callback_source_platform);
+            has_reg2 =
+                has_reg2
+                || (e.src == reg2 && e.site_line == 102
+                    && e.attrs
+                           == (db::edge_attrs::callback_source_platform
+                               | db::edge_attrs::callback_source_called));
         }
         cg::test::check(
             r,
             regs.size() == 2 && has_reg1 && has_reg2
                 && db::callback_registrars_of(store, reg1).empty(),
-            "callback registrars are readable by target with site metadata");
+            "callback registrars are readable by target with site metadata "
+            "and source bits");
     }
 
     const cg::test::Registrar reg_callback_reg_query{
         "graph.callback_registration_not_calls",
         &callback_registration_not_calls};
+
+    /**
+     * @brief 回调注册边的证据贡献条目查询、按条目/主文件过滤与上下文分组。
+     */
+    void callback_closure_evidence_provenance(R& r)
+    {
+        db::GraphStore   store{":memory:"};
+        const db::FileId f =
+            store.upsert_file("e:/synthetic/cb_evidence_main_a.cpp");
+        const db::FileId g =
+            store.upsert_file("e:/synthetic/cb_evidence_main_b.cpp");
+        const std::string stem = "e:/synthetic/cb_evidence_main_a.cpp";
+        const db::SymId   reg = put_fn_symbol(store, f, stem, "cb_supplier", 1);
+        const db::SymId   receiver =
+            put_fn_symbol(store, f, stem, "cb_receiver", 5);
+        const db::SymId target = put_fn_symbol(store, f, stem, "cb_target", 20);
+        const std::string target_key =
+            db::get_symbol(store, target)->unique_key;
+
+        db::CallbackParamEvidenceWrite stored_row;
+        stored_row.owner_id = receiver;
+        stored_row.param_index = 0;
+        stored_row.mode = db::callback_param_mode_stored;
+        stored_row.file_id = f;
+        stored_row.line = 5;
+        stored_row.col = 1;
+        const std::vector<db::CallbackParamEvidenceWrite> stored_rows = {
+            stored_row};
+        store.replace_callback_param_evidence_of_entry(
+            f,
+            "digest-a",
+            stored_rows);
+        db::CallbackParamEvidenceWrite forwarded_row;
+        forwarded_row.owner_id = receiver;
+        forwarded_row.param_index = 0;
+        forwarded_row.mode = db::callback_param_mode_forwarded;
+        forwarded_row.file_id = f;
+        forwarded_row.line = 6;
+        forwarded_row.col = 1;
+        forwarded_row.related_key = target_key;
+        forwarded_row.related_param = 0;
+        const std::vector<db::CallbackParamEvidenceWrite> forwarded_rows = {
+            forwarded_row};
+        store.replace_callback_param_evidence_of_entry(
+            g,
+            "digest-b",
+            forwarded_rows);
+        put_callback_reg_edge(
+            store,
+            f,
+            reg,
+            target,
+            30,
+            db::edge_attrs::callback_source_stored
+                | db::edge_attrs::callback_source_forwarded);
+        // 交付事实按边的自然键落一行：通用主体交到接收方第 0 位，来源位是存储
+        // 与转交的并集（两个来源位的事实行可以合成一行来种）。
+        const std::vector<db::CallbackHandoffWrite> facts = {
+            {.src_id = reg,
+             .dst_id = target,
+             .site_file_id = f,
+             .site_line = 30,
+             .site_col = 1,
+             .callee_id = receiver,
+             .param_index = 0,
+             .inst_usr = {},
+             .source_bits = db::edge_attrs::callback_source_stored
+                            | db::edge_attrs::callback_source_forwarded}};
+        store.replace_callback_handoff_sites(facts);
+
+        const std::vector<db::CallbackParamEvidenceRow> all =
+            store.callback_handoff_evidence(reg, target, f, 30);
+        bool both_entries = all.size() == 2;
+        bool saw_stored = false;
+        bool saw_forwarded = false;
+        for (const db::CallbackParamEvidenceRow& row : all)
+        {
+            if (row.owner_id == receiver && row.param_index == 0
+                && row.mode == db::callback_param_mode_stored
+                && row.entry_file_id == f && row.entry_digest == "digest-a")
+            {
+                saw_stored = true;
+            }
+            if (row.owner_id == receiver && row.param_index == 0
+                && row.mode == db::callback_param_mode_forwarded
+                && row.entry_file_id == g && row.entry_digest == "digest-b"
+                && row.related_key == target_key && row.related_param == 0)
+            {
+                saw_forwarded = true;
+            }
+        }
+        cg::test::check(
+            r,
+            both_entries && saw_stored && saw_forwarded,
+            "edge evidence query joins handoff facts, receiver evidence and "
+            "contributing entries with main file and digest");
+
+        const std::vector<db::CallbackParamEvidenceRow> by_file =
+            store.callback_handoff_evidence(reg, target, f, 30, f);
+        const std::vector<db::CallbackParamEvidenceRow> by_digest =
+            store.callback_handoff_evidence(reg, target, f, 30, 0, "digest-b");
+        cg::test::check(
+            r,
+            by_file.size() == 1
+                && by_file.front().mode == db::callback_param_mode_stored
+                && by_digest.size() == 1
+                && by_digest.front().mode == db::callback_param_mode_forwarded
+                && store.callback_handoff_evidence(reg, target, f, 31).empty(),
+            "query-layer entry file and digest filters select one contributing "
+            "entry without changing stored rows");
+
+        const cg::graph::ContextView extra =
+            cg::graph::context(store, target, true);
+        const cg::graph::ContextEdge* edge = context_incoming_of(extra, reg);
+        cg::test::check(
+            r,
+            edge != nullptr && edge->edge.type == db::EdgeType::CallbackReg
+                && edge->callback_registration
+                && edge->edge.attrs
+                       == (db::edge_attrs::callback_source_stored
+                           | db::edge_attrs::callback_source_forwarded),
+            "context groups stored and forwarded callback edges with their "
+            "ORed source bits");
+    }
+
+    const cg::test::Registrar reg_callback_closure_provenance{
+        "graph.callback_closure_evidence_provenance",
+        &callback_closure_evidence_provenance};
 
     const cg::test::Registrar reg_uses_attrs_wave{
         "graph.uses_attrs_first_write_in_both_wave_modes",
@@ -7763,9 +8484,12 @@ namespace
     const cg::test::Registrar reg_tpl_virt_callers{
         "graph.template_virtual_callers_inst_filter",
         &template_virtual_callers_inst_filter};
-    const cg::test::Registrar reg_alias_tmpl_fallback{
-        "graph.type_alias_unique_template_fallback",
-        &type_alias_unique_template_fallback};
+    const cg::test::Registrar reg_alias_declared_target{
+        "graph.type_alias_takes_declared_target_not_same_name_template",
+        &type_alias_takes_declared_target_not_same_name_template};
+    const cg::test::Registrar reg_uses_fwd_bare{
+        "graph.uses_forward_declaration_not_taken_by_bare_name",
+        &uses_forward_declaration_not_taken_by_bare_name};
     const cg::test::Registrar reg_tpl_ext_unres{
         "graph.template_instantiated_external_target_not_indexed",
         &template_instantiated_external_target_not_indexed};
@@ -7806,8 +8530,8 @@ namespace
         "graph.no_guess_template_call_to_unrelated_symbol",
         &no_guess_template_call_to_unrelated_symbol};
     const cg::test::Registrar reg_unres_recorded{
-        "graph.unresolved_calls_recorded_and_alias_preserved",
-        &unresolved_calls_recorded_and_alias_preserved};
+        "graph.unresolved_calls_recorded_and_alias_resolved",
+        &unresolved_calls_recorded_and_alias_resolved};
 
 } // namespace
 

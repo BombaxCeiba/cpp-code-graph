@@ -216,6 +216,19 @@ export namespace cg::graph
          */
         std::string  system_includes;
         std::int64_t unresolved = 0; // 本运行阶段 B 的丢弃数
+        /**
+         * @brief 本运行解析并提取的翻译单元里，目标在项目之外（含取不到
+         *        声明）而没有发边的条数。
+         *
+         * @internal 数值是各翻译单元提取结果 TuExtract 的同名卫生计数器
+         *           之和：根外的被调用函数与基类，以及取不到声明或声明在
+         *           根外的类型别名目标。一条没有发出来的边计一次：调用边
+         *           按站点行计（成员调用走查到的调用表达式与成员引用两个
+         *           游标算同一条），没有外围函数的调用本来就不成边、不计。
+         *           这类边在提取阶段就不发，不进 unresolved（建库阶段的丢
+         *           弃数），两者分账。
+         */
+        std::int64_t external_dropped = 0;
         /** @brief 本运行记入 unresolved_calls 表的未解析调用点数（与 unresolved
          * 分账）。 */
         std::int64_t unresolved_calls = 0;
@@ -232,12 +245,11 @@ export namespace cg::graph
          * @brief 本运行 escalation 判定为真的提交批数（派发全站点重解析腿）。
          *
          * @internal 触发面：传播增量态降级、继承/覆盖/特化边集摘要变化、
-         *           `#external` 行集变化、名字桶警报真触发（延迟批经 meta
-         *           传递）。> 0 证明该批真的走了派发边整类清空重建（vd 边
-         *           删除 + 全站点重解析）——传播侧 rounds/work_items 只量
-         *           固定点传播（收敛态语料上 escalation 批也可为 0，实测
-         *           rounds=1/work_items=0），幂等门要钉"重解析真发生"须用
-         *           本计数。
+         *           `#external` 行集变化。> 0 证明该批真的走了派发边整类清
+         *           空重建（vd 边删除 + 全站点重解析）——传播侧
+         *           rounds/work_items 只量固定点传播（收敛态语料上
+         *           escalation 批也可为 0，实测 rounds=1/work_items=0），
+         *           幂等门要钉"重解析真发生"须用本计数。
          */
         std::int64_t dispatch_escalations = 0;
         std::int64_t analysis_failed_tus = 0;
@@ -334,10 +346,10 @@ export namespace cg::graph
          *           逐条目重新分类过，历史失败跳过的条目两轮各记一次，累
          *           加会把同一个坏翻译单元记成两个；pch_unusable 是失败类
          *           的派生量，取两轮较大值（主轮那一份含规划面的计数）。
-         *           工作量计数（fresh、stale、unresolved、elapsed_seconds、
-         *           analysis_*、c1_*、pch 文本回退的三格、各类注记）按轮累
-         *           加：fresh/stale 数的是解析次数，同一条目被两轮都解析
-         *           的算两次，与复核重试的既有口径一致。
+         *           工作量计数（fresh、stale、unresolved、external_dropped、
+         *           elapsed_seconds、analysis_*、c1_*、pch 文本回退的三格、
+         *           各类注记）按轮累加：fresh/stale 数的是解析次数，同一条
+         *           目被两轮都解析的算两次，与复核重试的既有口径一致。
          *           skipped 取追轮的跳过数减去 parsed_only_in_main：追轮跳
          *           过的条目里，更早轮次已经解析过的那部分不是"从未解析"。
          *           parsed_only_in_main 由调用方数出来：命令清单的首条目
@@ -400,6 +412,7 @@ export namespace cg::graph
                 round.benign_error_notes.begin(),
                 round.benign_error_notes.end());
             unresolved += round.unresolved;
+            external_dropped += round.external_dropped;
             unresolved_calls += round.unresolved_calls;
             inst_bodies_seen += round.inst_bodies_seen;
             inst_bodies_truncated += round.inst_bodies_truncated;

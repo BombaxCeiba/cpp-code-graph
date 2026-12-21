@@ -207,6 +207,41 @@ namespace
         return std::nullopt;
     }
 
+    /**
+     * @brief 指定调用点存在且其实参目标文本含 needle。
+     *
+     * @internal 目标键为弱引用文本的 JSON 数组，按子串检查；缺目标断言
+     *           由 site_arg_target_lacks 承担，调用点不存在两者都返回假。
+     */
+    [[nodiscard]]
+    auto site_arg_target_has(
+        cg::db::GraphStore& store,
+        std::string_view    caller,
+        std::string_view    callee,
+        std::string_view    needle) -> bool
+    {
+        const auto site = site_named(store, caller, callee);
+        return site.has_value()
+               && std::string_view{site->arg_targets}.find(needle)
+                      != std::string_view::npos;
+    }
+
+    /**
+     * @brief 指定调用点存在且其实参目标文本不含 needle。
+     */
+    [[nodiscard]]
+    auto site_arg_target_lacks(
+        cg::db::GraphStore& store,
+        std::string_view    caller,
+        std::string_view    callee,
+        std::string_view    needle) -> bool
+    {
+        const auto site = site_named(store, caller, callee);
+        return site.has_value()
+               && std::string_view{site->arg_targets}.find(needle)
+                      == std::string_view::npos;
+    }
+
     // --------------------------------------------------------- 采集层线索 ----
 
     void l0_direct_new(R& r)
@@ -1161,6 +1196,36 @@ namespace
             }
         }
         return out;
+    }
+
+    /**
+     * @brief 调用点是界外平台接口的形态：被调声明在界外且没有解析成库内
+     *        符号。
+     */
+    [[nodiscard]]
+    auto site_is_unresolved_external(const cg::db::CallSiteRow& row) -> bool
+    {
+        return row.callee_external && !row.callee_id.has_value()
+               && !row.callee_resolved;
+    }
+
+    /** @brief 调用点是项目内函数的形态：被调声明在界内且解析成了库内符号。 */
+    [[nodiscard]]
+    auto site_is_resolved_in_project(const cg::db::CallSiteRow& row) -> bool
+    {
+        return !row.callee_external && row.callee_id.has_value()
+               && row.callee_resolved;
+    }
+
+    /**
+     * @brief 调用点是界内声明但没有解析成库内符号的形态：名单里的名字在项目
+     *        内只有前置声明时既不是平台接口，也不被按名字认到别的同名函数。
+     */
+    [[nodiscard]]
+    auto site_is_unresolved_in_project(const cg::db::CallSiteRow& row) -> bool
+    {
+        return !row.callee_external && !row.callee_id.has_value()
+               && !row.callee_resolved;
     }
 
     /**
@@ -4204,17 +4269,2275 @@ void callback_reg_edges(R& r)
         "SetWindowsHookExW slot 2");
     cg::test::check(
         r,
+        name_set_contains(targets, "|hook_a_fn"),
+        "SetWindowsHookExA slot 2");
+    cg::test::check(
+        r,
+        name_set_contains(targets, "|unhandled_fn"),
+        "SetUnhandledExceptionFilter slot 1");
+    cg::test::check(
+        r,
         !name_set_contains(targets, "|unused_cb"),
         "non-list API gets no contract edge");
     cg::test::check(
         r,
-        targets.size() == 5,
-        "five distinct callback targets (thread_fn deduped by upsert)");
+        targets.size() == 7,
+        "seven distinct callback targets (thread_fn deduped by upsert)");
+
+    constexpr std::pair<std::string_view, int> k_new_callback_apis[] = {
+        {"SetWindowsHookExA", 2},
+        {"SetUnhandledExceptionFilter", 1},
+        {"AddVectoredExceptionHandler", 2},
+        {"AddVectoredContinueHandler", 2},
+        {"EnumThreadWindows", 2},
+        {"CreateRemoteThreadEx", 4},
+        {"SetTimerQueueTimer", 2},
+        {"SetTimer", 4},
+        {"bsearch_s", 5},
+        {"at_quick_exit", 1},
+    };
+    bool new_slots_ok = std::size(cg::analysis::CALLBACK_PARAM_APIS) == 30;
+    for (const auto& [name, slot] : k_new_callback_apis)
+    {
+        new_slots_ok =
+            new_slots_ok && cg::analysis::callback_param_slot(name) == slot;
+    }
+    cg::test::check(
+        r,
+        new_slots_ok,
+        "platform callback list has 30 entries with expected new slots");
+
+    const std::vector<cg::db::EdgeRow> rows =
+        cg::db::edges_of_type(store, cg::db::EdgeType::CallbackReg);
+    bool platform_sources_ok = !rows.empty();
+    for (const cg::db::EdgeRow& e : rows)
+    {
+        platform_sources_ok =
+            platform_sources_ok
+            && e.attrs == cg::db::edge_attrs::callback_source_platform
+            && e.confidence == 0.7 && e.occurrences == 1;
+    }
+    cg::test::check(
+        r,
+        platform_sources_ok,
+        "platform callback edges carry platform source bit and occurrences 1");
+
+    // 平台接口 = 名字在名单里且被调声明在项目根之外：这个夹具的接口声明在
+    // 根之外的 sys 目录里，每个命中名单的调用点 callee_external 为 1、被调不
+    // 解析成库内符号；名单外的界外调用（NotInList）不落调用点。
+    bool external_ok = true;
+    int  listed_sites = 0;
+    for (const cg::db::CallSiteRow& row : cg::db::all_call_sites(store))
+    {
+        if (row.callee_name == "NotInList")
+        {
+            external_ok = false;
+            continue;
+        }
+        ++listed_sites;
+        external_ok = external_ok && site_is_unresolved_external(row);
+    }
+    cg::test::check(
+        r,
+        external_ok && listed_sites == 8,
+        "listed API sites are declared outside the roots, carry "
+        "callee_external 1 and stay unresolved");
 }
 
 const cg::test::Registrar reg_callback_reg{
     "analysis.callback.reg_edges",
     &callback_reg_edges};
+
+/** @brief 回调注册边观测行（端点为符号唯一键文本）。 */
+struct CallbackEdgeView
+{
+    std::string    src_key;
+    std::string    dst_key;
+    std::uint32_t  attrs = 0;
+    double         confidence = 0.0;
+    std::int64_t   occurrences = 0;
+    int            line = 0;
+    cg::db::FileId file = 0;
+};
+
+/** @brief 读出全部 callback_reg 边并映射端点键。 */
+[[nodiscard]]
+auto callback_edge_views(cg::db::GraphStore& store)
+    -> std::vector<CallbackEdgeView>
+{
+    const auto                    key_of = symbol_keys(store);
+    std::vector<CallbackEdgeView> out;
+    for (const cg::db::EdgeRow& e :
+         cg::db::edges_of_type(store, cg::db::EdgeType::CallbackReg))
+    {
+        const auto src = key_of.find(e.src);
+        const auto dst = key_of.find(e.dst);
+        out.push_back(
+            {.src_key = src != key_of.end() ? src->second : std::string{},
+             .dst_key = dst != key_of.end() ? dst->second : std::string{},
+             .attrs = e.attrs,
+             .confidence = e.confidence,
+             .occurrences = e.occurrences,
+             .line = e.site_line,
+             .file = e.site_file});
+    }
+    return out;
+}
+
+/** @brief 指定调用者的 call_sites 行里是否存在给定形参序号的站点。 */
+[[nodiscard]]
+auto caller_has_param_site(
+    cg::db::GraphStore& store,
+    std::string_view    caller_name,
+    int                 ordinal) -> bool
+{
+    for (const cg::db::CallSiteRow& row : call_site_rows_of(store, caller_name))
+    {
+        if (row.callee_param == ordinal)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 指定调用者是否还有任一算作形参调用的站点。 */
+[[nodiscard]]
+auto caller_has_any_param_site(
+    cg::db::GraphStore& store,
+    std::string_view    caller_name) -> bool
+{
+    for (const cg::db::CallSiteRow& row : call_site_rows_of(store, caller_name))
+    {
+        if (row.callee_param >= 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 两条回调观测记录逐字段相等（重新索引前后两组边互为排列的相等
+ *        谓词）。
+ */
+[[nodiscard]]
+auto same_callback_edge(
+    const CallbackEdgeView& lhs,
+    const CallbackEdgeView& rhs) -> bool
+{
+    return lhs.src_key == rhs.src_key && lhs.dst_key == rhs.dst_key
+           && lhs.attrs == rhs.attrs && lhs.confidence == rhs.confidence
+           && lhs.occurrences == rhs.occurrences && lhs.line == rhs.line
+           && lhs.file == rhs.file;
+}
+
+void callback_called_registration(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_called");
+    cg::test::check(r, sum.failed == 0, "callback_called indexes cleanly");
+
+    const std::uint32_t called = db::edge_attrs::callback_source_called;
+    const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+
+    int  positive_count = 0;
+    int  positive_lambdas = 0;
+    bool has_target_cb = false;
+    bool has_target_fn_ptr = false;
+    bool positive_attrs_ok = true;
+    for (const CallbackEdgeView& e : edges)
+    {
+        if (e.src_key.find("|positive_caller|") == std::string::npos)
+        {
+            continue;
+        }
+        ++positive_count;
+        if (e.dst_key.find("|target_cb|") != std::string::npos)
+        {
+            has_target_cb = true;
+        }
+        if (e.dst_key.find("|target_fn_ptr|") != std::string::npos)
+        {
+            has_target_fn_ptr = true;
+        }
+        if (e.dst_key.find("operator()@L") != std::string::npos)
+        {
+            ++positive_lambdas;
+        }
+        positive_attrs_ok = positive_attrs_ok && e.attrs == called
+                            && e.confidence == 0.7 && e.occurrences == 1;
+    }
+    cg::test::check(
+        r,
+        positive_count == 4 && has_target_cb && has_target_fn_ptr
+            && positive_lambdas == 2 && positive_attrs_ok,
+        "called-parameter registration emits one edge per lambda and "
+        "function target with the called source bit");
+
+    bool negative_edges_clean = true;
+    for (const CallbackEdgeView& e : edges)
+    {
+        for (const std::string_view negative :
+             {"|address_only_caller|",
+              "|null_caller|",
+              "|not_listed_caller|",
+              "|root_outside_caller|",
+              "|use_mat_caller|",
+              "|compare_caller|",
+              "|decltype_caller|",
+              "|noexcept_caller|",
+              "|typeid_caller|"})
+        {
+            if (e.src_key.find(negative) != std::string::npos)
+            {
+                negative_edges_clean = false;
+            }
+        }
+    }
+    cg::test::check(
+        r,
+        negative_edges_clean,
+        "address-only, cv::Mat-like, out-of-root, non-list, null-argument, "
+        "operator, decltype, noexcept and typeid negatives emit no callback "
+        "edges");
+
+    int  mixed_count = 0;
+    bool mixed_ok = false;
+    for (const CallbackEdgeView& e : edges)
+    {
+        if (e.src_key.find("|mixed_install|") != std::string::npos
+            && e.dst_key.find("|shared_cb|") != std::string::npos)
+        {
+            ++mixed_count;
+            // 名单里的 EnumWindows 在本夹具里是项目内的前置声明（函数体不在
+            // 项目里）：不是平台接口，这一行只剩 InvokeCmp 带来的被调用位。
+            // 平台位与被调用位落在同一条边上的形态由
+            // analysis.callback.platform_shadow_semantics 覆盖。
+            mixed_ok = e.attrs == called && e.confidence == 0.7
+                       && e.occurrences == 1 && e.line > 0;
+        }
+    }
+    cg::test::check(
+        r,
+        mixed_count == 1 && mixed_ok && edges.size() == 5,
+        "a listed name declared inside the project adds no platform bit; the "
+        "called source alone stays on the shared edge key with occurrences 1");
+
+    cg::test::check(
+        r,
+        caller_has_param_site(store, "InvokeParam", 0)
+            && caller_has_param_site(store, "InvokeStdFn", 0),
+        "real parameter calls on function pointer and std::function params "
+        "are collected");
+    cg::test::check(
+        r,
+        !caller_has_any_param_site(store, "UseMat")
+            && !caller_has_any_param_site(store, "AddressOnly")
+            && !caller_has_any_param_site(store, "CompareOnly")
+            && !caller_has_any_param_site(store, "DecltypeOnly")
+            && !caller_has_any_param_site(store, "NoexceptOnly")
+            && !caller_has_any_param_site(store, "TypeidOnly"),
+        "concrete operator(), address-only, dependent operator, decltype, "
+        "noexcept and typeid contexts are excluded from parameter-call "
+        "sites");
+
+    const auto second = index_fixture(store, "callback_called");
+    const std::vector<CallbackEdgeView> again = callback_edge_views(store);
+
+    const bool reindex_same =
+        second.failed == 0
+        && std::ranges::is_permutation(edges, again, same_callback_edge)
+        && std::ranges::all_of(
+            again,
+            [](const CallbackEdgeView& e) { return e.occurrences == 1; });
+    cg::test::check(
+        r,
+        reindex_same,
+        "re-indexing replaces callback edges without growing occurrences");
+}
+
+const cg::test::Registrar reg_callback_called{
+    "analysis.callback.called_registration",
+    &callback_called_registration};
+
+/** @brief 回调观测记录的起点唯一键是否含指定片段。 */
+[[nodiscard]]
+auto callback_edge_from(const CallbackEdgeView& e, std::string_view caller)
+    -> bool
+{
+    return e.src_key.find(std::format("|{}|", caller)) != std::string::npos;
+}
+
+/**
+ * @brief 名字在平台名单里的接口按被调声明在不在项目根之外分成两种处理：
+ *        项目内声明并定义的同名函数解析成库内符号、回调边只带被调用位；
+ *        界外声明的接口不解析、回调边带平台位。
+ *
+ * @internal 夹具 callback_platform_shadow 的接口声明在项目根之外（sys 目录，
+ *           模拟系统头），项目内另有定义了函数体的 fake::EnumWindows。逐调用
+ *           者核对调用点的 callee_external、被调解析结果与回调边的来源位；
+ *           同一行上一个平台接口调用与一个项目内同名函数调用交付同一个目标
+ *           时两个来源位按位或；名单外的界外调用不落调用点、不出边；交付
+ *           事实只来自行为来源。重新索引后边逐条相同。
+ */
+void callback_platform_shadow_semantics(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_platform_shadow/src");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "callback_platform_shadow indexes cleanly");
+
+    const std::uint32_t called = db::edge_attrs::callback_source_called;
+    const std::uint32_t platform = db::edge_attrs::callback_source_platform;
+
+    const std::vector<cg::db::CallSiteRow> lambda_sites =
+        call_site_rows_of(store, "install_lambda");
+    bool in_project_ok = lambda_sites.size() == 1;
+    if (in_project_ok)
+    {
+        const cg::db::CallSiteRow& row = lambda_sites.front();
+        in_project_ok = site_is_resolved_in_project(row);
+        if (in_project_ok)
+        {
+            const auto callee = cg::db::get_symbol(store, *row.callee_id);
+            in_project_ok =
+                callee && callee->name == "EnumWindows" && callee->ns == "fake";
+        }
+    }
+    cg::test::check(
+        r,
+        in_project_ok,
+        "the in-project same-name function is resolved as the callee and its "
+        "site has callee_external 0");
+
+    bool outside_ok = true;
+    for (const std::string_view caller :
+         {"install_platform", "install_outside"})
+    {
+        const std::vector<cg::db::CallSiteRow> rows =
+            call_site_rows_of(store, caller);
+        outside_ok = outside_ok && rows.size() == 1;
+        if (rows.size() == 1)
+        {
+            outside_ok =
+                outside_ok && site_is_unresolved_external(rows.front());
+        }
+    }
+    const std::vector<cg::db::CallSiteRow> mixed_sites =
+        call_site_rows_of(store, "mixed_install");
+    bool mixed_sites_ok = mixed_sites.size() == 2;
+    for (const cg::db::CallSiteRow& row : mixed_sites)
+    {
+        const bool external = row.callee_name == "SetUnhandledExceptionFilter";
+        mixed_sites_ok = mixed_sites_ok
+                         && (external ? site_is_unresolved_external(row)
+                                      : site_is_resolved_in_project(row));
+    }
+    cg::test::check(
+        r,
+        outside_ok && mixed_sites_ok
+            && call_site_rows_of(store, "not_listed_caller").empty(),
+        "listed APIs declared outside the roots keep callee_external 1 and "
+        "stay unresolved while the unlisted external call leaves no site");
+
+    const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+    int                                 lambda_edges = 0;
+    int                                 platform_edges = 0;
+    int                                 mixed_edges = 0;
+    bool                                edges_ok = true;
+    for (const CallbackEdgeView& e : edges)
+    {
+        edges_ok = edges_ok && e.confidence == 0.7 && e.occurrences == 1
+                   && !callback_edge_from(e, "not_listed_caller");
+        if (callback_edge_from(e, "install_lambda"))
+        {
+            ++lambda_edges;
+            edges_ok = edges_ok && e.attrs == called
+                       && e.dst_key.find("operator()@L") != std::string::npos;
+        }
+        else if (
+            callback_edge_from(e, "install_platform")
+            || callback_edge_from(e, "install_outside"))
+        {
+            ++platform_edges;
+            edges_ok = edges_ok && e.attrs == platform;
+        }
+        else if (callback_edge_from(e, "mixed_install"))
+        {
+            ++mixed_edges;
+            edges_ok = edges_ok && e.attrs == (platform | called)
+                       && e.dst_key.find("|on_crash|") != std::string::npos;
+        }
+    }
+    cg::test::check(
+        r,
+        edges_ok && lambda_edges == 1 && platform_edges == 2 && mixed_edges == 1
+            && edges.size() == 4,
+        "the in-project same-name function emits a called-only edge, the "
+        "outside declarations emit platform-only edges and the mixed line ORs "
+        "both bits on one edge");
+
+    bool facts_ok = true;
+    int  facts_from_mixed = 0;
+    int  facts_from_lambda = 0;
+    for (const db::CallbackHandoffRow& fact :
+         store.all_callback_handoff_sites())
+    {
+        const auto src = cg::db::get_symbol(store, fact.src_id);
+        if (!src)
+        {
+            facts_ok = false;
+            continue;
+        }
+        facts_ok = facts_ok && fact.source_bits == called;
+        facts_from_mixed += src->qualified_name == "mixed_install" ? 1 : 0;
+        facts_from_lambda += src->qualified_name == "install_lambda" ? 1 : 0;
+    }
+    cg::test::check(
+        r,
+        facts_ok && facts_from_mixed == 1 && facts_from_lambda == 1,
+        "handoff facts come from the behavior sources only, never from the "
+        "platform-only sites");
+
+    const auto second = index_fixture(store, "callback_platform_shadow/src");
+    const std::vector<CallbackEdgeView> again = callback_edge_views(store);
+    cg::test::check(
+        r,
+        second.failed == 0
+            && std::ranges::is_permutation(edges, again, same_callback_edge),
+        "re-indexing the shadow fixture reproduces the same callback edges");
+}
+
+const cg::test::Registrar reg_callback_platform_shadow{
+    "analysis.callback.platform_shadow_semantics",
+    &callback_platform_shadow_semantics};
+
+/**
+ * @brief 名单里的名字在项目内只有前置声明时：声明在界内，不是平台接口；也
+ *        不被按名字认到项目内另一个同名函数，哪怕那个函数与前置声明在同一个
+ *        命名空间里。调用点不解析成库内符号，不出回调边，不出交付事实。项目
+ *        内定义了函数体的同名函数照常精确解析。
+ *
+ * @internal 夹具 callback_self_declared 在翻译单元内前置声明 EnumWindows 与
+ *           SetUnhandledExceptionFilter，项目内另有定义了函数体的
+ *           fake::EnumWindows，以及全局命名空间里签名不同的 EnumWindows。
+ *           界内的名单名字只认精确档：按命名空间尾解析的那一档不看签名，会
+ *           把前置声明的调用点认成全局命名空间里那个同名函数。逐调用者核对
+ *           调用点的解析结果、回调边的起点与交付事实的起点；有定义的两个同
+ *           名函数各出一条只带被调用位的边。
+ */
+void callback_self_declared_semantics(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_self_declared");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "callback_self_declared indexes cleanly");
+
+    // 有定义的同名函数：fake::EnumWindows 与前置声明命名空间不同，全局的
+    // EnumWindows 与前置声明命名空间相同、签名不同。
+    constexpr std::pair<std::string_view, std::string_view> defined[] = {
+        {"install_lambda", "fake"},
+        {"install_same_ns", ""},
+    };
+    bool defined_ok = true;
+    for (const auto& [caller, ns] : defined)
+    {
+        const std::vector<cg::db::CallSiteRow> rows =
+            call_site_rows_of(store, caller);
+        defined_ok = defined_ok && rows.size() == 1;
+        if (!defined_ok)
+        {
+            continue;
+        }
+        const cg::db::CallSiteRow& row = rows.front();
+        defined_ok = site_is_resolved_in_project(row);
+        if (defined_ok)
+        {
+            const auto callee = cg::db::get_symbol(store, *row.callee_id);
+            defined_ok =
+                callee && callee->name == "EnumWindows" && callee->ns == ns;
+        }
+    }
+    cg::test::check(
+        r,
+        defined_ok,
+        "both in-project same-name functions with a body are resolved as the "
+        "callee by the exact tier, the one sharing the forward declaration's "
+        "namespace included");
+
+    bool declared_only_ok = true;
+    for (const std::string_view caller :
+         {"install_platform", "install_outside"})
+    {
+        const std::vector<cg::db::CallSiteRow> rows =
+            call_site_rows_of(store, caller);
+        declared_only_ok = declared_only_ok && rows.size() == 1;
+        if (rows.size() == 1)
+        {
+            declared_only_ok =
+                declared_only_ok && site_is_unresolved_in_project(rows.front());
+        }
+    }
+    cg::test::check(
+        r,
+        declared_only_ok,
+        "a listed name that is only forward-declared inside the project "
+        "stays unresolved instead of being taken for a same-name function, "
+        "even one in the same namespace");
+
+    const std::uint32_t called = db::edge_attrs::callback_source_called;
+    const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+    int                                 lambda_edges = 0;
+    int                                 same_ns_edges = 0;
+    int                                 declared_edges = 0;
+    bool                                edges_ok = true;
+    for (const CallbackEdgeView& e : edges)
+    {
+        const bool from_lambda = callback_edge_from(e, "install_lambda");
+        const bool from_same_ns = callback_edge_from(e, "install_same_ns");
+        const bool from_declared = callback_edge_from(e, "install_platform")
+                                   || callback_edge_from(e, "install_outside");
+        lambda_edges += from_lambda ? 1 : 0;
+        same_ns_edges += from_same_ns ? 1 : 0;
+        declared_edges += from_declared ? 1 : 0;
+        edges_ok = edges_ok && e.confidence == 0.7 && e.occurrences == 1;
+        if (from_lambda || from_same_ns)
+        {
+            edges_ok = edges_ok && e.attrs == called
+                       && e.dst_key.find("operator()@L") != std::string::npos;
+        }
+    }
+    cg::test::check(
+        r,
+        edges_ok && lambda_edges == 1 && same_ns_edges == 1
+            && declared_edges == 0 && edges.size() == 2,
+        "each in-project same-name function with a body emits one called-only "
+        "edge; the forward-declared listed names emit neither a platform edge "
+        "nor an edge attributed to either same-name function");
+
+    int  facts = 0;
+    int  facts_from_lambda = 0;
+    int  facts_from_same_ns = 0;
+    bool facts_ok = true;
+    for (const db::CallbackHandoffRow& fact :
+         store.all_callback_handoff_sites())
+    {
+        ++facts;
+        const auto src = cg::db::get_symbol(store, fact.src_id);
+        facts_ok = facts_ok && fact.source_bits == called;
+        if (!src)
+        {
+            facts_ok = false;
+            continue;
+        }
+        facts_from_lambda += src->qualified_name == "install_lambda" ? 1 : 0;
+        facts_from_same_ns += src->qualified_name == "install_same_ns" ? 1 : 0;
+    }
+    cg::test::check(
+        r,
+        facts_ok && facts == 2 && facts_from_lambda == 1
+            && facts_from_same_ns == 1,
+        "handoff facts come only from the call sites of the two in-project "
+        "definitions, never on behalf of the forward-declared listed names");
+}
+
+const cg::test::Registrar reg_callback_self_declared{
+    "analysis.callback.self_declared_listed_api",
+    &callback_self_declared_semantics};
+
+void callback_reg_ext_targets(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_reg_ext");
+    cg::test::check(r, sum.failed == 0, "callback_reg_ext indexes cleanly");
+
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallLambdaToStdFn",
+            "ByValue",
+            "operator()@L")
+            && site_arg_target_has(
+                store,
+                "CallLambdaToStdFn",
+                "ByValue",
+                "|p0"),
+        "lambda to std::function by value records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallLambdaToStdFn",
+            "ByConstRef",
+            "operator()@L"),
+        "lambda to std::function const ref records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallLambdaToStdFn",
+            "ByValueStd",
+            "operator()@L"),
+        "lambda to direct std::function by value records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallLambdaToStdFn",
+            "ByConstRefStd",
+            "operator()@L"),
+        "lambda to direct std::function const ref records its target key");
+
+    cg::test::check(
+        r,
+        site_arg_target_has(store, "CallAddrToStdFn", "ByValue", "FreeTarget"),
+        "addr-of function to std::function by value records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallAddrToStdFn",
+            "ByConstRef",
+            "FreeTarget"),
+        "addr-of function to std::function const ref records its target key");
+
+    cg::test::check(
+        r,
+        site_arg_target_has(store, "CallBareToStdFn", "ByValue", "FreeTarget"),
+        "bare function to std::function by value records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallBareToStdFn",
+            "ByConstRef",
+            "FreeTarget"),
+        "bare function to std::function const ref records its target key");
+
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallLambdaToFnPtr",
+            "FnPtr",
+            "operator()@L"),
+        "lambda to function pointer parameter records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(store, "CallAddrToFnPtr", "FnPtr", "FreeTarget"),
+        "addr-of function to function pointer parameter keeps its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(store, "CallBareToFnPtr", "FnPtr", "FreeTarget"),
+        "bare function to function pointer parameter keeps its target key");
+
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallMoveToStdFn",
+            "ByValue",
+            "operator()@L"),
+        "moved lambda to std::function records its target key");
+    cg::test::check(
+        r,
+        site_arg_target_has(
+            store,
+            "CallMoveToStdFn",
+            "ByConstRef",
+            "FreeTarget"),
+        "moved function to std::function records its target key");
+
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallExplicitToStdFn", "ByValue", "||"),
+        "explicit construction form keeps an empty target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallExplicitBraceToStdFn",
+            "ByValue",
+            "||"),
+        "explicit brace construction form keeps an empty target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallImmediateLambda", "TakeInt", "||"),
+        "immediately invoked lambda result is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallMemberOperator", "TakeInt", "||"),
+        "overloaded member operator expression is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallFreeOperator", "TakeInt", "||"),
+        "overloaded free operator expression is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallExplicitOperatorPlus",
+            "TakeInt",
+            "||"),
+        "explicit operator+ call is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallExplicitOperatorCall",
+            "TakeInt",
+            "||"),
+        "explicit operator() call is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallNullToFnPtr", "FnPtr", "||"),
+        "null function pointer argument keeps an empty target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallExternalTarget", "ByVoid", "||"),
+        "out-of-root function target keeps an empty arg target");
+
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallWrapperInt", "TakeWrapper", "||"),
+        "wrapper constructed from int is not a function target");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallWrapperExplicit",
+            "TakeWrapper",
+            "||"),
+        "explicit wrapper construction is not drilled");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallWrapperImplicit",
+            "TakeWrapper",
+            "||"),
+        "project wrapper implicit construction is not drilled");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallTplWrapperExplicit",
+            "TakeTplWrapper",
+            "||"),
+        "explicit template-wrapper construction is not drilled");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(
+            store,
+            "CallTplWrapperImplicit",
+            "TakeTplWrapper",
+            "||"),
+        "project template-wrapper implicit construction is not drilled");
+    cg::test::check(
+        r,
+        site_arg_target_lacks(store, "CallPlain", "TakePlain", "||"),
+        "plain aggregate construction keeps an empty target");
+}
+
+const cg::test::Registrar reg_callback_reg_ext_targets{
+    "analysis.callback.reg_ext_targets",
+    &callback_reg_ext_targets};
+
+/** @brief 回调形参行为证据观测行（属主键与站点路径已展开）。 */
+struct ParamEvidenceView
+{
+    std::string owner_key;
+    std::string inst_usr;
+    int         param_index = 0;
+    int         mode = 0;
+    std::string file;
+    int         line = 0;
+    int         col = 0;
+    std::string related_key;
+    int         related_param = -1;
+    std::string related_inst_usr;
+    std::string entry_file;
+    std::string entry_digest;
+};
+
+/** @brief 读出全部回调形参行为证据并展开属主键与文件路径。 */
+[[nodiscard]]
+auto param_evidence_views(db::GraphStore& store)
+    -> std::vector<ParamEvidenceView>
+{
+    std::map<db::FileId, std::string> file_path;
+    for (const db::FileRow& f : db::all_files(store))
+    {
+        file_path.emplace(f.id, f.path);
+    }
+    std::vector<ParamEvidenceView> out;
+    for (const db::CallbackParamEvidenceRow& row :
+         store.all_callback_param_evidence())
+    {
+        const auto owner = db::get_symbol(store, row.owner_id);
+        const auto file = file_path.find(row.file_id);
+        const auto entry_file = file_path.find(row.entry_file_id);
+        out.push_back(
+            {.owner_key = owner ? owner->unique_key : std::string{},
+             .inst_usr = row.inst_usr,
+             .param_index = row.param_index,
+             .mode = row.mode,
+             .file = file != file_path.end() ? file->second : std::string{},
+             .line = row.line,
+             .col = row.col,
+             .related_key = row.related_key,
+             .related_param = row.related_param,
+             .related_inst_usr = row.related_inst_usr,
+             .entry_file = entry_file != file_path.end() ? entry_file->second
+                                                         : std::string{},
+             .entry_digest = row.entry_digest});
+    }
+    return out;
+}
+
+/** @brief 证据观测集里是否存在指定属主、形参位与种类的行。 */
+[[nodiscard]]
+auto has_param_evidence(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle,
+    int                                   param_index,
+    int                                   mode) -> bool
+{
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos
+            && v.param_index == param_index && v.mode == mode)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 证据观测集里是否存在带解析目标与目标形参位的转交行；要求目标实例
+ *         为空时只匹配合适的目标实例为空串的行。 */
+[[nodiscard]]
+auto has_forward_evidence(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle,
+    int                                   param_index,
+    std::string_view                      related_needle,
+    int                                   related_param,
+    bool require_empty_target_instance = false) -> bool
+{
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos
+            && v.param_index == param_index
+            && v.mode == db::callback_param_mode_forwarded
+            && v.related_key.find(related_needle) != std::string::npos
+            && v.related_param == related_param
+            && (!require_empty_target_instance || v.related_inst_usr.empty()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 证据观测集里是否存在目标未解析的转交行（空目标键与负一形参位）。 */
+[[nodiscard]]
+auto has_unresolved_forward(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle,
+    int                                   param_index) -> bool
+{
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos
+            && v.param_index == param_index
+            && v.mode == db::callback_param_mode_forwarded
+            && v.related_key.empty() && v.related_param == -1)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 证据观测集里是否存在指定属主的任一行（任意形参位与种类）。 */
+[[nodiscard]]
+auto has_any_evidence_for(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle) -> bool
+{
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 指向指定属主、形参位与种类的全部证据观测行。 */
+[[nodiscard]]
+auto evidence_rows_for(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle,
+    int                                   param_index,
+    int mode) -> std::vector<const ParamEvidenceView*>
+{
+    std::vector<const ParamEvidenceView*> out;
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos
+            && v.param_index == param_index && v.mode == mode)
+        {
+            out.push_back(&v);
+        }
+    }
+    return out;
+}
+
+/** @brief 指向指定属主、形参位与种类且带来源实例编号的证据观测行。 */
+[[nodiscard]]
+auto instance_evidence_rows_for(
+    const std::vector<ParamEvidenceView>& views,
+    std::string_view                      owner_needle,
+    int                                   param_index,
+    int mode) -> std::vector<const ParamEvidenceView*>
+{
+    std::vector<const ParamEvidenceView*> out;
+    for (const ParamEvidenceView* v :
+         evidence_rows_for(views, owner_needle, param_index, mode))
+    {
+        if (!v->inst_usr.empty())
+        {
+            out.push_back(v);
+        }
+    }
+    return out;
+}
+
+/** @brief 满足起点/终点片段与来源位的回调边条数（attrs 精确相等）。 */
+[[nodiscard]]
+auto count_callback_edges(
+    const std::vector<CallbackEdgeView>& edges,
+    std::string_view                     src_needle,
+    std::string_view                     dst_needle,
+    std::uint32_t                        attrs) -> int
+{
+    int count = 0;
+    for (const CallbackEdgeView& e : edges)
+    {
+        if (e.src_key.find(src_needle) != std::string::npos
+            && e.dst_key.find(dst_needle) != std::string::npos
+            && e.attrs == attrs)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/** @brief 指定起点片段是否有任意回调边。 */
+[[nodiscard]]
+auto has_callback_edge_from(
+    const std::vector<CallbackEdgeView>& edges,
+    std::string_view                     src_needle) -> bool
+{
+    for (const CallbackEdgeView& e : edges)
+    {
+        if (e.src_key.find(src_needle) != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 证据观测集的多重签名（用于两次索引结果逐行对账）。 */
+[[nodiscard]]
+auto param_evidence_signatures(const std::vector<ParamEvidenceView>& views)
+    -> std::vector<std::string>
+{
+    std::vector<std::string> out;
+    out.reserve(views.size());
+    for (const ParamEvidenceView& v : views)
+    {
+        out.push_back(
+            std::format(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                v.owner_key,
+                v.inst_usr,
+                v.param_index,
+                v.mode,
+                v.file,
+                v.line,
+                v.col,
+                v.related_key,
+                v.related_param,
+                v.related_inst_usr,
+                v.entry_digest));
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+void callback_param_evidence_collection(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_evidence");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "callback_evidence fixture indexes cleanly");
+    const int stored = db::callback_param_mode_stored;
+    const int forwarded = db::callback_param_mode_forwarded;
+    const std::vector<ParamEvidenceView> views = param_evidence_views(store);
+    cg::test::check(
+        r,
+        !views.empty(),
+        "callback parameter evidence rows are stored");
+
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_assign|", 0, stored)
+            && has_param_evidence(views, "|store_copy|", 0, stored),
+        "assignment to a function-wrapper field records stored evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|InitStore|", 0, stored)
+            && has_param_evidence(views, "|Holder|", 0, stored),
+        "constructor initializer list records stored evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_index|", 1, stored)
+            && has_param_evidence(views, "|store_push|", 0, stored)
+            && has_param_evidence(views, "|store_assign_fill|", 1, stored),
+        "container index assignment, push_back and assign record stored "
+        "evidence at the callable parameter's slot");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_param_push|", 1, stored)
+            && has_param_evidence(views, "|store_param_index|", 2, stored),
+        "container writes through container parameters record stored "
+        "evidence");
+    cg::test::check(
+        r,
+        !has_param_evidence(views, "|store_param_push|", 0, stored)
+            && !has_param_evidence(views, "|store_param_index|", 0, stored)
+            && !has_param_evidence(views, "|store_param_index|", 1, stored),
+        "non-callable container parameters produce no stored evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|enqueue|", 1, stored),
+        "nested container element write records stored evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_global|", 0, stored)
+            && has_param_evidence(views, "|store_member_local|", 0, stored)
+            && has_param_evidence(views, "|store_fp|", 0, stored),
+        "global slot, local structure field and function-pointer field "
+        "assignments record stored evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_aggregate_cb|", 0, stored)
+            && has_param_evidence(views, "|store_aggregate_fp|", 0, stored)
+            && has_param_evidence(views, "|store_notify_brace|", 0, stored),
+        "aggregate initialization and braced assignment record stored "
+        "evidence for callable parameters");
+    cg::test::check(
+        r,
+        !has_param_evidence(views, "|store_aggregate_cb|", 1, stored)
+            && !has_param_evidence(views, "|store_aggregate_fp|", 1, stored)
+            && !has_param_evidence(views, "|store_notify_brace|", 1, stored),
+        "context pointer parameters adjacent to callbacks emit no evidence");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|store_capture_queue|", 0, stored)
+            && has_param_evidence(views, "|store_thread|", 0, stored),
+        "lambda capture handed to a queue or thread records stored "
+        "evidence");
+
+    cg::test::check(
+        r,
+        has_forward_evidence(views, "|forward_known|", 0, "|sink_known|", 0)
+            && has_forward_evidence(views, "|forward_ctor|", 0, "|Holder|", 0),
+        "forwarding a parameter to a resolved callee or constructor records "
+        "its target key and formal parameter index");
+    cg::test::check(
+        r,
+        has_unresolved_forward(views, "|forward_unknown|", 0),
+        "forwarding to an unresolved target leaves an empty target key and "
+        "minus one parameter index");
+    cg::test::check(
+        r,
+        has_forward_evidence(
+            views,
+            "|template_forward_known|",
+            0,
+            "|sink_known|",
+            0),
+        "template instance body forwarding records evidence under the "
+        "primary template key");
+    cg::test::check(
+        r,
+        has_forward_evidence(views, "|forward_plain|", 0, "|sink_known|", 0),
+        "plain parameter forwarding resolves to the callee and parameter "
+        "index");
+    cg::test::check(
+        r,
+        !has_any_evidence_for(views, "|template_forward_unknown|"),
+        "template type parameter forwarded to an unresolved target emits no "
+        "evidence");
+    cg::test::check(
+        r,
+        !has_any_evidence_for(views, "|pass_tag_by_val|")
+            && !has_any_evidence_for(views, "|pass_tag_by_move|"),
+        "concrete tag parameters handed by value or move into a call keep no "
+        "implicit copy or move constructor evidence rows");
+    cg::test::check(
+        r,
+        has_forward_evidence(views, "|post_dep|", 1, "|DepHandler|reg|", 0)
+            && !has_unresolved_forward(views, "|post_dep|", 1),
+        "free function template with a dependent receiver records the "
+        "resolved target only from the instance body");
+    cg::test::check(
+        r,
+        has_forward_evidence(
+            views,
+            "|forward_to_spec|",
+            0,
+            "|spec_target_fn|",
+            1,
+            true),
+        "forwarding to a defined explicit specialization resolves the "
+        "specialization's own key and parameter index without a target "
+        "instance id");
+    const std::vector<const ParamEvidenceView*> spec_undef_rows =
+        evidence_rows_for(views, "|forward_to_spec_undef|", 0, forwarded);
+    cg::test::check(
+        r,
+        spec_undef_rows.size() == 1 && spec_undef_rows[0]->related_key.empty()
+            && spec_undef_rows[0]->related_param == -1
+            && spec_undef_rows[0]->related_inst_usr.empty()
+            && !has_forward_evidence(
+                views,
+                "|forward_to_spec_undef|",
+                0,
+                "|spec_undef_target|",
+                1)
+            && has_unresolved_forward(views, "|forward_to_spec_undef|", 0),
+        "forwarding to a definition-less explicit specialization leaves one "
+        "unresolved row with empty target identity instead of folding to the "
+        "primary template");
+    cg::test::check(
+        r,
+        has_param_evidence(views, "|OnExitBrace|", 0, stored)
+            && has_param_evidence(views, "|CtorTemplateGuard|", 0, stored)
+            && has_param_evidence(views, "|make_apply|", 0, stored),
+        "dependent forward calls in template constructors and aggregate "
+        "initialization record stored evidence");
+    cg::test::check(
+        r,
+        has_unresolved_forward(views, "|TemplateCtorForward|", 0)
+            && has_unresolved_forward(views, "|TemplateMethodForward|", 0)
+            && has_unresolved_forward(views, "|CtorTemplateForward|", 0),
+        "class template constructors and member functions forwarding "
+        "explicit callable parameters to unresolved targets keep empty "
+        "target keys");
+    cg::test::check(
+        r,
+        !has_any_evidence_for(views, "|unevaluated_only|"),
+        "decltype contexts emit no stored or forwarded evidence");
+
+    cg::test::check(
+        r,
+        !has_any_evidence_for(views, "|store_int|")
+            && !has_any_evidence_for(views, "|store_local_only|")
+            && !has_any_evidence_for(views, "|address_only|")
+            && !has_any_evidence_for(views, "|pass_int|"),
+        "non-callable parameters, local variables, address-only uses and "
+        "plain scalar calls emit no evidence");
+    cg::test::check(
+        r,
+        !has_any_evidence_for(views, "|assign_container_param|")
+            && !has_any_evidence_for(views, "|forward_container_param|")
+            && !has_any_evidence_for(views, "|sink_container|"),
+        "container parameters whose element type is callable emit no "
+        "evidence when stored into a field or forwarded");
+
+    bool modes_and_defaults_ok = true;
+    bool entry_trace_ok = true;
+    for (const ParamEvidenceView& v : views)
+    {
+        if (v.mode != stored && v.mode != forwarded)
+        {
+            modes_and_defaults_ok = false;
+        }
+        if (v.mode == stored
+            && (!v.related_key.empty() || v.related_param != -1
+                || !v.related_inst_usr.empty()))
+        {
+            modes_and_defaults_ok = false;
+        }
+        if (v.entry_digest.empty() || v.entry_file.empty()
+            || v.entry_file.find("callback_evidence") == std::string::npos
+            || v.line <= 0 || v.col < 0 || v.file.empty())
+        {
+            entry_trace_ok = false;
+        }
+    }
+    cg::test::check(
+        r,
+        modes_and_defaults_ok,
+        "evidence modes stay in the closed enum and stored rows keep empty "
+        "related defaults");
+    cg::test::check(
+        r,
+        entry_trace_ok,
+        "every evidence row carries site coordinates and traces back to its "
+        "contributing entry main file and digest");
+
+    const std::vector<std::string> before = param_evidence_signatures(views);
+    const auto again = index_fixture(store, "callback_evidence");
+    const std::vector<ParamEvidenceView> views_again =
+        param_evidence_views(store);
+    cg::test::check(
+        r,
+        again.failed == 0 && param_evidence_signatures(views_again) == before,
+        "re-indexing replaces per-entry evidence without duplicating rows");
+}
+
+const cg::test::Registrar reg_callback_param_evidence_collection{
+    "analysis.callback.param_evidence_collection",
+    &callback_param_evidence_collection};
+
+/**
+ * @brief 模板实例证据按实例归属：同一模板双实例并存、模板转交模板时按
+ *        目标实例匹配，以及边发射按调用点实际实例取模式。
+ */
+void callback_param_evidence_instance_attribution(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_evidence");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "callback_evidence fixture indexes cleanly for instance attribution");
+    const int           forwarded = db::callback_param_mode_forwarded;
+    const std::uint32_t forwarded_source =
+        db::edge_attrs::callback_source_forwarded;
+    const std::vector<ParamEvidenceView> views = param_evidence_views(store);
+
+    const std::vector<const ParamEvidenceView*> overload_rows =
+        evidence_rows_for(views, "|dispatch_overload|", 1, forwarded);
+    bool overload_rows_ok = overload_rows.size() == 2;
+    if (overload_rows_ok)
+    {
+        const ParamEvidenceView& a = *overload_rows[0];
+        const ParamEvidenceView& b = *overload_rows[1];
+        overload_rows_ok =
+            !a.inst_usr.empty() && !b.inst_usr.empty()
+            && a.inst_usr != b.inst_usr
+            && a.related_key.find("|impl_overload|") != std::string::npos
+            && b.related_key.find("|impl_overload|") != std::string::npos
+            && a.related_key != b.related_key && a.related_param == 1
+            && b.related_param == 1 && a.related_inst_usr.empty()
+            && b.related_inst_usr.empty();
+    }
+    cg::test::check(
+        r,
+        overload_rows_ok,
+        "both template instantiations keep their own forwarding evidence row "
+        "with distinct instance and overload target keys");
+
+    const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+    cg::test::check(
+        r,
+        count_callback_edges(
+            edges,
+            "|instantiate_overload_a|",
+            "operator()@L",
+            forwarded_source)
+                == 1
+            && !has_callback_edge_from(edges, "|instantiate_overload_b|")
+            && count_callback_edges(
+                   edges,
+                   "|instantiate_overload_same_line|",
+                   "operator()@L",
+                   forwarded_source)
+                   == 1,
+        "the TagA instantiation call site emits one forwarded callback edge "
+        "while the TagB instantiation emits none and the same-line TagA call "
+        "site emits one");
+
+    const ParamEvidenceView* tag_a_row = nullptr;
+    const ParamEvidenceView* tag_b_row = nullptr;
+    for (const ParamEvidenceView* row : overload_rows)
+    {
+        if (row->inst_usr.find("TagA") != std::string::npos)
+        {
+            tag_a_row = row;
+        }
+        else
+        {
+            tag_b_row = row;
+        }
+    }
+
+    // 同一行两个调用、不同实例：只有 TagA 事实行，TagB 零行；边一条；溯源按边的
+    // 自然键只返回 TagA 证据。
+    const std::vector<db::EdgeRow> reg_edges =
+        db::edges_of_type(store, db::EdgeType::CallbackReg);
+    const db::EdgeRow* same_line_edge = nullptr;
+    for (const db::EdgeRow& edge : reg_edges)
+    {
+        const auto src = db::get_symbol(store, edge.src);
+        if (src.has_value()
+            && src->qualified_name == "instantiate_overload_same_line")
+        {
+            same_line_edge = &edge;
+        }
+    }
+    int                                 same_line_edge_count = 0;
+    std::vector<db::CallbackHandoffRow> same_line_facts;
+    if (same_line_edge != nullptr)
+    {
+        for (const db::EdgeRow& edge : reg_edges)
+        {
+            same_line_edge_count += edge.src == same_line_edge->src ? 1 : 0;
+        }
+        for (const db::CallbackHandoffRow& fact :
+             store.all_callback_handoff_sites())
+        {
+            if (fact.src_id == same_line_edge->src)
+            {
+                same_line_facts.push_back(fact);
+            }
+        }
+    }
+    // TagA 调用是同一行里列号最小的那个 dispatch_overload 调用点。
+    int tag_a_col = -1;
+    for (const db::CallSiteRow& site :
+         call_site_rows_of(store, "instantiate_overload_same_line"))
+    {
+        if (site.callee_name == "dispatch_overload"
+            && (tag_a_col < 0 || site.col < tag_a_col))
+        {
+            tag_a_col = site.col;
+        }
+    }
+    bool facts_ok = same_line_edge != nullptr && same_line_facts.size() == 1
+                    && tag_a_row != nullptr && tag_b_row != nullptr;
+    if (facts_ok)
+    {
+        const db::CallbackHandoffRow& fact = same_line_facts.front();
+        facts_ok = fact.inst_usr == tag_a_row->inst_usr
+                   && fact.inst_usr != tag_b_row->inst_usr
+                   && fact.dst_id == same_line_edge->dst
+                   && fact.site_file_id == same_line_edge->site_file
+                   && fact.site_line == same_line_edge->site_line
+                   && fact.site_col == tag_a_col && fact.param_index == 1
+                   && fact.source_bits == forwarded_source
+                   && same_line_edge_count == 1
+                   && same_line_edge->attrs == forwarded_source;
+    }
+    cg::test::check(
+        r,
+        facts_ok,
+        "of two same-line call sites only the TagA instantiation leaves a "
+        "handoff fact row (at its own call site column) and one edge");
+    std::vector<db::CallbackParamEvidenceRow> same_line_rows;
+    if (same_line_edge != nullptr)
+    {
+        same_line_rows = store.callback_handoff_evidence(
+            same_line_edge->src,
+            same_line_edge->dst,
+            same_line_edge->site_file,
+            same_line_edge->site_line);
+    }
+    cg::test::check(
+        r,
+        same_line_rows.size() == 1 && tag_a_row != nullptr
+            && tag_b_row != nullptr
+            && same_line_rows.front().inst_usr == tag_a_row->inst_usr
+            && same_line_rows.front().related_key == tag_a_row->related_key
+            && same_line_rows.front().inst_usr != tag_b_row->inst_usr,
+        "provenance by the edge's natural key shows only the evidence of the "
+        "call site's instantiation");
+
+    const std::vector<const ParamEvidenceView*> outer_rows =
+        instance_evidence_rows_for(
+            views,
+            "|outer_template_relay|",
+            1,
+            forwarded);
+    bool outer_rows_ok = outer_rows.size() == 2;
+    if (outer_rows_ok)
+    {
+        const ParamEvidenceView& a = *outer_rows[0];
+        const ParamEvidenceView& b = *outer_rows[1];
+        outer_rows_ok =
+            a.inst_usr != b.inst_usr
+            && a.related_key.find("|inner_template_relay|") != std::string::npos
+            && b.related_key.find("|inner_template_relay|") != std::string::npos
+            && a.related_param == 1 && b.related_param == 1
+            && !a.related_inst_usr.empty() && !b.related_inst_usr.empty()
+            && a.related_inst_usr != b.related_inst_usr;
+    }
+    cg::test::check(
+        r,
+        outer_rows_ok,
+        "outer template instances record distinct target instance ids when "
+        "forwarding to another template's matching instance");
+
+    const std::vector<const ParamEvidenceView*> inner_rows =
+        instance_evidence_rows_for(
+            views,
+            "|inner_template_relay|",
+            1,
+            forwarded);
+    bool inner_rows_ok = inner_rows.size() == 2;
+    if (inner_rows_ok)
+    {
+        const ParamEvidenceView& a = *inner_rows[0];
+        const ParamEvidenceView& b = *inner_rows[1];
+        inner_rows_ok =
+            a.inst_usr != b.inst_usr
+            && a.related_key.find("|relay_target|") != std::string::npos
+            && b.related_key.find("|relay_target|") != std::string::npos
+            && a.related_key != b.related_key && a.related_param == 1
+            && b.related_param == 1 && a.related_inst_usr.empty()
+            && b.related_inst_usr.empty();
+    }
+    cg::test::check(
+        r,
+        inner_rows_ok,
+        "inner template instance rows keep their own forwarding targets and "
+        "empty target instance ids for non-template overloads");
+
+    cg::test::check(
+        r,
+        !has_callback_edge_from(edges, "|instantiate_outer_relay_a|")
+            && count_callback_edges(
+                   edges,
+                   "|instantiate_outer_relay_b|",
+                   "operator()@L",
+                   forwarded_source)
+                   == 1,
+        "forwarding closure matches the inner template instance by target "
+        "instance id and emits an edge only for the calling TagB "
+        "instantiation");
+}
+
+const cg::test::Registrar reg_callback_param_evidence_instance_attribution{
+    "analysis.callback.param_evidence_instance_attribution",
+    &callback_param_evidence_instance_attribution};
+
+/**
+ * @brief 回调交付事实的多重签名（两次索引结果逐行对账）：端点与接收方为符号
+ *        唯一键文本，站点文件为编号，整体升序。
+ */
+[[nodiscard]]
+auto handoff_fact_signatures(cg::db::GraphStore& store)
+    -> std::vector<std::string>
+{
+    const auto               key_of = symbol_keys(store);
+    std::vector<std::string> out;
+    for (const cg::db::CallbackHandoffRow& row :
+         store.all_callback_handoff_sites())
+    {
+        out.push_back(
+            std::format(
+                "{}|{}|{}|{}:{}:{}|p{}|{}|{}",
+                key_of.at(row.src_id),
+                key_of.at(row.dst_id),
+                key_of.at(row.callee_id),
+                row.site_file_id,
+                row.site_line,
+                row.site_col,
+                row.param_index,
+                row.inst_usr,
+                row.source_bits));
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+/** @brief 按回调注册边自然键折叠的来源位表：键为（起点、目标、文件、行）。 */
+using FoldedCallbackBits = std::map<
+    std::tuple<cg::db::SymId, cg::db::SymId, cg::db::FileId, int>,
+    std::uint32_t>;
+
+/** @brief 交付事实按边自然键分组、来源位按位或。 */
+[[nodiscard]]
+auto fold_handoff_bits(const std::vector<cg::db::CallbackHandoffRow>& facts)
+    -> FoldedCallbackBits
+{
+    FoldedCallbackBits out;
+    for (const cg::db::CallbackHandoffRow& fact : facts)
+    {
+        out[{fact.src_id, fact.dst_id, fact.site_file_id, fact.site_line}] |=
+            fact.source_bits;
+    }
+    return out;
+}
+
+/** @brief 行为来源的回调边集合（来源位去掉平台位）。 */
+[[nodiscard]]
+auto behavior_callback_edge_bits(cg::db::GraphStore& store)
+    -> FoldedCallbackBits
+{
+    FoldedCallbackBits      out;
+    constexpr std::uint32_t behavior =
+        cg::db::edge_attrs::callback_source_called
+        | cg::db::edge_attrs::callback_source_stored
+        | cg::db::edge_attrs::callback_source_forwarded;
+    for (const cg::db::EdgeRow& edge :
+         cg::db::edges_of_type(store, cg::db::EdgeType::CallbackReg))
+    {
+        if ((edge.attrs & behavior) != 0)
+        {
+            out[{edge.src, edge.dst, edge.site_file, edge.site_line}] =
+                edge.attrs & behavior;
+        }
+    }
+    return out;
+}
+
+/**
+ * @brief 行为来源的回调注册边是交付事实的行粒度投影。
+ *
+ * @internal 对 callback_evidence 与 callback_closure 两个夹具：事实表按（起点、
+ *           目标、文件、行）分组、来源位按位或之后，与去掉平台位的回调边集合逐
+ *           键相等；每个事实行都带行为来源位、不带平台位，并能按（调用者、站点
+ *           坐标、接收方）回到一行调用点；重新索引后事实表逐行相同。纯平台来源
+ *           的夹具 callback_reg 上回调边只带平台位、事实表为空。
+ */
+void callback_handoff_projects_to_edges(R& r)
+{
+    constexpr std::uint32_t platform =
+        cg::db::edge_attrs::callback_source_platform;
+    for (const std::string_view fixture_name :
+         {"callback_evidence", "callback_closure"})
+    {
+        db::GraphStore store{":memory:"};
+        const auto     sum = index_fixture(store, fixture_name);
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            std::format("{} fixture indexes cleanly", fixture_name));
+        const std::vector<db::CallbackHandoffRow> facts =
+            store.all_callback_handoff_sites();
+        cg::test::check(
+            r,
+            !facts.empty(),
+            std::format(
+                "{} fixture stores callback handoff facts",
+                fixture_name));
+        cg::test::check(
+            r,
+            fold_handoff_bits(facts) == behavior_callback_edge_bits(store),
+            std::format(
+                "{}: behavior callback_reg edges are exactly the handoff "
+                "facts folded by natural key with ORed source bits",
+                fixture_name));
+        std::set<
+            std::tuple<cg::db::SymId, cg::db::FileId, int, int, cg::db::SymId>>
+            sites;
+        for (const cg::db::CallSiteRow& row : store.all_call_sites())
+        {
+            if (row.callee_id.has_value())
+            {
+                sites.emplace(
+                    row.caller_id,
+                    row.file_id,
+                    row.line,
+                    row.col,
+                    *row.callee_id);
+            }
+        }
+        bool facts_ok = true;
+        for (const db::CallbackHandoffRow& fact : facts)
+        {
+            facts_ok = facts_ok && fact.source_bits != 0
+                       && (fact.source_bits & platform) == 0
+                       && (fact.source_bits
+                           & ~cg::db::edge_attrs::callback_source_mask)
+                              == 0
+                       && sites.contains(
+                           {fact.src_id,
+                            fact.site_file_id,
+                            fact.site_line,
+                            fact.site_col,
+                            fact.callee_id});
+        }
+        cg::test::check(
+            r,
+            facts_ok,
+            std::format(
+                "{}: every handoff fact carries behavior bits only and maps "
+                "back to one call site by caller, coordinates and callee",
+                fixture_name));
+        const std::vector<std::string> before = handoff_fact_signatures(store);
+        const auto again = index_fixture(store, fixture_name);
+        cg::test::check(
+            r,
+            again.failed == 0 && handoff_fact_signatures(store) == before,
+            std::format(
+                "{}: re-indexing rewrites the handoff facts without residual "
+                "rows",
+                fixture_name));
+    }
+    // 纯平台来源的夹具：回调边只带平台位，事实表为空（平台来源的事实本来
+    // 就在调用点表的被调名、被调是否声明在界外与实参目标里，不另存）。
+    {
+        db::GraphStore store{":memory:"};
+        const auto     sum = index_fixture(store, "callback_reg");
+        cg::test::check(
+            r,
+            sum.failed == 0,
+            "callback_reg fixture indexes cleanly");
+        const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+        bool                                platform_only = !edges.empty();
+        for (const CallbackEdgeView& edge : edges)
+        {
+            platform_only = platform_only && edge.attrs == platform;
+        }
+        cg::test::check(
+            r,
+            platform_only,
+            "callback_reg fixture emits callback_reg edges with the "
+            "platform bit only");
+        cg::test::check(
+            r,
+            store.all_callback_handoff_sites().empty(),
+            "platform-only callback_reg edges write no handoff facts");
+    }
+}
+
+const cg::test::Registrar reg_callback_handoff_projection{
+    "analysis.callback.handoff_projects_to_edges",
+    &callback_handoff_projects_to_edges};
+
+/** @brief 槽终态观测行（属主键、变量名与类型集文本）。 */
+struct SlotTypeView
+{
+    std::string owner_key;
+    std::string var_name;
+    std::string type_text;
+};
+
+/** @brief 读出全部槽终态并展开属主与变量名文本。 */
+[[nodiscard]]
+auto analysis_slot_views(db::GraphStore& store) -> std::vector<SlotTypeView>
+{
+    std::vector<SlotTypeView> out;
+    for (const db::AnalysisSlotRow& row : store.all_analysis_slots())
+    {
+        out.push_back(
+            {.owner_key = store.str_of(row.id.owner),
+             .var_name = store.str_of(row.id.var),
+             .type_text = store.type_set_text(row.type_ids)});
+    }
+    return out;
+}
+
+/** @brief 文本里函数/方法目标键的出现次数。 */
+[[nodiscard]]
+auto count_function_targets(std::string_view text) -> std::size_t
+{
+    std::size_t count = 0;
+    for (std::size_t pos = 0;
+         (pos = text.find("function||", pos)) != std::string_view::npos;
+         pos += 10)
+    {
+        ++count;
+    }
+    for (std::size_t pos = 0;
+         (pos = text.find("method|", pos)) != std::string_view::npos;
+         pos += 7)
+    {
+        ++count;
+    }
+    return count;
+}
+
+/** @brief 指定属主片段与变量名的槽类型集文本；未找到为空串。 */
+[[nodiscard]]
+auto slot_type_text(
+    const std::vector<SlotTypeView>& views,
+    std::string_view                 owner_needle,
+    std::string_view                 var_name) -> std::string
+{
+    for (const SlotTypeView& v : views)
+    {
+        if (v.owner_key.find(owner_needle) != std::string::npos
+            && v.var_name == var_name)
+        {
+            return v.type_text;
+        }
+    }
+    return {};
+}
+
+/** @brief 指定槽是否含恰好 count 个函数/方法目标键。 */
+[[nodiscard]]
+auto slot_has_function_count(
+    const std::vector<SlotTypeView>& views,
+    std::string_view                 owner_needle,
+    std::string_view                 var_name,
+    std::size_t                      count) -> bool
+{
+    const std::string text = slot_type_text(views, owner_needle, var_name);
+    return !text.empty() && count_function_targets(text) == count;
+}
+
+/** @brief 指定调用点某实参位的变量锚点族（裸名/字段/全局/容器）。 */
+[[nodiscard]]
+auto caller_arg_var(
+    cg::db::GraphStore& store,
+    std::string_view    caller,
+    std::string_view    callee,
+    std::size_t         ordinal) -> std::string
+{
+    const auto site = site_named(store, caller, callee);
+    if (!site.has_value())
+    {
+        return {};
+    }
+    const std::vector<std::string> vars =
+        cg::analysis::parse_string_array(site->arg_vars);
+    if (ordinal >= vars.size())
+    {
+        return {};
+    }
+    return vars[ordinal];
+}
+
+/** @brief 回调目标键中转：槽终态与调用点锚点可读目标。 */
+void callback_relay_delivery(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_relay");
+    cg::test::check(r, sum.failed == 0, "callback_relay indexes cleanly");
+    const std::vector<SlotTypeView> views = analysis_slot_views(store);
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|sink_plain|", "cb", 1)
+            && slot_has_function_count(views, "|local_relay|", "a", 1)
+            && slot_has_function_count(views, "|local_relay|", "b", 1)
+            && slot_has_function_count(views, "|local_relay|", "c", 1)
+            && slot_has_function_count(views, "|local_relay|", "d", 1)
+            && slot_has_function_count(views, "|local_relay|", "e", 1)
+            && slot_has_function_count(views, "|local_relay|", "f", 1)
+            && slot_type_text(views, "|local_relay|", "c")
+                   == slot_type_text(views, "|local_relay|", "d")
+            && slot_type_text(views, "|local_relay|", "e")
+                   == slot_type_text(views, "|local_relay|", "f"),
+        "direct, initialized, reassigned, moved and copied local callback "
+        "slots receive the lambda target");
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|closure_var_relay|", "init_taken", 1)
+            && slot_has_function_count(
+                views,
+                "|closure_var_relay|",
+                "copy_taken",
+                1)
+            && slot_has_function_count(
+                views,
+                "|closure_var_relay|",
+                "move_taken",
+                1)
+            && slot_has_function_count(
+                views,
+                "|ClosureContainerStore|",
+                "#elem:items_",
+                1)
+            && slot_has_function_count(
+                views,
+                "|g_closure_vec|",
+                "#elem:g_closure_vec",
+                1),
+        "lambda closure variables carried through initialization, copy, "
+        "move, field containers and global containers keep their target in "
+        "the receiving slots");
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|FieldRelay|", "cb_", 4)
+            && slot_has_function_count(views, "|CtorLambdaRelay|", "cb_", 1)
+            && slot_has_function_count(views, "|FpFieldRelay|", "fn_", 1)
+            && slot_type_text(views, "|FpFieldRelay|", "fn_").find("fp_target")
+                   != std::string::npos,
+        "constructor initializer lists, field assignments and function "
+        "pointer fields receive lambda and function targets");
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|ContainerRelay|", "#elem:vec_", 2)
+            && slot_has_function_count(
+                views,
+                "|ContainerRelay|",
+                "#elem:routes_",
+                2)
+            && slot_has_function_count(
+                views,
+                "|ContainerRelay|",
+                "#elem:assigned_",
+                1)
+            && slot_has_function_count(
+                views,
+                "|AliasContainer|",
+                "#elem:items_",
+                1)
+            && slot_has_function_count(
+                views,
+                "|put_container_param|",
+                "#elem:out",
+                1)
+            && !slot_type_text(views, "|sink_elem|", "cb").empty(),
+        "container element slots receive lambda targets from lambda writes, "
+        "parameter writes, fill writes and container parameters");
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|g_relay_cb|", "g_relay_cb", 2)
+            && slot_has_function_count(
+                views,
+                "|g_relay_map|",
+                "#elem:g_relay_map",
+                1)
+            && slot_has_function_count(
+                views,
+                "|g_relay_vec|",
+                "#elem:g_relay_vec",
+                4)
+            && slot_has_function_count(
+                views,
+                "|g_relay_copy|",
+                "#elem:g_relay_copy",
+                1)
+            && slot_has_function_count(views, "|run_global_range|", "item", 4)
+            && slot_has_function_count(views, "|relay_param|", "cb", 1)
+            && slot_has_function_count(views, "|plain_relay|", "cb", 1)
+            && slot_has_function_count(views, "|register_relay|", "cb", 1)
+            && slot_has_function_count(views, "|tpl_relay|", "f", 1),
+        "global slots, parameter pass-through and template wrapper parameter "
+        "slots receive the lambda target");
+
+    cg::test::check(
+        r,
+        slot_has_function_count(views, "|make_lambda|", "#ret", 1)
+            && slot_has_function_count(views, "|make_from_local|", "#ret", 1)
+            && !slot_type_text(views, "|make_from_param|", "#ret").empty()
+            && slot_has_function_count(views, "|use_factory|", "f", 1)
+            && slot_has_function_count(views, "|use_factory|", "h", 1)
+            && !slot_type_text(views, "|sink_factory|", "cb").empty(),
+        "factory return slots and factory-result consumers receive lambda "
+        "targets");
+
+    const std::vector<ParamEvidenceView> evs = param_evidence_views(store);
+    cg::test::check(
+        r,
+        has_forward_evidence(evs, "|tpl_relay|", 0, "|register_relay|", 0),
+        "template wrapper forwards its parameter target to the inner "
+        "registration call");
+
+    cg::test::check(
+        r,
+        caller_arg_var(store, "ContainerRelay::use_vec", "sink_elem", 0)
+                    .find("#elem:vec_")
+                != std::string::npos
+            && caller_arg_var(store, "ContainerRelay::use_map", "sink_elem", 0)
+                       .find("#elem:routes_")
+                   != std::string::npos
+            && caller_arg_var(store, "FieldRelay::use", "sink_field", 0)
+                       .find("cb_")
+                   != std::string::npos
+            && caller_arg_var(store, "use_global", "sink_global", 0)
+                       .find("@gvar|")
+                   != std::string::npos
+            && caller_arg_var(store, "use_global_map", "sink_global", 0)
+                       .find("#elem:g_relay_map")
+                   != std::string::npos
+            && caller_arg_var(store, "use_global_vec", "sink_elem", 0)
+                       .find("#elem:g_relay_vec")
+                   != std::string::npos,
+        "call argument anchors expose container element, field and global "
+        "slots to the connection stage");
+
+    int  local_relay_sites = 0;
+    bool local_vars_ok = true;
+    for (const cg::db::CallSiteRow& row :
+         call_site_rows_of(store, "local_relay"))
+    {
+        if (row.callee_name != "sink_known")
+        {
+            continue;
+        }
+        ++local_relay_sites;
+        const std::vector<std::string> vars =
+            cg::analysis::parse_string_array(row.arg_vars);
+        if (vars.empty() || vars[0].empty())
+        {
+            local_vars_ok = false;
+            continue;
+        }
+        local_vars_ok = local_vars_ok
+                        && (vars[0] == "a" || vars[0] == "b" || vars[0] == "d"
+                            || vars[0] == "f");
+    }
+    cg::test::check(
+        r,
+        local_relay_sites == 4 && local_vars_ok,
+        "local callback variable arguments keep their slot anchor");
+
+    bool factory_arg_call_key = false;
+    if (const auto site =
+            site_named(store, "use_factory_direct", "sink_factory");
+        site.has_value())
+    {
+        const std::vector<std::string> keys =
+            cg::analysis::parse_string_array(site->arg_call_keys);
+        factory_arg_call_key =
+            keys.size() == 1
+            && keys[0].find("make_lambda") != std::string::npos;
+    }
+    cg::test::check(
+        r,
+        factory_arg_call_key,
+        "factory-result argument exposes its return-slot key to the "
+        "connection stage");
+}
+
+const cg::test::Registrar reg_callback_relay_delivery{
+    "analysis.callback.relay_delivery",
+    &callback_relay_delivery};
+
+/** @brief 满足起点/终点片段且来源位含全部指定位的回调边条数。 */
+[[nodiscard]]
+auto count_callback_edges_with_bits(
+    const std::vector<CallbackEdgeView>& edges,
+    std::string_view                     src_needle,
+    std::string_view                     dst_needle,
+    std::uint32_t                        bits) -> int
+{
+    int count = 0;
+    for (const CallbackEdgeView& e : edges)
+    {
+        if (e.src_key.find(src_needle) != std::string::npos
+            && e.dst_key.find(dst_needle) != std::string::npos
+            && (e.attrs & bits) == bits)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/**
+ * @brief 存储/转交证据接入回调连接、转发闭包与来源位合并。
+ *
+ * @internal 夹具覆盖字段、容器、构造初始化列表、全局槽、函数指针加上下文、
+ *           lambda 捕获交给线程或队列、形参/字段/容器/全局/返回槽中转与
+ *           链式转发，以及取址不存储不转交、泛型无行为转发、非函数实参、
+ *           根外目标、空回调和无行为接收方等负例。
+ */
+void callback_closure_connection(R& r)
+{
+    db::GraphStore store{":memory:"};
+    const auto     sum = index_fixture(store, "callback_closure");
+    cg::test::check(
+        r,
+        sum.failed == 0,
+        "callback_closure fixture indexes cleanly");
+
+    const std::uint32_t called = db::edge_attrs::callback_source_called;
+    const std::uint32_t stored = db::edge_attrs::callback_source_stored;
+    const std::uint32_t forwarded = db::edge_attrs::callback_source_forwarded;
+    const std::vector<CallbackEdgeView> edges = callback_edge_views(store);
+    cg::test::check(
+        r,
+        !edges.empty(),
+        "callback closure emits callback_reg edges");
+    bool semantics_ok = true;
+    for (const CallbackEdgeView& e : edges)
+    {
+        semantics_ok =
+            semantics_ok && e.confidence == 0.7 && e.occurrences == 1
+            && e.attrs != 0
+            && (e.attrs & ~db::edge_attrs::callback_source_mask) == 0;
+    }
+    cg::test::check(
+        r,
+        semantics_ok,
+        "closure edges carry only source bits, confidence 0.7 and "
+        "occurrences 1");
+
+    const std::string lambda_needle = "operator()@L";
+    cg::test::check(
+        r,
+        count_callback_edges(edges, "|call_field_store|", "|target_fn|", stored)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_field_store|",
+                   lambda_needle,
+                   stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_init_store|",
+                   lambda_needle,
+                   stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_container_store|",
+                   lambda_needle,
+                   stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_container_store|",
+                   "|target_fn|",
+                   stored)
+                   == 1,
+        "field, constructor-initializer-list and container storage connect "
+        "their call arguments with the stored bit");
+
+    cg::test::check(
+        r,
+        count_callback_edges(
+            edges,
+            "|call_store_global|",
+            lambda_needle,
+            stored)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_store_fp_ctx|",
+                   "|take_int|",
+                   stored)
+                   == 1
+            && count_callback_edges_with_bits(
+                   edges,
+                   "|call_capture_queue|",
+                   lambda_needle,
+                   stored)
+                   >= 1
+            && count_callback_edges_with_bits(
+                   edges,
+                   "|call_store_thread|",
+                   lambda_needle,
+                   stored)
+                   >= 1,
+        "global slot, function pointer with context, and lambda captures "
+        "handed to a queue or thread connect with the stored bit");
+
+    cg::test::check(
+        r,
+        count_callback_edges(edges, "|use_router|", "|target_fn|", forwarded)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|use_router|",
+                   lambda_needle,
+                   forwarded)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|Router|post|",
+                   "|target_fn|",
+                   stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|Router|post|",
+                   lambda_needle,
+                   stored)
+                   == 1,
+        "Router::post forwards its callback parameter to Router::register_route "
+        "and both the outer post call sites and the inner register_route call "
+        "site connect through the closure");
+
+    cg::test::check(
+        r,
+        count_callback_edges(
+            edges,
+            "|call_invoke_and_store|",
+            lambda_needle,
+            called | stored)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_multi_modes_shared|",
+                   lambda_needle,
+                   called | stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_multi_modes_distinct|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_multi_modes_distinct|",
+                   "|target_fn|",
+                   stored)
+                   == 1,
+        "a site with multiple parameter modes ORs source bits on one edge and "
+        "multiple parameters at one site keep distinct targets");
+
+    cg::test::check(
+        r,
+        count_callback_edges(edges, "|call_field_relay|", lambda_needle, stored)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|FieldRelay|install|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_container_relay|",
+                   lambda_needle,
+                   stored)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|ContainerRelay|install|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|use_global_slot|",
+                   lambda_needle,
+                   called)
+                   == 1,
+        "field, container element and global slot arguments resolve to their "
+        "stored callback targets at the connection stage");
+
+    cg::test::check(
+        r,
+        count_callback_edges(
+            edges,
+            "|call_relay_param|",
+            lambda_needle,
+            forwarded)
+                == 1
+            && count_callback_edges(
+                   edges,
+                   "|relay_param|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|use_factory_arg|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|use_factory_local|",
+                   lambda_needle,
+                   called)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_template_relay|",
+                   lambda_needle,
+                   forwarded)
+                   == 1
+            && count_callback_edges(
+                   edges,
+                   "|call_fp_invoke|",
+                   "|take_int|",
+                   called)
+                   == 1,
+        "parameter pass-through, factory return values, template wrapper "
+        "forwarding and function pointer parameters connect");
+
+    const std::array<std::string_view, 8> negative_sources = {
+        "|call_address_only|",
+        "|call_generic_forward|",
+        "|call_relay_to_noop|",
+        "|call_null_cb|",
+        "|call_out_of_root|",
+        "|call_non_function|",
+        "|address_only|",
+        "|relay_to_noop|"};
+    bool negatives_clean = true;
+    for (const std::string_view src : negative_sources)
+    {
+        negatives_clean =
+            negatives_clean && !has_callback_edge_from(edges, src);
+    }
+    cg::test::check(
+        r,
+        negatives_clean,
+        "address-only, generic non-behavior forwarding, forwarding to a "
+        "receiver without behavior, null callback, out-of-root target and "
+        "non-function arguments emit no callback edges");
+
+    const std::vector<SlotTypeView> slots = analysis_slot_views(store);
+    cg::test::check(
+        r,
+        slot_has_function_count(
+            slots,
+            "|copy_global_elem_source|",
+            "#elem:local",
+            1)
+            && slot_has_function_count(
+                slots,
+                "|copy_global_elem_source|",
+                "item",
+                1)
+            && slot_has_function_count(
+                slots,
+                "|move_global_elem_source|",
+                "#elem:local",
+                1)
+            && slot_has_function_count(
+                slots,
+                "|move_global_elem_source|",
+                "item",
+                1),
+        "container copy and move initialization inherit the source element "
+        "slot and hand the target to the range loop variable");
+
+    const auto second = index_fixture(store, "callback_closure");
+    const std::vector<CallbackEdgeView> again = callback_edge_views(store);
+
+    const bool reindex_same =
+        second.failed == 0
+        && std::ranges::is_permutation(edges, again, same_callback_edge)
+        && std::ranges::all_of(
+            again,
+            [](const CallbackEdgeView& e) { return e.occurrences == 1; });
+    cg::test::check(
+        r,
+        reindex_same,
+        "re-indexing replaces closure callback edges without duplicates or "
+        "growing occurrences");
+}
+
+const cg::test::Registrar reg_callback_closure_connection{
+    "analysis.callback.closure_connection",
+    &callback_closure_connection};
 
 // --------------------------------------------- 间接调用 --------------------
 

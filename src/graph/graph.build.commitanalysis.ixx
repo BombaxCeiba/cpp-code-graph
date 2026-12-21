@@ -35,15 +35,89 @@ export namespace cg::graph
 
     protected:
         /**
+         * @brief 逐条目的回调形参证据刷库：先按退役、全败与盘缺清旧行，再对
+         *        本批每个成功条目整批替换（先删该条目旧行再插新行）。
+         *
+         * @internal 同一头文件被多个读者看到时，每个条目的证据各记在各自
+         *           主文件与命令摘要下；关波与开波两条提交路径的 TU 视图都
+         *           带分析产物，此函数只消费统一视图，不依赖波式槽。证据行
+         *           的 file_id 是证据站点所在文件（通常是头文件），entry_id
+         *           是产生它的编译条目；符号死亡由 owner_id 外键级联。
+         */
+        void emit_callback_param_evidence_(
+            CommitState& st,
+            BatchViews&  views,
+            PhaseAOut&   phase_a,
+            FileIdCtx&   reg,
+            LeaseBeat&   beat)
+        {
+            std::vector<cg::db::FileId>        tu_fids(views.tu_views.size());
+            std::unordered_set<cg::db::FileId> emitted_fids;
+            for (std::size_t i = 0; i < views.tu_views.size(); ++i)
+            {
+                lease_beat_(beat);
+                const TuView& tu = views.tu_views[i];
+                // 主文件编号一律经 file_id_of_ 现取：TU 视图在提交前复核
+                // 之前构建，视图里的 fid 可能已被并发写者清扫（复活补丁只
+                // 修 plans/jobs/batch/账本，不回填视图）；死编号写
+                // contrib_entries 触发外键失败会整笔回滚提交。
+                tu_fids[i] = file_id_of_(reg, st, tu.cmd->file);
+                emitted_fids.insert(tu_fids[i]);
+            }
+            for (const auto& [fid, digest] :
+                 st.retirements.retired_fingerprints)
+            {
+                store_.erase_callback_param_evidence_of_entry(fid, digest);
+            }
+            for (const cg::db::FileId fid :
+                 stale_evidence_files_(st, emitted_fids))
+            {
+                store_.erase_callback_param_evidence_of_file(fid);
+            }
+            for (std::size_t i = 0; i < views.tu_views.size(); ++i)
+            {
+                lease_beat_(beat);
+                const TuView& tu = views.tu_views[i];
+                std::vector<cg::db::CallbackParamEvidenceWrite> rows;
+                rows.reserve(tu.analysis->callback_param_evidence.size());
+                for (const cg::analysis::CallbackParamEvidenceRec& ev :
+                     tu.analysis->callback_param_evidence)
+                {
+                    const auto owner =
+                        analysis_owner_id_(phase_a.key_id, ev.owner_key);
+                    if (!owner.has_value())
+                    {
+                        continue;
+                    }
+                    rows.push_back(
+                        {.owner_id = *owner,
+                         .inst_usr = ev.inst_usr,
+                         .param_index = ev.param_index,
+                         .mode = static_cast<int>(ev.mode),
+                         .file_id = file_id_of_(reg, st, ev.file),
+                         .line = ev.line,
+                         .col = ev.col,
+                         .related_key = ev.related_key,
+                         .related_param = ev.related_param,
+                         .related_inst_usr = ev.related_inst_usr});
+                }
+                store_.replace_callback_param_evidence_of_entry(
+                    tu_fids[i],
+                    tu.digest,
+                    rows);
+            }
+        }
+
+        /**
          * @brief 逐 TU 分析载荷发射：lambda 符号、类型线索、调用点、
-         *        平台回调契约边、透传包装与外部桥两表。
+         *        透传包装、外部桥两表与回调形参证据。
          *
          * @internal 符号已 upsert、逐文件 purge 已跑完，故写入即为该
          *           文件的当前事实。lambda 符号（function 形态，间接
          *           调用的边目标承接）先于本 TU 的站点/边落库（边按
          *           key 查符号）。波式分解：三段重载荷已去重进全局槽，
          *           由 emit_slotted_analysis_ 独立发射，本函数在波式
-         *           路径只跑回调契约边/槽位基建/实例桥（账本 TU 视图
+         *           路径只跑槽位基建/实例桥与回调形参证据（账本 TU 视图
          *           同样有效）。
          */
         void emit_batch_analysis_(
@@ -53,6 +127,7 @@ export namespace cg::graph
             FileIdCtx&   reg,
             LeaseBeat&   beat)
         {
+            emit_callback_param_evidence_(st, views, phase_a, reg, beat);
             std::vector<TuView>& tu_views = views.tu_views;
             for (std::size_t tv_i = 0; tv_i < tu_views.size(); ++tv_i)
             {
@@ -78,13 +153,10 @@ export namespace cg::graph
                              .name = l.name,
                              .ns = std::string_view{},
                              .sig_hash = std::nullopt,
-                             .file_id = lambda_in_roots
-                                            ? file_id_of_(reg, st, l.file)
-                                            : (tu.fid != 0 ? tu.fid
-                                                           : file_id_of_(
-                                                                 reg,
-                                                                 st,
-                                                                 tu.cmd->file)),
+                             .file_id =
+                                 lambda_in_roots
+                                     ? file_id_of_(reg, st, l.file)
+                                     : file_id_of_(reg, st, tu.cmd->file),
                              .line = l.line,
                              .col = l.col,
                              .parent_id = std::nullopt,
@@ -128,31 +200,6 @@ export namespace cg::graph
                         emit_call_site_(st, phase_a, reg, site);
                     }
                 } // !fb_.fb_active_：三段重载荷已去重进全局槽，独立发射
-                // 平台回调契约线索边（type=8）：src=注册处函数，
-                // dst=回调函数。upsert 幂等；site 落注册调用点。残留面
-                // （注册消失后的旧行）随槽消费统一治理，诚实清单
-                // 在案。
-                for (const cg::analysis::CallbackRegRec& cb :
-                     tu.analysis->callback_regs)
-                {
-                    const auto src =
-                        analysis_owner_id_(phase_a.key_id, cb.caller_key);
-                    const auto dst =
-                        analysis_owner_id_(phase_a.key_id, cb.target_key);
-                    if (!src.has_value() || !dst.has_value())
-                    {
-                        continue;
-                    }
-                    store_.upsert_edge(
-                        {.src = *src,
-                         .dst = *dst,
-                         .type = cg::db::EdgeType::CallbackReg,
-                         .site_file = file_id_of_(reg, st, cb.site_file),
-                         .site_line = cb.site_line,
-                         .attrs = 0,
-                         .confidence = 0.7,
-                         .occurrences = 1});
-                }
                 // 槽位基建：透传包装登记（纯登记零消费；per-file 重写
                 // 语义由 file_id 外键的 purge 级联承载，upsert
                 // 即当前事实）。
@@ -236,7 +283,7 @@ export namespace cg::graph
                         meta,
                         cg::extract::EdgeKind::Calls,
                         nullptr);
-                    if (hit.id.has_value() && hit.confidence >= 1.0)
+                    if (hit.id.has_value())
                     {
                         resolved_id = hit.id;
                     }
@@ -300,7 +347,8 @@ export namespace cg::graph
                  .fallback_reason = std::string_view{},
                  .callee_usr = site.callee_usr,
                  .callee_expr = site.callee_expr,
-                 .callee_param = site.callee_param});
+                 .callee_param = site.callee_param,
+                 .callee_external = site.callee_external});
         }
 
         /**

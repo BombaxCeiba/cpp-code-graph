@@ -14,6 +14,8 @@ ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
     analysis.collect.decls.ixx
     analysis.collect.receiver.ixx
     analysis.collect.hint.ixx
+    analysis.collect.evidence.ixx
+    analysis.collect.flow.ixx
     analysis.collect.callsite.ixx
     analysis.snapshot.ixx
     analysis.typeorder.ixx

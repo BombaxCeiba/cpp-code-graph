@@ -8,7 +8,6 @@
 export module cg.extract.visitor.emit;
 
 import std;
-import cg.util;
 import cg.clang;
 import cg.extract.model;
 import cg.extract.visitor.common;
@@ -131,9 +130,11 @@ export namespace cg::extract
              * @brief 别名游标 -> SymbolRec + type_alias 边。
              *
              * @internal
-             * 目标稍后按裸名解析（通常是另一个记录；底层类型拼写是非限定的）。
-             * 指向非项目类型（内建、std::）的别名永远无法解析：在此丢弃，让
-             * 未解析边指标反映真正缺失的项目目标、而非设计使然的外部目标。
+             * 目标按声明取身份，与使用边走同一份目标认定：底层类型所指的
+             * 声明看得到定义就写精确键（记录、枚举或另一个别名），只有项目
+             * 内的前置声明才按名延迟。取不到声明（内建类型、函数类型、模板
+             * 形参）或声明在项目根之外时不发边，计一次目标在项目之外的
+             * 丢弃——未解析边计数只反映真正缺失的项目目标。
              */
             void alias_of(const CXCursor& c, const Ctx& /*ctx*/);
 
@@ -195,6 +196,30 @@ export namespace cg::extract
              * CALL_EXPR 才是第二次书写调用（"return get() + get();"）。
              */
             void call_of(const CXCursor& c, const Ctx& ctx);
+
+            /**
+             * @brief 调用站点的折叠键：外围函数、被调方名字、签名哈希、父
+             *        类、站点文件与行。
+             *
+             * @internal 发出来的调用边与目标在项目根之外而丢弃的调用边共
+             *           用它，两条路口径一致：一条边（一个站点行）计一次。
+             */
+            [[nodiscard]]
+            static auto call_site_key(
+                const Ctx&         ctx,
+                const CalleeMeta&  meta,
+                const std::string& site_file,
+                int                site_line) -> std::string
+            {
+                return std::format(
+                    "{}|{}|{}|{}|{}|{}",
+                    ctx.fn_key,
+                    meta.name,
+                    meta.sig_hash.value_or(0),
+                    meta.parent,
+                    site_file,
+                    site_line);
+            }
 
             /**
              * @brief 引擎无法解析目标的调用点——模板体与泛型匿名函数里的依赖
@@ -380,29 +405,43 @@ export namespace cg::extract
             {
                 return;
             }
-            SymbolRec s = base_symbol(c, SymKind::TypeAlias, loc, file);
-            s.name = cg::clang::spelling(c);
-            const std::string key = push_symbol(std::move(s));
+            const std::string key =
+                push_symbol(base_type_symbol(c, SymKind::TypeAlias, loc, file));
 
             if (key.empty())
             {
                 return;
             }
-            std::string target =
-                cg::util::trim(cg::clang::underlying_type_spelling(c));
-            if (target.empty())
+            const CXCursor target = cg::clang::alias_target_declaration(c);
+            // 目标是别名或枚举、在项目之内、又是从模板的成员实例化出来的
+            // （类模板实例的成员）：走查器只登记模板里写出来的那一份，库
+            // 里没有这个目标的节点，不发边；目标在项目之内，不计目标在项
+            // 目之外的丢弃。模板本身在项目之外的（标准库容器的成员别名）
+            // 不走这里，照下面的目标认定计一次目标在项目之外。记录目标也
+            // 不走这里：记录的目标认定自带折回模板的那一份。
+            if (cg::clang::is_alias_or_enum_kind(cg::clang::kind(target))
+                && under_roots(norm(cg::clang::location(target)), opt)
+                && cg::clang::is_instantiated_member(target))
             {
                 return;
             }
-            if (is_external_alias_target(target))
+            EdgeDst dst;
+            if (cg::clang::is_null(target) || !uses_dst_of(target, dst))
             {
                 note_drop(file, false);
                 return;
             }
+            // 目标就是别名自己这个符号：同一作用域里重复声明的同名别名，
+            // 后一个声明的目标是前一个，两者入库后是同一个节点。别名指向
+            // 自己没有信息，不发边；目标在项目之内，不计目标在项目之外的
+            // 丢弃。
+            if (dst.is_key && dst.key == key)
+            {
+                return;
+            }
             EdgeRec e;
             e.src_key = key;
-            e.dst.meta.name = std::move(target);
-            e.dst.meta.kind = SymKind::Record;
+            e.dst = dst;
             e.kind = EdgeKind::TypeAlias;
             e.site_file = file;
             e.site_line = static_cast<int>(loc.line);
@@ -603,7 +642,25 @@ export namespace cg::extract
             const auto     target = resolve_project_callee_target(raw_ref);
             if (!target.has_value())
             {
-                note_drop(cg::clang::location(c), false);
+                // 目标在项目根之外，这条调用边不发：有外围函数时按站点行
+                // 计一次丢弃，与发出来的调用边同一口径；没有外围函数的调
+                // 用（初始化器、类内默认成员初始化等）本来就不成边，不计。
+                if (!ctx.fn_key.empty())
+                {
+                    const cg::clang::SourceLocation site =
+                        cg::clang::location(c);
+                    const std::string site_file = norm(site);
+                    if (dropped_call_sites
+                            .insert(call_site_key(
+                                ctx,
+                                callee_meta(raw_ref),
+                                site_file,
+                                static_cast<int>(site.line)))
+                            .second)
+                    {
+                        note_drop(site_file, false);
+                    }
+                }
                 return;
             }
 
@@ -618,7 +675,7 @@ export namespace cg::extract
             }
 
             const cg::clang::SourceLocation site = cg::clang::location(c);
-            const std::string site_file = norm(site); // 下方用到两次
+            const std::string site_file = norm(site); // 下方用到三次
             if (target->is_instance && cg::clang::kind(c) == CXCursor_CallExpr)
             {
                 // 只记录带函数体定义的实例调用点，保证 template_inst_calls 与
@@ -638,15 +695,12 @@ export namespace cg::extract
                         cur_region_);
                 }
             }
-            CalleeMeta        meta = callee_meta(ref);
-            const std::string site_key = std::format(
-                "{}|{}|{}|{}|{}|{}",
-                ctx.fn_key,
-                meta.name,
-                meta.sig_hash.value_or(0),
-                meta.parent,
+            const CalleeMeta  meta = callee_meta(ref);
+            const std::string site_key = call_site_key(
+                ctx,
+                meta,
                 site_file,
-                site.line);
+                static_cast<int>(site.line));
             const auto [it, fresh] = call_sites.emplace(site_key, SiteSight{});
             if (fresh)
             {

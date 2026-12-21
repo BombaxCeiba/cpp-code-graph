@@ -23,6 +23,7 @@ namespace
     constexpr std::string_view fixture_dir = CCG_SAMPLE1_DIR;
     constexpr std::string_view uses_fixture_dir = CCG_USES_DIR;
     constexpr std::string_view constexpr_spec_dir = CCG_CONSTEXPR_SPEC_DIR;
+    constexpr std::string_view alias_fixture_dir = CCG_ALIAS_DIR;
 
     [[nodiscard]]
     auto fixture(std::string_view name) -> std::string
@@ -457,17 +458,26 @@ namespace
             specializes_ok,
             "specializes edge Box<T*> -> Box recorded");
 
-        // type_alias：ShapeHandle -> Shape（裸名 meta）。
-        bool alias_ok = false;
+        // type_alias：ShapeHandle -> shape::Shape，目标按声明取身份、写精确键
+        // （circle.hpp 里的 typedef Shape ShapeHandle，Shape 的定义在
+        // shape.hpp）。三个翻译单元都包含 circle.hpp、各发射一次，拼接后
+        // 三条；键与 Shape 作为符号入库的键同一种。
+        std::size_t alias_edges = 0;
         for (const ex::EdgeRec& e : m.edges)
         {
-            if (e.kind == ex::EdgeKind::TypeAlias && !e.dst.is_key
-                && e.dst.meta.name == "Shape")
+            if (e.kind == ex::EdgeKind::TypeAlias && e.dst.is_key
+                && file_contains(e.src_key, "type_alias|shape|ShapeHandle|")
+                && file_contains(e.dst.key, "record|shape|Shape|")
+                && file_contains(e.dst.key, "shape.hpp"))
             {
-                alias_ok = true;
+                ++alias_edges;
             }
         }
-        cg::test::check(r, alias_ok, "type_alias edge ShapeHandle -> Shape");
+        cg::test::check(
+            r,
+            alias_edges == 3,
+            "type_alias edge ShapeHandle -> shape::Shape carries the "
+            "record's exact key, once per TU");
 
         // 调用。
         cg::test::check(
@@ -665,6 +675,418 @@ namespace
     const cg::test::Registrar reg_dedup{
         "extract.dedup",
         &dedup_and_determinism};
+
+    /// 起点唯一键含 `prefix` 的类型别名边（没有则空）。
+    [[nodiscard]]
+    auto alias_edge_with_prefix(const Merged& m, std::string_view prefix)
+        -> const ex::EdgeRec*
+    {
+        for (const ex::EdgeRec& e : m.edges)
+        {
+            if (e.kind == ex::EdgeKind::TypeAlias
+                && file_contains(e.src_key, prefix))
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    /// 命名空间 af 里别名 `name` 发出的类型别名边（夹具 alias 的头文件）。
+    [[nodiscard]]
+    auto alias_edge(const Merged& m, std::string_view name)
+        -> const ex::EdgeRec*
+    {
+        return alias_edge_with_prefix(
+            m,
+            std::format("type_alias|af|{}|", name));
+    }
+
+    /// 类型别名边的条数。
+    [[nodiscard]]
+    auto count_alias_edges(const Merged& m) -> std::size_t
+    {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            m.edges,
+            [](const ex::EdgeRec& e)
+            { return e.kind == ex::EdgeKind::TypeAlias; }));
+    }
+
+    /**
+     * @brief 类型别名边的目标按声明取身份，逐种形态钉住：目标在命名空间里
+     *        的记录、另一个别名、枚举、指针与引用与数组包装、elaborated
+     *        关键字、类模板的特化——看得到定义写精确键，键与目标符号自己
+     *        入库的键逐字相同；项目内的前置声明按名延迟（名字与命名空间
+     *        取自声明）；目标在项目根之外、目标是内建类型与模板形参时不发
+     *        边，各计一次目标在项目之外的丢弃。
+     */
+    void alias_target_forms(R& r)
+    {
+        const std::string proj = std::string{alias_fixture_dir} + "/proj";
+        const Merged      m = merged_extraction(proj);
+
+        const ex::SymbolRec* rec = find_symbol(m, "Rec", "af::inner");
+        const ex::SymbolRec* rec_alias = find_symbol(m, "RecAlias", "af");
+        const ex::SymbolRec* hue = find_symbol(m, "Hue", "af");
+        const ex::SymbolRec* box = find_symbol(m, "Box", "af");
+        cg::test::check(
+            r,
+            rec != nullptr && rec_alias != nullptr && hue != nullptr
+                && box != nullptr,
+            "alias fixture: Rec, RecAlias, Hue and Box symbols found");
+        if (rec == nullptr || rec_alias == nullptr || hue == nullptr
+            || box == nullptr)
+        {
+            return;
+        }
+
+        // 看得到定义：精确键，与目标符号自己的键逐字相同。
+        for (const std::string_view name :
+             {"RecAlias", "RecPtr", "RecRef", "RecArr", "Elab"})
+        {
+            const ex::EdgeRec* e = alias_edge(m, name);
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key && e->dst.key == rec->unique_key,
+                std::format(
+                    "{} -> af::inner::Rec by the record's exact key",
+                    name));
+        }
+        {
+            const ex::EdgeRec* e = alias_edge(m, "RecAgain");
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key
+                    && e->dst.key == rec_alias->unique_key,
+                "RecAgain -> RecAlias by the other alias's own symbol key");
+        }
+        {
+            const ex::EdgeRec* e = alias_edge(m, "HueAlias");
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key && e->dst.key == hue->unique_key,
+                "HueAlias -> af::Hue by the enum's own symbol key");
+        }
+        {
+            const ex::EdgeRec* e = alias_edge(m, "IntBox");
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key && e->dst.key == box->unique_key,
+                "IntBox -> af::Box by the primary template's exact key");
+        }
+
+        // 项目内只有前置声明：按名延迟，名字、命名空间、父类都取自声明。
+        {
+            const ex::EdgeRec* e = alias_edge(m, "LateAlias");
+            cg::test::check(
+                r,
+                e != nullptr && !e->dst.is_key && e->dst.meta.name == "Late"
+                    && e->dst.meta.ns == "af::later"
+                    && e->dst.meta.parent.empty()
+                    && e->dst.meta.kind == ex::SymKind::Record,
+                "LateAlias -> af::later::Late deferred by name from the "
+                "forward declaration");
+        }
+
+        // 不发边：目标声明在项目根之外（ext::Ext）、目标是内建类型（Count）、
+        // 目标是模板形参（Holder::value_type）。
+        for (const std::string_view silent :
+             {"type_alias|af|ExtAlias|",
+              "type_alias|af|Count|",
+              "type_alias|af::Holder|value_type|"})
+        {
+            cg::test::check(
+                r,
+                alias_edge_with_prefix(m, silent) == nullptr,
+                std::format("{} emits no type_alias edge", silent));
+        }
+
+        // 边数：八个看得到定义的别名加一个按名延迟的别名，恰九条；别名头
+        // 只被 alias_main.cpp 包含，各发射一次。
+        cg::test::check(
+            r,
+            count_alias_edges(m) == 9,
+            "exactly nine type_alias edges");
+
+        // 目标在项目之外的丢弃：ExtAlias、Count、value_type 各一次，共三次；
+        // alias_def.cpp 不含别名，没有别的丢弃来源。
+        cg::test::check(
+            r,
+            m.external_dropped == 3,
+            std::format(
+                "three aliases drop as targets outside the project (got {})",
+                m.external_dropped));
+    }
+
+    const cg::test::Registrar reg_alias_forms{
+        "extract.alias_target_forms",
+        &alias_target_forms};
+
+    /**
+     * @brief 目标在项目之外的调用边按站点行计一次丢弃：成员调用会走查到
+     *        调用表达式与成员引用两个游标，同一行的两次书写折叠成一条；没有
+     *        外围函数的调用本来就不成边，不计。
+     */
+    void external_call_drop_counted_per_site(R& r)
+    {
+        const Merged m = merged_extraction(
+            std::string{alias_fixture_dir} + "/dropcall/proj");
+        std::int64_t call_edges = 0;
+        for (const ex::EdgeRec& e : m.edges)
+        {
+            call_edges += e.kind == ex::EdgeKind::Calls ? 1 : 0;
+        }
+        cg::test::check(
+            r,
+            call_edges == 0,
+            std::format(
+                "no call edge reaches a callee defined outside the roots "
+                "(got {})",
+                call_edges));
+        cg::test::check(
+            r,
+            m.external_dropped == 3,
+            std::format(
+                "external call drops are counted per site line (got {}, "
+                "want 3)",
+                m.external_dropped));
+    }
+
+    const cg::test::Registrar reg_external_call_drop{
+        "extract.external_call_drop_counted_per_site",
+        &external_call_drop_counted_per_site};
+
+    /**
+     * @brief 类模板的成员当类型别名边的目标：走查器只登记模板里写出来的那
+     *        一份成员，所以目标是从模板成员实例化出来的声明时（类模板实例
+     *        的成员、偏特化实例的成员、成员类模板实例的成员、显式实例化
+     *        定义的成员）不发边，也不计目标在项目之外的丢弃；只有源码里
+     *        写出来的成员（普通类的成员、显式全特化的成员）才连，键与那个
+     *        成员入库的键逐字相同。
+     */
+    void alias_target_template_member_forms(R& r)
+    {
+        const std::string proj =
+            std::string{alias_fixture_dir} + "/member/proj";
+        const Merged m = merged_extraction(proj);
+
+        const ex::SymbolRec* leaf = find_symbol(m, "leaf", "am::Plain");
+        const ex::SymbolRec* kind = find_symbol(m, "Kind", "am::Plain");
+        const ex::SymbolRec* spec_ptype =
+            find_symbol(m, "ptype", "am::Host<char>");
+        const ex::SymbolRec* spec_penum =
+            find_symbol(m, "Penum", "am::Host<char>");
+        cg::test::check(
+            r,
+            leaf != nullptr && kind != nullptr && spec_ptype != nullptr
+                && spec_penum != nullptr,
+            "member-target fixture: the written-out members are symbols");
+        if (leaf == nullptr || kind == nullptr || spec_ptype == nullptr
+            || spec_penum == nullptr)
+        {
+            return;
+        }
+
+        // 源码里写出来的成员：精确键，与那个成员自己的键逐字相同。
+        struct Linked
+        {
+            std::string_view     alias;
+            const ex::SymbolRec* target;
+            std::string_view     what;
+        };
+        const std::array<Linked, 4> linked{{
+            {"PlainLeaf", leaf, "member alias of a plain class"},
+            {"PlainKind", kind, "member enum of a plain class"},
+            {"ExplicitAlias",
+             spec_ptype,
+             "member alias of an explicit specialization"},
+            {"ExplicitEnum",
+             spec_penum,
+             "member enum of an explicit specialization"},
+        }};
+        for (const Linked& form : linked)
+        {
+            const ex::EdgeRec* e = alias_edge_with_prefix(
+                m,
+                std::format("type_alias|am|{}|", form.alias));
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key
+                    && e->dst.key == form.target->unique_key,
+                std::format(
+                    "{} -> {} by the member's own symbol key",
+                    form.alias,
+                    form.what));
+        }
+
+        // 从模板的成员实例化出来的目标：不发边。
+        for (const std::string_view silent :
+             {"ImplicitAlias",
+              "PartialAlias",
+              "ImplicitEnum",
+              "InstDefAlias",
+              "NestedAlias"})
+        {
+            cg::test::check(
+                r,
+                alias_edge_with_prefix(
+                    m,
+                    std::format("type_alias|am|{}|", silent))
+                    == nullptr,
+                std::format(
+                    "{} (a member instantiated from the template) emits "
+                    "no type_alias edge",
+                    silent));
+        }
+
+        // 边数：四条，别名头只被 alias_member.cpp 包含、各发射一次。
+        cg::test::check(
+            r,
+            count_alias_edges(m) == 4,
+            "exactly four type_alias edges");
+
+        // 目标在项目之外的丢弃恰五次，全是目标没有声明的别名：Plain::leaf
+        // （int）、主模板里的 ptype 与 Inner::mtype（模板形参）、偏特化模式
+        // 里的 ptype（模板形参）、显式全特化里的 ptype（char）。五个实例化
+        // 成员目标在项目之内，不计。
+        cg::test::check(
+            r,
+            m.external_dropped == 5,
+            std::format(
+                "five aliases drop as targets without a declaration (got "
+                "{})",
+                m.external_dropped));
+    }
+
+    const cg::test::Registrar reg_alias_member_forms{
+        "extract.alias_target_template_member_forms",
+        &alias_target_template_member_forms};
+
+    /// 唯一键以 `key_prefix` 开头的第一个符号（没有则空）。
+    [[nodiscard]]
+    auto symbol_with_key_prefix(const Merged& m, std::string_view key_prefix)
+        -> const ex::SymbolRec*
+    {
+        for (const ex::SymbolRec& s : m.symbols)
+        {
+            if (s.unique_key.starts_with(key_prefix))
+            {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief C 语言惯用的同名句柄（typedef struct X X;）当类型别名边的
+     *        目标：别名与记录同名、同命名空间、同父类，只差类别。看得到
+     *        定义时写记录的精确键（定义在同一个头的前面或后面都一样）；
+     *        定义在另一个主文件里的记录与枚举按名延迟，名字与命名空间取
+     *        自声明，类别是记录或枚举；从未定义的句柄同样按名延迟，建库
+     *        时库里没有定义；目标就是别名自己的重复声明不发边、不计数。
+     */
+    void alias_target_same_name_handle(R& r)
+    {
+        const std::string proj = std::string{alias_fixture_dir} + "/idiom/proj";
+        const Merged      m = merged_extraction(proj);
+
+        const ex::SymbolRec* early =
+            symbol_with_key_prefix(m, "record||Early|");
+        const ex::SymbolRec* late = symbol_with_key_prefix(m, "record||Late|");
+        cg::test::check(
+            r,
+            early != nullptr && late != nullptr,
+            "handle fixture: Early and Late, defined in the header, are "
+            "record symbols");
+        if (early == nullptr || late == nullptr)
+        {
+            return;
+        }
+
+        // 定义在同一个头里（前面或后面）：精确键，与记录自己的键逐字相同。
+        struct Exact
+        {
+            std::string_view     alias;
+            const ex::SymbolRec* target;
+        };
+        const std::array<Exact, 2> exact{{{"Early", early}, {"Late", late}}};
+        for (const Exact& form : exact)
+        {
+            const ex::EdgeRec* e = alias_edge_with_prefix(
+                m,
+                std::format("type_alias||{}|", form.alias));
+            cg::test::check(
+                r,
+                e != nullptr && e->dst.is_key
+                    && e->dst.key == form.target->unique_key,
+                std::format(
+                    "{} -> the record defined in the same header by the "
+                    "record's exact key",
+                    form.alias));
+        }
+
+        // 定义在另一个主文件里，或者从未定义：按名延迟，名字、命名空间
+        // 与类别都取自声明。
+        struct Deferred
+        {
+            std::string_view alias;
+            std::string_view name;
+            std::string_view ns;
+            ex::SymKind      kind;
+        };
+        const std::array<Deferred, 5> deferred{{
+            {"Named", "Named", "", ex::SymKind::Record},
+            {"Never", "Never", "", ex::SymKind::Record},
+            {"S", "S", "hid", ex::SymKind::Record},
+            {"Color", "Color", "hid", ex::SymKind::Enumeration},
+            {"Gone", "Gone", "hid", ex::SymKind::Enumeration},
+        }};
+        for (const Deferred& form : deferred)
+        {
+            const ex::EdgeRec* e = alias_edge_with_prefix(
+                m,
+                std::format("type_alias|{}|{}|", form.ns, form.alias));
+            cg::test::check(
+                r,
+                e != nullptr && !e->dst.is_key && e->dst.meta.name == form.name
+                    && e->dst.meta.ns == form.ns && e->dst.meta.parent.empty()
+                    && e->dst.meta.kind == form.kind,
+                std::format(
+                    "{} -> deferred by name, kind {} taken from the "
+                    "declaration",
+                    form.alias,
+                    ex::name_of(form.kind)));
+        }
+
+        // 重复声明的 Again：前一个的目标是内建类型，没有声明；后一个的
+        // 目标就是它自己。两个都不发边。
+        cg::test::check(
+            r,
+            alias_edge_with_prefix(m, "type_alias||Again|") == nullptr,
+            "Again, declared twice with itself as the target, emits no "
+            "type_alias edge");
+
+        // 边数：两个精确键加五个按名延迟，恰七条；别名头只被
+        // handle_fwd.cpp 包含，各发射一次。
+        cg::test::check(
+            r,
+            count_alias_edges(m) == 7,
+            "exactly seven type_alias edges");
+
+        // 目标在项目之外的丢弃恰一次：Again 的前一个声明（目标是内建
+        // 类型）。后一个声明的目标在项目之内，不计。
+        cg::test::check(
+            r,
+            m.external_dropped == 1,
+            std::format(
+                "one alias drops as a target without a declaration (got "
+                "{})",
+                m.external_dropped));
+    }
+
+    const cg::test::Registrar reg_alias_handle_idiom{
+        "extract.alias_target_same_name_handle",
+        &alias_target_same_name_handle};
 
     // sample3：src/ + inc/ 布局，其带引号 include 写成 ".." 上爬
     // 形式（"../inc/counter.hpp"）。针对静默丢头的回归：过去每个

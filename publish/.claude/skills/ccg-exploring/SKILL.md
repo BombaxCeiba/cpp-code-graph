@@ -87,7 +87,7 @@ ccg graph --modules --min-weight 3                  # 模块级总图（按定�
 
 ## 动态派发证据（默认开启）
 
-调用点上有 confidence ≥ 0.7 的 virtual_dispatch 证据（1.0/0.7）时，归属改用证据目标，不再按整个 override 家族过近似；没有证明目标的家族合并结果标 `[dispatch unknown · family estimate]`（含义：动态类型无法证明，按该虚方法的整个 override 家族估算，可能包含并非实际目标的实现）。有证据时标 `[dispatch 0.70]` 这类数值。0.4 只是弱推断（项目内裸名/多候选），低于默认证据阈值，不当作具体动态目标，仍按家族估算。
+调用点上有 confidence ≥ 0.7 的 virtual_dispatch 证据（1.0/0.7）时，归属改用证据目标，不再按整个 override 家族过近似；没有证明目标的家族合并结果标 `[dispatch unknown · family estimate]`（含义：动态类型无法证明，按该虚方法的整个 override 家族估算，可能包含并非实际目标的实现）。有证据时标 `[dispatch 0.70]` 这类数值。0.4 只是弱推断（多个动态候选），低于默认证据阈值，不当作具体动态目标，仍按家族估算。
 
 - `--no-dispatch`：纯静态视图（保守上界，与引入派发前的默认输出逐字节一致）。怀疑漏调用者时用它对照。
 - `--dispatch-fallback`：额外显示低于阈值的 0.4/0.0 家族标记（只影响展示与状态标注，不改变归属集合）。

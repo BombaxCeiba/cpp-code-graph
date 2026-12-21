@@ -419,14 +419,6 @@ export namespace cg::graph
              *           段显式删行，外键级联清边/线索/站点/子成员。
              */
             std::vector<cg::db::SymId> dead_symbol_rows;
-            /**
-             * @brief 确死集解除名字桶歧义时置位的分析层升级开关。
-             *
-             * @internal 消费点是提交段派发的升级判定（全站点决议重做加派发
-             *           边整类清空）；延迟批落 meta dispatch_name_escalation
-             *           跨批传递。
-             */
-            bool name_lift_escalation = false;
         };
 
         /** @brief 事务内心跳状态（跨段共享的节流视图；定义在细节命名空间，
@@ -871,6 +863,33 @@ export namespace cg::graph
             vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
         }
 
+        /**
+         * @brief 本批需要清证据的陈旧文件集：退役清单里盘缺的主文件加上
+         *        本批没有重新发射的全败文件，排序去重后返回。
+         *
+         * @internal 模板实例证据与回调形参证据共用同一"失败条目/盘缺主
+         *           文件需要清证据"策略，收敛到这一份。
+         */
+        [[nodiscard]]
+        auto stale_evidence_files_(
+            const CommitState&                        st,
+            const std::unordered_set<cg::db::FileId>& emitted_fids)
+            -> std::vector<cg::db::FileId>
+        {
+            std::vector<cg::db::FileId> stale(
+                st.retirements.missing_main_fids.begin(),
+                st.retirements.missing_main_fids.end());
+            for (const cg::db::FileId fid : st.all_failed_fids)
+            {
+                if (!emitted_fids.contains(fid))
+                {
+                    stale.push_back(fid);
+                }
+            }
+            sort_unique_(stale);
+            return stale;
+        }
+
         /** @brief 单批模板实例证据刷库的内存装配结果。 */
         struct TemplateEvidenceBatch
         {
@@ -978,8 +997,7 @@ export namespace cg::graph
                         ev.dst_meta,
                         cg::extract::EdgeKind::Calls,
                         scope_ptr);
-                    if (!hit.id.has_value() || hit.confidence < 1.0
-                        || !store_.symbol_exists(*hit.id))
+                    if (!hit.id.has_value() || !store_.symbol_exists(*hit.id))
                     {
                         continue;
                     }
@@ -1040,19 +1058,8 @@ export namespace cg::graph
                 }
             }
 
+            sync.erase_files = stale_evidence_files_(st, emitted_fids);
             auto& erase_files = sync.erase_files;
-            for (const cg::db::FileId fid : st.all_failed_fids)
-            {
-                if (!emitted_fids.contains(fid))
-                {
-                    erase_files.push_back(fid);
-                }
-            }
-            erase_files.insert(
-                erase_files.end(),
-                st.retirements.missing_main_fids.begin(),
-                st.retirements.missing_main_fids.end());
-            sort_unique_(erase_files);
 
             for (const auto& [site, _] : out.cascaded_fallbacks)
             {

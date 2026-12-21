@@ -155,9 +155,14 @@ export namespace cg::analysis
                 const std::string&               owner,
                 const std::string&               var,
                 const cg::clang::SourceLocation& loc,
-                const std::string&               file,
                 const CXCursor&                  init,
                 const Ctx&                       ctx);
+
+            /**
+             * @brief operator= 调用形态的槽写入：字段、局部/全局变量与
+             *        容器元素的下标写入，从 RHS 取直接函数目标键或传播边。
+             */
+            void operator_assign_fn_target(const CXCursor& c, const Ctx& ctx);
 
             /**
              * @brief 件三（逃逸集·读侧）：被调表达式剥转型后是裸下标取元。
@@ -228,6 +233,24 @@ export namespace cg::analysis
                 const Ctx&         ctx);
 
             /**
+             * @brief 容器元素流线索的发射：以容器元素槽为相关变量发一条中等
+             *        置信的 ContainerElemFlow 线索。
+             */
+            void emit_container_elem_flow(
+                const cg::clang::SourceLocation& loc,
+                const std::string&               owner,
+                const std::string&               slot,
+                const std::string&               src)
+            {
+                TypeHintRec hint = make_hint(owner, slot, loc);
+                hint.source = HintSource::ContainerElemFlow;
+                hint.confidence = Confidence::Medium;
+                hint.fallback_reason = "container_elem_flow";
+                hint.related_var = encode_container_elem_slot(src);
+                emit_hint(std::move(hint));
+            }
+
+            /**
              * @brief 容器元素 range-for 链接行：CXCursor_CXXForRangeStmt
              * 直接子恰 三个（range 声明 / range 初始化式 / body，fac-llvm
              * 源码级核实；kind 225 是独立语句种类，永不命中 ForStmt case——
@@ -254,6 +277,31 @@ export namespace cg::analysis
             void external_instance_body(
                 const CXCursor&    fn,
                 const std::string& entry_caller = {});
+
+            /**
+             * @brief 界外模板实例调用点的实参目标桥：按显式实参位把函数目标键
+             *        记入 external_param_args。
+             *
+             * @param host_usr   界外实例声明的 USR，作为与实例体内采集对齐的
+             *                   join 锚。
+             * @param args       与形参位一一对应的显式实参序列。
+             * @param caller_key 调用点所属函数键。
+             * @param site_file  调用点所在文件。
+             * @param site       调用点位置。
+             * @return 是否至少记下一条目标。
+             *
+             * @internal 实参先经透明转发归一，再交 function_target_key 取目标
+             *           键；取键为空（非函数目标、界外目标或无法确认的包装）
+             *           如实跳过，宁漏勿猜。只对调用方已筛好的显式实参位直配，
+             *           默认参数与实参多于形参的形态由调用方截断。
+             */
+            [[nodiscard]]
+            bool record_external_param_targets(
+                const std::string&               host_usr,
+                std::span<const CXCursor>        args,
+                const std::string&               caller_key,
+                const std::string&               site_file,
+                const cg::clang::SourceLocation& site);
 
             /**
              * @brief 递归扫描实例化体，落"对形参的调用点"（external_invokes）
@@ -288,6 +336,71 @@ export namespace cg::analysis
                 const cg::util::StringMap<int>& params,
                 const std::string&              entry_caller = {});
         };
+
+        void WalkerDecls::operator_assign_fn_target(
+            const CXCursor& c,
+            const Ctx&      ctx)
+        {
+            if (ctx.fn_key.empty())
+            {
+                return;
+            }
+            const CXCursor ref = cg::clang::referenced(c);
+            if (cg::clang::is_null(ref)
+                || cg::clang::spelling(ref) != "operator=")
+            {
+                return;
+            }
+            const std::vector<CXCursor> kids = direct_children(c);
+            if (kids.size() < 2)
+            {
+                return;
+            }
+            const FlowDestination dest =
+                flow_destination_of(kids.front(), ctx.fn_key);
+            if (dest.owner_key.empty() || dest.var_name.empty())
+            {
+                return;
+            }
+            const FlowValue flow =
+                flow_value_of(kids.back(), dest.owner_key, ctx.fn_key);
+            if (flow.empty())
+            {
+                return;
+            }
+            if (flow.target_key.empty() && !is_callable_type(kids.front()))
+            {
+                return;
+            }
+            const cg::clang::SourceLocation loc = cg::clang::location(c);
+            const std::string               file = norm(loc);
+            if (!under_roots(file, opt))
+            {
+                return;
+            }
+            TypeHintRec hint = make_hint(dest.owner_key, dest.var_name, loc);
+            flow.apply_to(hint);
+            if (dest.is_field)
+            {
+                hint.source = HintSource::FieldFlow;
+                hint.confidence = Confidence::Medium;
+                hint.fallback_reason = "field_flow";
+            }
+            else if (dest.is_elem)
+            {
+                hint.source = HintSource::ContainerElemFlow;
+                hint.confidence = flow.target_key.empty() ? Confidence::Medium
+                                                          : Confidence::High;
+                hint.fallback_reason = "elem_index_write";
+            }
+            else
+            {
+                hint.source = HintSource::LocalCopy;
+                hint.confidence = Confidence::Medium;
+                hint.fallback_reason = "local_assignment_single";
+            }
+            emit_hint(std::move(hint));
+        }
 
         void WalkerDecls::shell_copy_source_alias(
             const CXCursor&    expr,
@@ -352,22 +465,20 @@ export namespace cg::analysis
             {
                 return true;
             }
-            const auto        slot = slot_ref_of(unwrap_expr(sk.front()));
-            const std::string fn_key_of_rhs = function_target_key(rhs);
-            if (!slot.has_value() || slot->var_name.empty()
-                || fn_key_of_rhs.empty())
+            const FlowDestination dest =
+                flow_destination_of(sub_lhs, ctx.fn_key);
+            if (!dest.is_elem)
             {
                 return true;
             }
-            // 域解析——字段域 → DeclRef 全局变量域（跨函数注册表）
-            // → 函数域兜底。
-            const std::string owner = !slot->owner_key.empty() ? slot->owner_key
-                                                               : [&]
+            const FlowValue flow =
+                flow_value_of(rhs, dest.owner_key, ctx.fn_key);
+            if (flow.empty())
             {
-                const std::string g = resolve_slot_owner(sk.front());
-                return g.empty() ? ctx.fn_key : g;
-            }();
-            if (!elem_slot_registered(owner, slot->var_name))
+                return true;
+            }
+            if (flow.target_key.empty()
+                && !container_elem_is_callable(sk.front()))
             {
                 return true;
             }
@@ -377,13 +488,11 @@ export namespace cg::analysis
             {
                 return true;
             }
-            TypeHintRec hint = make_hint(
-                owner,
-                std::string{container_elem_slot_prefix} + slot->var_name,
-                sloc);
-            hint.type_keys = {fn_key_of_rhs};
+            TypeHintRec hint = make_hint(dest.owner_key, dest.var_name, sloc);
+            flow.apply_to(hint);
             hint.source = HintSource::ContainerElemFlow;
-            hint.confidence = Confidence::High;
+            hint.confidence =
+                flow.target_key.empty() ? Confidence::Medium : Confidence::High;
             hint.fallback_reason = "elem_index_write";
             emit_hint(std::move(hint));
             return true;
@@ -404,26 +513,30 @@ export namespace cg::analysis
             {
                 return false;
             }
-            const std::string fn_key_esc =
-                function_target_key(strip_casts(rhs));
             const std::vector<CXCursor> bk = direct_children(lhs_arr);
-            if (!bk.empty() && !fn_key_esc.empty())
+            if (!bk.empty())
             {
                 const CXCursor    base = unwrap_expr(bk.front());
                 const std::string nm = ref_var_name(base);
                 if (!nm.empty())
                 {
                     const std::string gk_esc = resolve_slot_owner(base);
-                    const cg::clang::SourceLocation eloc =
-                        cg::clang::location(c);
-                    TypeHintRec esc_hint = make_hint(
-                        gk_esc.empty() ? ctx.fn_key : gk_esc,
-                        nm,
-                        eloc);
-                    esc_hint.type_keys = {fn_key_esc};
-                    esc_hint.source = HintSource::LocalCopy;
-                    esc_hint.fallback_reason = "escaped_store";
-                    emit_hint(std::move(esc_hint));
+                    const std::string owner =
+                        gk_esc.empty() ? ctx.fn_key : gk_esc;
+                    const FlowValue flow =
+                        flow_value_of(strip_casts(rhs), owner, ctx.fn_key);
+                    if (!flow.empty()
+                        && (!flow.target_key.empty()
+                            || is_callable_type(kids[0])))
+                    {
+                        const cg::clang::SourceLocation eloc =
+                            cg::clang::location(c);
+                        TypeHintRec esc_hint = make_hint(owner, nm, eloc);
+                        flow.apply_to(esc_hint);
+                        esc_hint.source = HintSource::LocalCopy;
+                        esc_hint.fallback_reason = "escaped_store";
+                        emit_hint(std::move(esc_hint));
+                    }
                 }
             }
             return true;
@@ -634,11 +747,13 @@ export namespace cg::analysis
                 // 跨函数的元素动态证据不在本层范围。
                 if (is_std_container(c))
                 {
+                    const std::string ek = container_elem_key(c);
                     register_container_elem(
                         ctx.fn_key,
                         var,
-                        container_elem_key(c),
-                        loc);
+                        ek,
+                        loc,
+                        ek.empty() && container_elem_is_callable(c));
                 }
             }
             ++ctx.param_index;
@@ -732,7 +847,6 @@ export namespace cg::analysis
             const std::string&               owner,
             const std::string&               var,
             const cg::clang::SourceLocation& loc,
-            const std::string&               file,
             const CXCursor&                  init,
             const Ctx&                       ctx)
         {
@@ -752,31 +866,13 @@ export namespace cg::analysis
                     rhs = unwrap_expr(strip_casts(real.front()));
                 }
             }
-            const std::vector<std::string> keys = expr_type_keys(rhs);
-            std::string                    related_var;
-            const std::string              alias = ref_var_name(rhs);
-            if (!alias.empty())
+            std::vector<std::string> keys = expr_type_keys(rhs);
+            const FlowValue flow = flow_value_of(rhs, owner, ctx.fn_key);
+            if (!flow.target_key.empty())
             {
-                if (alias.find('|') != std::string::npos)
-                {
-                    related_var = alias; // @fld 等已带域编码原样
-                }
-                else
-                {
-                    // 同款：全局变量源 @gvar（variable||name|file 域）；
-                    // 其余裸名是构造函数域形参/局部——@fnv 携带写函数域。
-                    const CXCursor    rhs_ref = unwrap_expr(strip_casts(rhs));
-                    const std::string gk =
-                        cg::clang::kind(rhs_ref) == CXCursor_DeclRefExpr
-                            ? resolve_slot_owner(rhs_ref)
-                            : std::string{};
-                    related_var = !gk.empty()
-                                      ? encode_global_slot(gk, alias)
-                                      : encode_fn_var_slot(ctx.fn_key, alias);
-                }
+                push_type_key(keys, flow.target_key);
             }
-            const std::string related_key = call_result_key(rhs);
-            if (keys.empty() && related_var.empty() && related_key.empty())
+            if (keys.empty() && flow.empty())
             {
                 return;
             }
@@ -787,8 +883,8 @@ export namespace cg::analysis
             hint.fallback_reason = "ctor_init_flow";
             if (keys.empty())
             {
-                hint.related_var = related_var;
-                hint.related_key = related_key;
+                hint.related_var = flow.related_var;
+                hint.related_key = flow.related_key;
             }
             emit_hint(std::move(hint));
         }
@@ -893,7 +989,8 @@ export namespace cg::analysis
                 return;
             }
             const std::string var = cg::clang::spelling(kids[0]);
-            const std::string src = ref_var_name(kids[1]);
+            const std::string src =
+                flow_value_of(kids[1], ctx.fn_key, ctx.fn_key).related_var;
             if (var.empty() || src.empty())
             {
                 return;
@@ -905,6 +1002,13 @@ export namespace cg::analysis
                 registered =
                     field.has_value()
                     && elem_slot_registered(field->first, field->second);
+            }
+            else if (src.starts_with(global_slot_prefix))
+            {
+                const auto global = decode_global_slot(src);
+                registered =
+                    global.has_value()
+                    && elem_slot_registered(global->first, global->second);
             }
             else
             {
@@ -920,12 +1024,7 @@ export namespace cg::analysis
             {
                 return;
             }
-            TypeHintRec hint = make_hint(ctx.fn_key, var, loc);
-            hint.source = HintSource::ContainerElemFlow;
-            hint.confidence = Confidence::Medium;
-            hint.fallback_reason = "container_elem_flow";
-            hint.related_var = encode_container_elem_slot(src);
-            emit_hint(std::move(hint));
+            emit_container_elem_flow(loc, ctx.fn_key, var, src);
         }
 
         void WalkerDecls::external_instance_body(
@@ -939,27 +1038,49 @@ export namespace cg::analysis
             }
             cg::util::StringMap<int> params;
             int                      ordinal = 0;
-            for_each_child(
-                fn,
-                [&](const CXCursor& ch)
-                {
-                    if (cg::clang::kind(ch) == CXCursor_ParmDecl)
-                    {
-                        params.emplace(cg::clang::spelling(ch), ordinal++);
-                    }
-                });
+            for (const CXCursor& ch : param_decls_of(fn))
+            {
+                params.emplace(cg::clang::spelling(ch), ordinal++);
+            }
             if (params.empty())
             {
                 return;
             }
-            // 只递归可含语句的节点（不落 hint/call_site 副作用：这里的
-            // visit 使用空 fn_key 的 Ctx，一切要求 fn_key 的采集自动
-            // no-op； 唯一可能触达的是 VarDecl/表达式递归本身——零落库）。
-            Ctx bare;
+            // 只递归可含语句的节点，采集结果落实例桥记录。
             for_each_child(
                 fn,
                 [&](const CXCursor& ch)
                 { collect_param_invokes(ch, host_usr, params, entry_caller); });
+        }
+
+        bool WalkerDecls::record_external_param_targets(
+            const std::string&               host_usr,
+            std::span<const CXCursor>        args,
+            const std::string&               caller_key,
+            const std::string&               site_file,
+            const cg::clang::SourceLocation& site)
+        {
+            bool any_target = false;
+            for (std::size_t i = 0; i < args.size(); ++i)
+            {
+                const std::string target = function_target_key(
+                    identity_wrapper_operand(args[i]),
+                    true);
+                if (target.empty())
+                {
+                    continue;
+                }
+                any_target = true;
+                out.external_param_args.push_back(
+                    {.host_usr = host_usr,
+                     .param_index = static_cast<int>(i),
+                     .caller_key = caller_key,
+                     .target_key = target,
+                     .file = site_file,
+                     .line = static_cast<int>(site.line),
+                     .col = static_cast<int>(site.column)});
+            }
+            return any_target;
         }
 
         void WalkerDecls::collect_param_invokes(
@@ -1070,7 +1191,6 @@ export namespace cg::analysis
             const std::string               site_file = norm(loc);
             const int site_line = static_cast<int>(loc.line);
             const int site_col = static_cast<int>(loc.column);
-            bool      any_forwarded = false;
             for (std::size_t i = 1; i < kids.size(); ++i)
             {
                 const int ordinal = static_cast<int>(i - 1);
@@ -1114,7 +1234,6 @@ export namespace cg::analysis
                      .file = site_file,
                      .line = site_line,
                      .col = site_col});
-                any_forwarded = true;
             }
             // 体内递归与占位转发解绑——callee 是界外实例定义即递归
             // （stdexec 深链构造用的是就地 lambda/复杂实参而非形参直传，

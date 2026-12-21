@@ -47,6 +47,8 @@ export namespace cg::graph
             LeaseBeat&   beat,
             EdgeFeed&    feed)
         {
+            reobserved_files_ =
+                collect_reobserved_files_(st, views, reg, phase_a.fresh_keys);
             refresh_template_evidence_(st, views, phase_a, reg, beat);
             std::vector<RunTu>&                     batch = views.batch;
             IndexSummary&                           sum = st.sum;
@@ -164,7 +166,11 @@ export namespace cg::graph
         /**
          * @brief 处理各翻译单元抽取出的未解析调用点（含模板依赖调用）：
          *        有模板实例证据的站点连精确边并记账；实例证实的虚调用跳过；
-         *        其余站点不连边、不记账，按重写集暂存待写入未解析调用表。
+         *        其余站点不连边、不记账，按重写集与全部观察者都在批内的非重
+         *        写文件暂存待写入未解析调用表。
+         *
+         * @internal 后一类文件的整文件清除发生在落库前，依赖调用行必须随本次
+         *           采集一并写入，否则清除后无人补回。
          */
         void feed_unresolved_calls_(
             CommitState& st,
@@ -239,7 +245,7 @@ export namespace cg::graph
                     {
                         continue;
                     }
-                    if (rebuilt)
+                    if (rebuilt || reobserved_files_.contains(site_fid))
                     {
                         const bool dep = u.reason
                                          == cg::extract::UnresolvedCallReason::
@@ -323,6 +329,11 @@ export namespace cg::graph
                 clear_files.insert(
                     tpl_ev_sync_.erase_files.begin(),
                     tpl_ev_sync_.erase_files.end());
+                // 全部观察者都在批内的非重写文件：本次采集已覆盖它的每个
+                // 站点，未解析调用表按整文件清除后由下面的写入重建。
+                clear_files.insert(
+                    reobserved_files_.begin(),
+                    reobserved_files_.end());
                 for (const cg::db::FileId f : clear_files)
                 {
                     store_.erase_unresolved_calls_of_file(f);
@@ -394,7 +405,8 @@ export namespace cg::graph
          *           存活行在静态接收者类型集合变化时重算，不改写被调方各列）；
          *           未解析调用表按站点在证据表是否存在任意行（含静态与虚调用
          *           证据）做双向同步：由无变有时定点删除，由有变无且起点存活时
-         *           用快照原文补回。
+         *           用快照原文补回；全部观察者都在批内的非重写文件已在落库前
+         *           整文件清除并按本次采集重写，补回对它们不再发生。
          */
         void sync_non_rewrite_template_edges_(
             const std::unordered_set<cg::db::SymId>& known_symbol_ids,
@@ -455,7 +467,9 @@ export namespace cg::graph
                 }
                 else if (
                     had_before && !has_after
-                    && symbol_alive_(known_symbol_ids, site.src_id))
+                    && symbol_alive_(known_symbol_ids, site.src_id)
+                    // 整文件清除重写的站点已随本次采集写入，不再按快照补回。
+                    && !reobserved_files_.contains(site.site_file_id))
                 {
                     restore_unresolved_call_if_known_(
                         site,
@@ -1081,8 +1095,14 @@ export namespace cg::graph
             EdgeFeed&                                     feed)
         {
             const bool writable = site_writable_(views, reg, obs.site);
+            // 未解析调用表的可重写面：整文件重写或新建的站点之外，还有全部
+            // 观察者都在批内的非重写文件的站点；两者的起点都要先查出编号，
+            // 查不到时同样计一条未解析边并返回（边本身仍只发可写站点）。
+            const bool unresolved_rewrite =
+                site_rebuilt_(views, reg, obs.site)
+                || reobserved_files_.contains(obs.site);
             cg::util::StringViewMap<cg::db::SymId>::const_iterator src{};
-            if (writable)
+            if (writable || unresolved_rewrite)
             {
                 src = key_id.find(obs.src_key);
                 if (src == key_id.end())
@@ -1116,7 +1136,7 @@ export namespace cg::graph
             {
                 if (obs.kind == cg::extract::EdgeKind::Calls && !obs.dst_is_key)
                 {
-                    if (site_rebuilt_(views, reg, obs.site))
+                    if (unresolved_rewrite)
                     {
                         tpl_ev_sync_.feed_unresolved(
                             src->second,
@@ -1163,5 +1183,11 @@ export namespace cg::graph
                 confidence,
                 obs.occurrences);
         }
+
+    private:
+        /** @brief 本批全部观察者都在批内的非重写文件：未解析调用表对它们按
+         *        整文件清除重写（边槽喂入前重算，随后的落库与定点同步共用）。
+         */
+        std::unordered_set<cg::db::FileId> reobserved_files_;
     };
 } // namespace cg::graph

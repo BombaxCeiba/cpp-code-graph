@@ -1,0 +1,12 @@
+[
+  {
+    "directory": ".",
+    "file": "alias_def.cpp",
+    "command": "c++ -std=c++23 -I X:/ccg-fake/toolchain/include/c++/v1 -I X:/ccg-fake/toolchain/include -c alias_def.cpp -o alias_def.o"
+  },
+  {
+    "directory": ".",
+    "file": "alias_main.cpp",
+    "command": "c++ -std=c++23 -I X:/ccg-fake/toolchain/include/c++/v1 -I X:/ccg-fake/toolchain/include -c alias_main.cpp -o alias_main.o"
+  }
+]

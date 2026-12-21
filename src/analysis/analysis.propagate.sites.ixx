@@ -10,6 +10,7 @@
 export module cg.analysis.propagate.sites;
 
 import std;
+import cg.util;
 import cg.db;
 import cg.analysis.model;
 import cg.analysis.propagate.model;
@@ -77,6 +78,19 @@ export namespace cg::analysis
             void build_sites()
             {
                 sites.reserve(site_rows.size());
+                // 非空实参目标键：只取目标非空调用点的小投影，按站点编号
+                // 并入 arg_types 作为形参槽的类型集元素；不改装载列裁剪，
+                // 也不回写调用点行。
+                std::unordered_map<std::int64_t, std::string> target_args;
+                {
+                    const std::vector<cg::db::CallArgTargetRow> rows =
+                        cg::db::call_arg_target_rows(store);
+                    target_args.reserve(rows.size());
+                    for (const cg::db::CallArgTargetRow& r : rows)
+                    {
+                        target_args.emplace(r.site_id, r.arg_targets);
+                    }
+                }
                 // 文件路径整表一次物化：逐站点单键查询在万级站点上是每行一条
                 // SQL 的重复成本；files
                 // 表在分析期只读，映射与逐行查询结果一致。
@@ -116,7 +130,44 @@ export namespace cg::analysis
                     // （同名库二次全量重算边数膨胀的根因）。
                     site.static_types = parse_string_array(row.receiver_static);
                     site.arg_types = parse_string_array_2d(row.arg_types);
+                    if (const auto tit = target_args.find(row.id);
+                        tit != target_args.end())
+                    {
+                        const std::vector<std::string> targets =
+                            parse_string_array(tit->second);
+                        if (site.arg_types.size() < targets.size())
+                        {
+                            site.arg_types.resize(targets.size());
+                        }
+                        for (std::size_t i = 0; i < targets.size(); ++i)
+                        {
+                            if (targets[i].empty())
+                            {
+                                continue;
+                            }
+                            cg::util::push_unique(
+                                site.arg_types[i],
+                                targets[i]);
+                        }
+                    }
                     site.arg_vars = parse_string_array(row.arg_vars);
+                    // 全局变量实参的 @gvar 域编码统一成 @fld 描述符形式：
+                    // 传播侧站点分类与实参槽解析共用 @fld 的属主域分支，
+                    // 库内原始列保持 @gvar 文本不变。
+                    for (std::string& var : site.arg_vars)
+                    {
+                        if (!var.starts_with(global_slot_prefix))
+                        {
+                            continue;
+                        }
+                        if (const auto global = decode_global_slot(var);
+                            global.has_value())
+                        {
+                            var = encode_field_slot(
+                                global->first,
+                                global->second);
+                        }
+                    }
                     site.arg_call_keys = parse_string_array(row.arg_call_keys);
                     site.callee.name = row.callee_name;
                     site.callee.ns = row.callee_ns;
@@ -141,11 +192,31 @@ export namespace cg::analysis
                     // 内前置声明的同形态）：按名解析一律短路——界外 callee
                     // 本无库内符号，短路防 API 名撞库内同名定义产生假 calls
                     // 边（宁漏勿猜）；站点证据价值在 external 配对，不在边。
+                    // 平台回调名单同样短路，但只对被调声明在界外的站点
+                    // （callee_external）：声明在界内的名单名字按项目内函数
+                    // 处理，交给行为归纳。
+                    const bool listed_in_project =
+                        !row.callee_external
+                        && callback_param_slot(site.callee.name) != 0;
                     if (!site.callee_id.has_value() && !site.callee.name.empty()
                         && !is_dlopen_api(site.callee.name)
-                        && callback_param_slot(site.callee.name) == 0)
+                        && platform_callback_slot(
+                               site.callee.name,
+                               row.callee_external)
+                               == 0)
                     {
                         site.callee_id = lookup.resolve(site.callee, res);
+                        // 界内的名单名字只认精确档。项目内自己前置声明、库里
+                        // 没有定义的名单接口不在符号表里，按键与精确档都找不
+                        // 到它；命名空间尾一档不看签名，会把它认成同一命名空
+                        // 间里另一个签名的同名函数，连出错误的回调边与交付
+                        // 事实。
+                        if (listed_in_project && site.callee_id.has_value()
+                            && res != Confidence::High)
+                        {
+                            site.callee_id.reset();
+                            res = Confidence::Fallback;
+                        }
                         if (site.callee_id.has_value())
                         {
                             site.callee_key = lookup.key_of(*site.callee_id);
@@ -210,7 +281,7 @@ export namespace cg::analysis
 
             /**
              * @brief 站点实参槽解析（裸名在调用方域，@fld
-             * 按声明域）。
+             * 按编码属主域，全局变量实参已在装载期规范成同形）。
              */
             [[nodiscard]]
             std::optional<std::size_t> arg_slot_of(
@@ -252,7 +323,8 @@ export namespace cg::analysis
             std::size_t           i)
         {
             // 实参槽解析：裸变量名在调用方函数域；@fld
-            // 描述符 按声明记录域（字段实参与取址槽接收者同一路径）。
+            // 描述符 按声明记录域（字段实参与取址槽接收者同一路径，全局
+            // 变量实参在装载期已规范为 @fld 编码）。
             if (i >= site.arg_vars.size() || site.arg_vars[i].empty())
             {
                 return std::nullopt;
