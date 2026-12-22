@@ -85,11 +85,11 @@ export namespace cg::clang
          *    即为值（-include 类；'/' 开头的路径在 gnu 世界是值）。
          */
         ///@{
-        /** @brief token 是否 cl 世界旗标（'/' 或 '-' 开头）。 */
+        /** @brief 将 cl 开关与 POSIX 绝对路径区分开，和 MSBuild 适配器共用。 */
         [[nodiscard]]
         inline auto is_cl_flag_token(std::string_view token) -> bool
         {
-            return token.starts_with('/') || token.starts_with('-');
+            return cg::util::msvcswitch::is_option(token);
         }
 
         /** @brief token 是否 gnu 世界旗标（'-' 开头）。 */
@@ -105,31 +105,7 @@ export namespace cg::clang
             std::span<const std::string> argv,
             std::size_t                  i) -> bool
         {
-            if (i + 1 >= argv.size())
-            {
-                return false;
-            }
-            const auto& value = argv[i + 1];
-            if (!is_cl_flag_token(value))
-            {
-                return true;
-            }
-            namespace fs = std::filesystem;
-            if constexpr (fs::path::preferred_separator == '/')
-            {
-                // /I /tmp/project 与 /Yu /Fp... 不能只凭首字符区分。
-                // 输入可以直接确认，尚未生成的输出则检查非根父目录。
-                if (value.starts_with('/'))
-                {
-                    std::error_code ec;
-                    const fs::path path{value};
-                    const auto parent = path.parent_path();
-                    return fs::exists(path, ec)
-                           || (parent != path.root_path()
-                               && fs::is_directory(parent, ec));
-                }
-            }
-            return false;
+            return i + 1 < argv.size() && !is_cl_flag_token(argv[i + 1]);
         }
 
         /** @brief cl 头值型：cl 型守卫且下一 token

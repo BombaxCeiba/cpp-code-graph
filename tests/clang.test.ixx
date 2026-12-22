@@ -1,22 +1,6 @@
 module;
 // std::system（vcvars 手工复核块需要）经全局模块片段包含。
 #include <cstdlib>
-#if defined(_WIN32)
-// 引擎切换用例要按模块名取副本引擎的句柄（GetModuleHandleExW/
-// GetModuleHandleW）。两个防御宏挡掉 min/max 宏与冗余声明；
-// rpcndr.h 随 windows.h 进入并会把 interface 定义为宏，本单元
-// 有以 interface 为名的形参与成员访问，紧随包含之后撤销该宏。
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#undef interface
-#else
-#include <dlfcn.h>
-#endif
 
 export module cg.test.clang;
 
@@ -4100,8 +4084,8 @@ namespace
                 fs::copy_options::overwrite_existing,
                 ec);
 #else
-            // 共享 libLLVM 时，第二份 libclang 的静态初始化可能重复注册
-            // 命令行选项并中止进程。用符号链接改变安装路径，复用同一映射。
+            // 这里只验证引擎路径改变后驱动缓存是否更新。符号链接让安装
+            // 目录不同，仍可复用同一份 libclang，不要求两份引擎同时加载。
             fs::create_symlink(fs::absolute(original), lib_copy, ec);
 #endif
             cg::test::check(r, !ec, "temporary engine path created");
@@ -4130,6 +4114,15 @@ namespace
                         == cg::util::norm_path(
                             (proj.base / driver_name).generic_string()),
                     "driver cache re-keys onto the switched engine");
+#if defined(_WIN32)
+                // 只记下引擎已持有的那次加载，切回成功后才能接管它。
+                void* copy_handle = nullptr;
+                {
+                    auto&                  state = cc::detail::engine_state();
+                    const std::scoped_lock lock{state.mutex};
+                    copy_handle = state.library;
+                }
+#endif
                 // 回到真实安装：缓存再次重定键，进程留在真实
                 // 驱动上供后续测试使用。切回必须先于副本卸载——
                 // 进程级引擎状态（当前引擎路径与无锁分发表）在
@@ -4147,29 +4140,19 @@ namespace
                 // 查询与崩溃恢复开关，从未创建 Index 或翻译单元
                 // （引擎切换本身要求 Index 计数归零才放行），副
                 // 本内无存活 clang-c 对象；进程引擎此刻已锚回真
-                // 实安装。副本恰被引擎加载一次，取句柄不增引用，
-                // 拥有者析构时卸载一次即解除映射。
+                // 实安装。副本恰被引擎加载一次，拥有者析构时卸载一次即解除映射。
                 {
-                    // 模块句柄直接由拥有者接住：作用域结束时卸载副本。
-                    cc::dylib::Library copy_owner;
+                    const auto copy_owner =
+                        cc::dylib::Library::adopt(copy_handle);
                     cg::test::check(
                         r,
-                        GetModuleHandleExW(
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            fs::path{lib_copy.generic_string()}
-                                .wstring()
-                                .c_str(),
-                            reinterpret_cast<HMODULE*>(
-                                copy_owner.release_and_get_address_of()))
-                                != 0
-                            && copy_owner.get() != nullptr,
+                        copy_owner.get() != nullptr
+                            && cc::dylib::is_mapped(lib_copy),
                         "the copy engine module stays mapped before unload");
                 }
                 cg::test::check(
                     r,
-                    GetModuleHandleW(
-                        fs::path{lib_copy.generic_string()}.wstring().c_str())
-                        == nullptr,
+                    !cc::dylib::is_mapped(lib_copy),
                     "the copy engine module is unloaded");
 #endif
             }
@@ -4251,86 +4234,27 @@ namespace
         return true;
     }
 
-#if defined(_WIN32) || defined(RTLD_NOLOAD)
-    /** @brief 按模块名判断一个库此刻是否映射在本进程里。 */
-    [[nodiscard]]
-    auto module_is_mapped(const std::filesystem::path& module_name) -> bool
-    {
-#if defined(_WIN32)
-        return GetModuleHandleW(module_name.c_str()) != nullptr;
-#else
-        // RTLD_NOLOAD 不会装入新库，但命中时增加一次引用，探测后归还。
-        const auto probe = cc::dylib::Library::adopt(
-            ::dlopen(module_name.c_str(), RTLD_NOW | RTLD_NOLOAD));
-        return probe.get() != nullptr;
-#endif
-    }
-#endif
-
     /**
      * @brief 动态库句柄拥有者的生命周期：装得进但没有引擎导出的库，符号
      *        解析抛出之后必须已经卸载；移动之后只有目标持有库；交出所有
      *        权之后拥有者不再卸载。
      *
      * @internal
-     * 输入取平时不会被本进程加载的小型系统库。按模块名取句柄判断库是
-     * 否映射在进程里：解析失败之后它必须已经不在。候选库本来就被映射着
-     * 时观察不到卸载，换下一个候选；都不合适时整组跳过。交出去的句柄重
-     * 新交给拥有者收尾，测试里不写卸载调用。
+     * 测试库只导出 ccg_dylib_probe，按构建提供的绝对路径装载和查询。
+     * 交出去的句柄重新交给拥有者收尾，测试里不写卸载调用。
      */
     void library_owner_lifecycle(R& r)
     {
-#if defined(_WIN32) || defined(RTLD_NOLOAD)
-        std::filesystem::path candidate;
-#if defined(_WIN32)
-        const auto system_root = cg::util::cstd::get_env("SystemRoot");
-        if (!system_root.has_value())
+        if constexpr (!cc::dylib::can_query_mapping)
         {
-            std::println("library_owner_lifecycle: skip, SystemRoot is unset");
+            std::println("library_owner_lifecycle: skip, no mapping query");
             return;
         }
-        const std::filesystem::path system_dir =
-            std::filesystem::path{*system_root} / "System32";
-        for (const wchar_t* name :
-             {L"version.dll", L"winmm.dll", L"msimg32.dll"})
-        {
-            const std::filesystem::path file = system_dir / name;
-            std::error_code             ec;
-            if (std::filesystem::is_regular_file(file, ec)
-                && !module_is_mapped(name))
-            {
-                candidate = file;
-                break;
-            }
-        }
-#else
-        // 用系统装载器确认候选库可用。卸载行为由下方的断言检查。
-        for (const char* soname :
-             {"libutil.so.1", "libresolv.so.2", "libanl.so.1", "libbz2.so.1.0"})
-        {
-            if (module_is_mapped(soname))
-            {
-                continue;
-            }
-            const auto probe = cc::dylib::Library::adopt(
-                ::dlopen(soname, RTLD_NOW | RTLD_LOCAL));
-            if (probe.get() != nullptr)
-            {
-                candidate = soname;
-                break;
-            }
-        }
-#endif
-        if (candidate.empty())
-        {
-            std::println(
-                "library_owner_lifecycle: skip, no system library candidate "
-                "is unloaded right now");
-            return;
-        }
-        const auto        name = candidate.filename();
-        const std::string path = candidate.string();
-        std::println("library_owner_lifecycle: candidate {}", path);
+        const std::string path = CCG_DYLIB_STUB;
+        cg::test::check(
+            r,
+            !cc::dylib::is_mapped(path),
+            "the test library is not linked into the test executable");
 
         // 装得进、解析不出引擎符号的库：抛出之后由拥有者卸载。
         bool rejected = false;
@@ -4339,14 +4263,16 @@ namespace
             const cc::dylib::Library library = cc::dylib::open(path);
             cg::test::check(
                 r,
-                module_is_mapped(name),
-                "opening maps the library");
+                cc::dylib::is_mapped(path)
+                    && cc::dylib::symbol(library, "ccg_dylib_probe") != nullptr,
+                "opening maps the test library and exposes its probe");
             cc::detail::Api api{};
             cc::detail::resolve_api_into(api, library);
         }
-        catch (const std::exception&)
+        catch (const std::runtime_error& error)
         {
-            rejected = true;
+            rejected =
+                std::string_view{error.what()}.contains("exports no 'clang_");
         }
         cg::test::check(
             r,
@@ -4354,7 +4280,7 @@ namespace
             "resolving engine symbols from a library without them throws");
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the failed library is unloaded by its owner");
 
         // 移动构造：源对象为空，库在目标手里一直映射到目标析构。
@@ -4369,12 +4295,12 @@ namespace
                 "move hands the library to the target and empties the source");
             cg::test::check(
                 r,
-                module_is_mapped(name),
+                cc::dylib::is_mapped(path),
                 "the library stays mapped while the target owns it");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the moved-to owner unloads the library");
 
         // 移动赋值：先卸载目标原有的引用再接管来源的；两个引用都放手后
@@ -4391,12 +4317,12 @@ namespace
                 "move assignment takes over the source and empties it");
             cg::test::check(
                 r,
-                module_is_mapped(name),
+                cc::dylib::is_mapped(path),
                 "one reference keeps the library mapped after move assignment");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the move-assigned owner unloads the last reference");
         {
             cc::dylib::Library  self = cc::dylib::open(path);
@@ -4404,12 +4330,12 @@ namespace
             self = std::move(alias);
             cg::test::check(
                 r,
-                self.get() != nullptr && module_is_mapped(name),
+                self.get() != nullptr && cc::dylib::is_mapped(path),
                 "self move assignment keeps the library");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the self-assigned owner still unloads the library");
 
         // 交出所有权：拥有者变空、不再卸载，库留在进程里；重新接管之后才
@@ -4420,7 +4346,7 @@ namespace
             cg::test::check(
                 r,
                 raw != nullptr && handed.get() == nullptr
-                    && module_is_mapped(name),
+                    && cc::dylib::is_mapped(path),
                 "release hands out the library and the emptied owner unloads "
                 "nothing");
             [[maybe_unused]]
@@ -4428,12 +4354,8 @@ namespace
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "a re-adopted library is unloaded with its owner");
-#else
-        (void)r;
-        std::println("library_owner_lifecycle: skip, no RTLD_NOLOAD");
-#endif
     }
 
     // PCH 加载器规范化：`-Xclang` 原子对、`-include-pch` /
@@ -4445,6 +4367,24 @@ namespace
         TempProj proj{"ccg-pch-load-"};
         proj.put(proj.base / "pch.h", "#pragma once\n#define PCH_TOKEN 7\n");
         proj.put(proj.base / "pch.cxx", "#include \"pch.h\"\n");
+        // 两个输出都不存在，只有第一个的父目录已经创建。
+        const std::vector<std::string> outputs{
+            "/Fp", proj.root + "/out.pch", "/FI", proj.root + "/generated/next.h"};
+        cg::test::check(
+            r,
+            cc::detail::cl_value_follows(outputs, 0)
+                && cc::detail::cl_value_follows(outputs, 2),
+            "absolute cl values do not depend on generated directories");
+        for (const auto* option : {"/I/usr/include", "/Irelative/inc", "/FI/tmp/pch.h",
+                                   "/Fp/tmp/out.pch", "/DROOT=/tmp", "/reference:m=/tmp/m.ifc",
+                                   "/c", "-X"})
+        {
+            const std::vector<std::string> adjacent{"/Yu", option};
+            cg::test::check(
+                r,
+                !cc::detail::cl_value_follows(adjacent, 0),
+                std::format("bare /Yu does not consume {}", option));
+        }
         proj.put(
             proj.base / "main.cpp",
             "#include \"pch.h\"\nint main(){return 0;}\n");
@@ -4456,7 +4396,7 @@ namespace
             "{{\"directory\":{0},\"file\":{3},\"arguments\":[\"clang++\","
             "\"-include-pch\",\"pch.pch\",\"-include\",\"pch.h\",\"-c\",{3}]}},"
             "{{\"directory\":{0},\"file\":{4},\"arguments\":[\"clang-cl\","
-            "\"--driver-mode=cl\",\"/I\",{0},\"/FI\",{5},\"/Yu\",{4}]}},"
+            "\"--driver-mode=cl\",\"/I\",{0},\"/FI\",{5},\"/Fp\",{6},\"/Yu\",{4}]}},"
             "{{\"directory\":{0},\"file\":{3},\"arguments\":[\"clang++\","
             "\"-I\",\".\",\"-c\",{3}]}}]",
             q(proj.root),
@@ -4464,7 +4404,8 @@ namespace
             q(proj.root + "/pch.pch"),
             q(proj.root + "/main.cpp"),
             q(proj.root + "/bare.cpp"),
-            q(proj.root + "/pch.h"));
+            q(proj.root + "/pch.h"),
+            q(proj.root + "/generated/next.pch"));
         proj.put(proj.base / "compile_commands.json", db_text);
         const std::string db_path = cg::util::norm_path(
             (proj.base / "compile_commands.json").generic_string());
@@ -4501,8 +4442,9 @@ namespace
             cg::test::check(
                 r,
                 db[2].pch_use && db[2].pch_header.empty()
+                    && db[2].pch_path == proj.root + "/generated/next.pch"
                     && db[2].file == proj.root + "/bare.cpp",
-                "bare /Yu does not swallow the source file");
+                "cl preserves the planned /Fp path and bare /Yu leaves the source intact");
             cg::test::check(
                 r,
                 db[2].argv == std::vector<std::string>{

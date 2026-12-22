@@ -671,7 +671,11 @@ export namespace cg::clang
             {
                 std::string value;
                 bool        have = false;
-                if (detail::cl_value_follows(tokens, j))
+                // 产物开关缺值时不要把 POSIX 绝对源路径错记成输出路径。
+                const bool output = std::filesystem::path::preferred_separator == '/'
+                                    && (t == "/Fp" || t == "/Fo" || t == "/Fd");
+                if (output ? detail::cl_header_value_follows(tokens, j)
+                           : detail::cl_value_follows(tokens, j))
                 {
                     value = tokens[j + 1];
                     have = true;

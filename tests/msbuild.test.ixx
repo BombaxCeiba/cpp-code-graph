@@ -1320,7 +1320,7 @@ namespace
             dir / "main.cpp",
             "#include \"pch.h\"\nint main(){MsbPch p{1};return p.v;}\n");
 
-        // 以捕获的 cwd 为基准传源文件名，避免 cl 把 /tmp/... 当作开关。
+        // 与真实捕获记录一样，生产者和消费者均传绝对源路径。
         mb::ClInvocation prod;
         prod.cwd = root;
         prod.argv_utf8 = {
@@ -1331,7 +1331,7 @@ namespace
             root,
             "/Ycpch.h",
             "/Fp" + root + "/app.pch",
-            "pch.cpp"};
+            root + "/pch.cpp"};
         mb::ClInvocation cons;
         cons.cwd = root;
         cons.argv_utf8 = {
@@ -1342,18 +1342,20 @@ namespace
             root,
             "/Yupch.h",
             "/Fp" + root + "/app.pch",
-            "main.cpp"};
+            root + "/main.cpp"};
 
         // 与 cli.msbuild 相同的分类/适配/记录构造路径。
         const mb::PchClassification pcls = mb::classify_cl_pch(prod);
         const mb::PchClassification ccls = mb::classify_cl_pch(cons);
         cg::test::check(
             r,
-            pcls.is_producer && !pcls.sources.empty() && !pcls.pch_key.empty(),
+            pcls.is_producer && pcls.pch_key == root + "/app.pch"
+                && pcls.sources == std::vector<std::string>{root + "/pch.cpp"},
             "captured /Yc invocation classifies as a producer");
         cg::test::check(
             r,
-            ccls.pch_use && ccls.pch_key == pcls.pch_key,
+            ccls.pch_use && ccls.pch_key == pcls.pch_key
+                && ccls.sources == std::vector<std::string>{root + "/main.cpp"},
             "captured /Yu invocation classifies as a consumer");
         if (pcls.sources.empty())
         {
@@ -2044,6 +2046,45 @@ still nothing
             r,
             ccls.pch_key == "E:/proj/build/app.pch",
             "consumer /Fp resolves absolute");
+
+        if constexpr (std::filesystem::path::preferred_separator == '/')
+        {
+            mb::ClInvocation posix;
+            posix.cwd = "/work";
+            posix.argv_utf8 = {
+                "clang-cl", "/c", "/Yu", "/Fp/work/generated/app.pch",
+                "/I/work/include", "/FI", "/work/generated/forced.cpp",
+                "/DROOT=/work", "/work/src/main.cpp"};
+            const auto joined = mb::classify_cl_pch(posix);
+            const auto entries = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                joined.pch_use && joined.pch_header.empty()
+                    && joined.pch_key == "/work/generated/app.pch"
+                    && joined.sources == std::vector<std::string>{"/work/src/main.cpp"},
+                "bare /Yu leaves joined /Fp intact and /FI is not a second TU");
+            cg::test::check(
+                r,
+                entries.size() == 1 && entries[0].file == "/work/src/main.cpp"
+                    && contains(entries[0].arguments, "/I/work/include")
+                    && contains(entries[0].arguments, "/work/generated/forced.cpp")
+                    && contains(entries[0].arguments, "/DROOT=/work"),
+                "absolute input and joined cl switches keep distinct roles");
+
+            posix.argv_utf8 = {
+                "clang-cl", "/Yc", "/work/generated/pch.h", "/Fp",
+                "/work/generated/app.pch", "/work/src/pch.cpp"};
+            const auto split = mb::classify_cl_pch(posix);
+            const auto adapted = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                split.is_producer && split.pch_header == "/work/generated/pch.h"
+                    && split.pch_key == "/work/generated/app.pch"
+                    && adapted.size() == 1 && adapted[0].file == "/work/src/pch.cpp"
+                    && !contains(adapted[0].arguments, split.pch_header)
+                    && !contains(adapted[0].arguments, split.pch_key),
+                "absolute /Yc and /Fp values are classified but not replayed");
+        }
     }
 
     // 与记录 /I 重复的 INCLUDE 目录不得物化为 -imsvc：同一目录 user（/I）
@@ -3926,15 +3967,7 @@ still nothing
     // 打说明行跳过（宁漏方向——CI 环境不含 VS 时不红）。
     // ------------------------------------------------------------------
 
-    [[nodiscard]]
-    auto path_utf8(const std::filesystem::path& p) -> std::string
-    {
-#if defined(_WIN32)
-        return cg::util::platform::narrow_utf8(p.native());
-#else
-        return p.native();
-#endif
-    }
+    using cg::util::platform::fs_path_to_utf8;
 
 #if defined(_WIN32)
     /** 求值会话的环境闸：本机有 MSBuild（发现链锚）。 */
@@ -4109,19 +4142,19 @@ still nothing
         namespace fs = std::filesystem;
         const cg::test::ScratchDir scratch{
             fs::temp_directory_path() / "ccg-eval-snapshot"};
-        const std::string sln = path_utf8(scratch.base / "demo.sln");
-        const std::string va = path_utf8(scratch.base / "a/a.vcxproj");
-        const std::string vb = path_utf8(scratch.base / "b/b.vcxproj");
-        const std::string shared = path_utf8(scratch.base / "shared.props");
-        const std::string gone = path_utf8(scratch.base / "gone.props");
+        const std::string sln = fs_path_to_utf8(scratch.base / "demo.sln");
+        const std::string va = fs_path_to_utf8(scratch.base / "a/a.vcxproj");
+        const std::string vb = fs_path_to_utf8(scratch.base / "b/b.vcxproj");
+        const std::string shared = fs_path_to_utf8(scratch.base / "shared.props");
+        const std::string gone = fs_path_to_utf8(scratch.base / "gone.props");
         scratch.put(scratch.base / "demo.sln", "sln-bytes");
         scratch.put(scratch.base / "a/a.vcxproj", "a-bytes");
         scratch.put(scratch.base / "b/b.vcxproj", "b-bytes");
         scratch.put(scratch.base / "shared.props", "shared-bytes");
         // 注册表身份面占位（门只校验"路径在盘上"，不执行）。
         const std::string fake_msbuild =
-            path_utf8(scratch.base / "MSBuild.exe");
-        const std::string fake_cl = path_utf8(scratch.base / "cl.exe");
+            fs_path_to_utf8(scratch.base / "MSBuild.exe");
+        const std::string fake_cl = fs_path_to_utf8(scratch.base / "cl.exe");
         scratch.put(scratch.base / "MSBuild.exe", "msbuild-bytes");
         scratch.put(scratch.base / "cl.exe", "cl-bytes");
 
@@ -4214,7 +4247,7 @@ still nothing
 
         // 路径单点与存取往返。
         const std::string snapshot_path =
-            ev::refresh_snapshot_path(path_utf8(scratch.base), "Debug-x64");
+            ev::refresh_snapshot_path(fs_path_to_utf8(scratch.base), "Debug-x64");
         cg::test::check(
             r,
             snapshot_path.find("/.ccg/msbuild/Debug-x64/snapshot.json")
@@ -4293,7 +4326,7 @@ still nothing
             r,
             !ev::refresh_snapshot_unchanged(
                  snap,
-                 path_utf8(scratch.base / "vanished-MSBuild.exe"),
+                 fs_path_to_utf8(scratch.base / "vanished-MSBuild.exe"),
                  fake_cl,
                  req.vc_targets)
                  .empty(),
@@ -4303,7 +4336,7 @@ still nothing
             !ev::refresh_snapshot_unchanged(
                  snap,
                  fake_msbuild,
-                 path_utf8(scratch.base / "vanished-cl.exe"),
+                 fs_path_to_utf8(scratch.base / "vanished-cl.exe"),
                  req.vc_targets)
                  .empty(),
             "注册表 cl 路径缺盘 -> 判变");
@@ -4558,7 +4591,7 @@ still nothing
         const auto targets = tools / "Microsoft/VC/v145";
         scratch.put(targets / "Microsoft.Cpp.Default.props", "");
         scratch.put(targets / "Microsoft.Cpp.Common.props", "");
-        const std::string msbuild = path_utf8(tools / "Current/Bin/MSBuild.exe");
+        const std::string msbuild = fs_path_to_utf8(tools / "Current/Bin/MSBuild.exe");
         const std::string text = read_file(fixture("DemoSln.sln"));
 
         // 形态一：删全部 Build.0 行——成员在场、参与位 false。
@@ -4578,7 +4611,7 @@ still nothing
         }
         scratch.put(scratch.base / "DemoNoBuild.sln", no_build);
         const std::string written =
-            read_file(path_utf8(scratch.base / "DemoNoBuild.sln"));
+            read_file(fs_path_to_utf8(scratch.base / "DemoNoBuild.sln"));
         cg::test::check(
             r,
             written.find("Project(\"") != std::string::npos
@@ -4586,7 +4619,7 @@ still nothing
             std::format("回读手造 sln 完整（{} 字节）", written.size()));
         const auto req_no_build = ev::build_evaluate_request(
             msbuild,
-            path_utf8(scratch.base / "DemoNoBuild.sln"),
+            fs_path_to_utf8(scratch.base / "DemoNoBuild.sln"),
             "Debug",
             "x64");
         cg::test::check(
@@ -4596,7 +4629,7 @@ still nothing
                 "无 Build.0 行时成员仍在清单（has={} n={} 路径={}）",
                 req_no_build.has_value(),
                 req_no_build.has_value() ? req_no_build->projects.size() : 0,
-                path_utf8(scratch.base / "DemoNoBuild.sln")));
+                fs_path_to_utf8(scratch.base / "DemoNoBuild.sln")));
         if (req_no_build.has_value() && req_no_build->projects.size() == 2)
         {
             cg::test::check(
@@ -4626,7 +4659,7 @@ still nothing
         scratch.put(scratch.base / "DemoNoMap.sln", no_map);
         const auto req_no_map = ev::build_evaluate_request(
             msbuild,
-            path_utf8(scratch.base / "DemoNoMap.sln"),
+            fs_path_to_utf8(scratch.base / "DemoNoMap.sln"),
             "Debug",
             "x64");
         cg::test::check(

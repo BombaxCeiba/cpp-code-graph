@@ -300,6 +300,28 @@ export namespace cg::msbuild
             return cg::util::is_tu_input_file(token);
         }
 
+        /** @brief Windows 采集的必填值原样成对保留，POSIX 额外区分路径与相邻开关。 */
+        [[nodiscard]]
+        inline auto required_value_follows(
+            std::span<const std::string> argv,
+            std::size_t                  i) -> bool
+        {
+            return i + 1 < argv.size()
+                   && (std::filesystem::path::preferred_separator != '/'
+                       || !cg::util::msvcswitch::is_option(argv[i + 1]));
+        }
+
+        /** @brief 分写的产物或预编译头不能占用下一个开关或源文件。 */
+        [[nodiscard]]
+        inline auto pch_value_follows(
+            std::span<const std::string> argv,
+            std::size_t                  i) -> bool
+        {
+            return i + 1 < argv.size()
+                   && !cg::util::msvcswitch::is_option(argv[i + 1])
+                   && !has_source_ext(argv[i + 1]);
+        }
+
         /** @brief 取路径最后一段并小写化（路径可能是 Windows 分隔符拼写）。 */
         [[nodiscard]]
         inline auto path_basename_lower(std::string_view path) -> std::string
@@ -426,7 +448,7 @@ export namespace cg::msbuild
         [[nodiscard]]
         inline auto read_rsp_text(const std::string& path) -> std::string
         {
-            const auto bytes = cg::util::read_text_file(path);
+            auto bytes = cg::util::read_text_file(path);
             if (!bytes.has_value())
             {
                 throw std::runtime_error(
@@ -677,7 +699,7 @@ export namespace cg::msbuild
                 continue;
             }
             if (detail::in_table(std::span{detail::sep_include}, a)
-                && i + 1 < n)
+                && detail::required_value_follows(argv, i))
             {
                 flags.push_back(a);
                 flags.push_back(detail::to_abs(argv[i + 1], cwd));
@@ -692,9 +714,7 @@ export namespace cg::msbuild
             {
                 // 分写值守卫：裸 `/Yu` 绝不能把下一条源文件当值吞掉
                 // （AdditionalOptions=/Yu 曾使 cdb 少一条 TU 且 rc=0 无告警）。
-                if (i + 1 < n && !argv[i + 1].starts_with('/')
-                    && !argv[i + 1].starts_with('-')
-                    && !detail::has_source_ext(argv[i + 1]))
+                if (detail::pch_value_follows(argv, i))
                 {
                     ++i;
                 }
@@ -707,7 +727,7 @@ export namespace cg::msbuild
             // /D 分写值拼为单 token（/DMACRO=VALUE）：与 /I 连写同款拼装
             // 风格；分离两 token 会破坏 clang 响应文件的按空白切词。末
             // token 的裸 "/D" 无值可拼，原样保留（与 /U 等分值族一致）。
-            if (a == "/D" && i + 1 < n)
+            if (a == "/D" && detail::required_value_follows(argv, i))
             {
                 flags.push_back("/D" + argv[i + 1]);
                 ++i;
@@ -715,13 +735,9 @@ export namespace cg::msbuild
             }
             if ((detail::in_table(std::span{detail::sep_value_kept}, a)
                  || detail::is_module_valued_switch(a))
-                && i + 1 < n)
+                && detail::required_value_follows(argv, i))
             {
-                // 分值族与模块带值开关同款行为：开关与值成对保留（值 token
-                // 逐字、绝不绝对化——capture 记录的已是绝对路径）。末 token
-                // 裸开关因 i+1<n 条件不误吞，与 /U 族一致；消费端剥离层的
-                // 分写值守卫（下一 token 以 '/' 或 '-' 开头即旗标、不当值吞）
-                // 保证剥除面与本面的吞值面互为镜像，引擎 argv 不变。
+                // 分值族与模块带值开关都成对保留，值沿用 capture 的原始拼写。
                 flags.push_back(a);
                 flags.push_back(argv[i + 1]);
                 ++i;
@@ -759,15 +775,15 @@ export namespace cg::msbuild
             {
                 continue;
             }
-            if (a[0] != '/' && a[0] != '-')
+            if (detail::has_source_ext(a)
+                && !cg::util::msvcswitch::is_option(a))
             {
-                if (detail::has_source_ext(a))
-                {
-                    sources.push_back(a);
-                }
-                continue;
+                sources.push_back(a);
             }
-            flags.push_back(a);
+            else if (a.starts_with('/') || a.starts_with('-'))
+            {
+                flags.push_back(a);
+            }
         }
 
         // cl 的 `/X`（IgnoreStandardIncludePath）：原始命令自己就忽略了
@@ -902,13 +918,21 @@ export namespace cg::msbuild
         for (std::size_t i = 1; i < n; ++i)
         {
             const std::string& a = out.argv[i];
+            // 强制包含的文件也可能以 .cpp 结尾，它不是位置输入。
+            if (std::filesystem::path::preferred_separator == '/'
+                && (detail::in_table(std::span{detail::sep_include}, a)
+                    || detail::in_table(std::span{detail::sep_value_kept}, a)
+                    || detail::is_module_valued_switch(a) || a == "/D")
+                && detail::required_value_follows(out.argv, i))
+            {
+                ++i;
+                continue;
+            }
             if (a == "/Fp" || a == "/Yc" || a == "/Yu")
             {
                 std::string value;
                 bool        have = false;
-                if (i + 1 < n && !out.argv[i + 1].starts_with('/')
-                    && !out.argv[i + 1].starts_with('-')
-                    && !detail::has_source_ext(out.argv[i + 1]))
+                if (detail::pch_value_follows(out.argv, i))
                 {
                     value = out.argv[i + 1];
                     have = true;
@@ -950,8 +974,8 @@ export namespace cg::msbuild
                 yu_header = a.substr(3);
                 continue;
             }
-            if (!a.empty() && a[0] != '/' && a[0] != '-'
-                && detail::has_source_ext(a))
+            if (detail::has_source_ext(a)
+                && !cg::util::msvcswitch::is_option(a))
             {
                 out.sources.push_back(a);
             }

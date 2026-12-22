@@ -123,6 +123,12 @@ ccg_add_test(cg_test_schema_mirror cg_graph schema-mirror.test.ixx)
 # 数据，从不编译）。
 target_compile_definitions(cg_test_clang PRIVATE
     CCG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/clang")
+# 动态库生命周期测试需要一个可装载、没有 clang-c 导出且初始未装载的库。
+# 只建立构建依赖，测试程序在运行时按当前配置的绝对路径打开它。
+add_library(ccg_dylib_stub MODULE dylib_stub.c)
+target_compile_definitions(cg_test_clang PRIVATE
+    CCG_DYLIB_STUB="$<TARGET_FILE:ccg_dylib_stub>")
+add_dependencies(cg_test_clang ccg_dylib_stub)
 # 供提取器 + 图构建器测试使用的迷你工程夹具（同样是数据）。
 # alias 夹具：类型别名目标逐形态（proj/ 是项目根，旁边的 ext/ 在根之外）。
 target_compile_definitions(cg_test_extract PRIVATE

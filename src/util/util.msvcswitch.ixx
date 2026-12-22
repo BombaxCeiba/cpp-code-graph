@@ -1,7 +1,7 @@
 /**
  * @module cg.util.msvcswitch
  *
- * @brief MSVC 模块开关规范拼写清单（全仓单一事实源）。
+ * @brief MSVC 模块开关规范拼写及 cl 参数中的路径判定。
  *
  * @internal
  * 消费方三处，全部经本清单取名单、绝不自带副本：cg.msbuild.translate
@@ -40,5 +40,55 @@ export namespace cg::util::msvcswitch
     inline constexpr std::string_view single[] = {
         "interface",
         "internalPartition"};
+
+    /**
+     * @brief 当 token 可能是分写值或位置输入时，判断它是否为 cl 开关。
+     *
+     * POSIX 构建目录可能尚未生成。多段绝对路径按拼写识别，先排除
+     * /Fp/tmp/a.pch、/Irelative/inc、/DROOT=/tmp、/reference:... 等
+     * 连写开关。仅 /usr 这样的单段名称需要查文件系统消除歧义。
+     */
+    [[nodiscard]]
+    inline auto is_option(std::string_view token) -> bool
+    {
+        if (!token.starts_with('/'))
+        {
+            return token.starts_with('-');
+        }
+        namespace fs = std::filesystem;
+        if constexpr (fs::path::preferred_separator == '/')
+        {
+            if (token == "/")
+            {
+                return false;
+            }
+            const auto slash = token.find('/', 1);
+            const auto head = token.substr(0, slash);
+            if (head.find_first_of(":=") != std::string_view::npos)
+            {
+                return true;
+            }
+            constexpr std::string_view joined[] = {
+                "/I",  "/FI", "/FU", "/AI", "/Fo", "/Fd", "/Fp", "/Fe",
+                "/Fi", "/Fa", "/Fm", "/FR", "/Yc", "/Yu", "/Tc", "/Tp"};
+            for (const auto prefix : joined)
+            {
+                if (head.starts_with(prefix))
+                {
+                    return true;
+                }
+            }
+            if (slash != std::string_view::npos)
+            {
+                return false;
+            }
+            std::error_code ec;
+            return token.size() == 2 || !fs::exists(fs::path{token}, ec);
+        }
+        else
+        {
+            return true;
+        }
+    }
 
 } // namespace cg::util::msvcswitch
