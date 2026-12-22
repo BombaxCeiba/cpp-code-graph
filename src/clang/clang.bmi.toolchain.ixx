@@ -217,7 +217,7 @@ export namespace cg::clang
         }
 
         /**
-         * @brief 在 PATH 文本中扫 g++.exe（libstdc++ json 通道：clang 自己的
+         * @brief 在 PATH 文本中查找 g++（libstdc++ json 通道：clang 自己的
          * -print-file-name 在 MSYS2 上失败，g++ 为其安装作答）。
          */
         [[nodiscard]]
@@ -231,11 +231,8 @@ export namespace cg::clang
             std::error_code   ec;
             std::string       entry;
             std::stringstream env{path_env};
-#if defined(_WIN32)
-            constexpr auto name = "g++.exe";
-#else
-            constexpr auto name = "g++";
-#endif
+            constexpr auto tool = cg::util::platform::executable_name("g++");
+            const auto* name = tool.data();
             while (std::getline(env, entry, engine::path_list_separator))
             {
                 if (entry.empty())

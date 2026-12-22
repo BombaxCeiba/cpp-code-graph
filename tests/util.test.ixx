@@ -1246,7 +1246,7 @@ namespace
                 "the passthrough shape captures nothing");
         }
 #else
-        cg::test::check(r, true, "run_child is Windows-only (skip)");
+        cg::test::check(r, true, "raw command line and stdio passthrough are Windows-only (skip)");
 #endif
     }
 

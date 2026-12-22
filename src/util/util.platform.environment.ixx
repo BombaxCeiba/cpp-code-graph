@@ -5,13 +5,11 @@ module;
 #endif
 #include <windows.h>
 #include <shellapi.h>
-#else
-#if defined(__APPLE__)
+#elif defined(__APPLE__)
 #include <crt_extern.h>
 #include <mach-o/dyld.h>
-#endif
-// 进程环境块的全局变量：各平台的头文件未必声明它，这里自行声明。
-extern "C" char** environ;
+#else
+#include <unistd.h>
 #endif
 
 /**
@@ -28,6 +26,24 @@ import cg.util.handle;
 
 export namespace cg::util::platform
 {
+    inline constexpr std::string_view executable_suffix =
+#if defined(_WIN32)
+        ".exe";
+#else
+        "";
+#endif
+
+    /// 为不带扩展名的工具名补齐平台后缀，保留末尾的 NUL。
+    template<std::size_t N>
+    [[nodiscard]]
+    constexpr auto executable_name(const char (&base)[N])
+        -> std::array<char, N + executable_suffix.size()>
+    {
+        std::array<char, N + executable_suffix.size()> result{};
+        std::copy_n(base, N - 1, result.begin());
+        std::ranges::copy(executable_suffix, result.begin() + (N - 1));
+        return result;
+    }
 
     /**
      * @brief 当前可执行文件的绝对路径。
@@ -87,44 +103,62 @@ export namespace cg::util::platform
 #endif
     }
 
-    /**
-     * @brief UTF-8 文本转 UTF-16 宽文本（OS API 边界的仓内唯一定义）。
-     *
-     * 消费面是 Windows 宽字符 API（进程派生、环境变量、路径）；空输入与
-     * 转换失败都返回空串（调用方按空值处理，绝不部分转换）。
-     *
-     * @internal POSIX 逐字节拓宽，驱动器沿用宽字符串接口，派生前逐字节收窄。
-     */
+#if defined(_WIN32)
+    namespace detail
+    {
+        /// 空输入或转换失败返回空串，调用方不接收部分结果。
+        [[nodiscard]]
+        inline auto widen_code_page(
+            std::string_view value,
+            unsigned int     code_page) -> std::wstring
+        {
+            if (value.empty())
+            {
+                return {};
+            }
+            const int chars = MultiByteToWideChar(
+                code_page,
+                0,
+                value.data(),
+                static_cast<int>(value.size()),
+                nullptr,
+                0);
+            if (chars <= 0)
+            {
+                return {};
+            }
+            std::wstring out(static_cast<std::size_t>(chars), L'\0');
+            MultiByteToWideChar(
+                code_page,
+                0,
+                value.data(),
+                static_cast<int>(value.size()),
+                out.data(),
+                chars);
+            return out;
+        }
+    } // namespace detail
+#endif
+
+    /// Windows API 接收 UTF-16。POSIX 在宽字符接口两端逐字节往返。
     [[nodiscard]]
     inline auto widen_utf8(std::string_view value) -> std::wstring
     {
 #if defined(_WIN32)
-        if (value.empty())
-        {
-            return {};
-        }
-        const int chars = MultiByteToWideChar(
-            CP_UTF8,
-            0,
-            value.data(),
-            static_cast<int>(value.size()),
-            nullptr,
-            0);
-        if (chars <= 0)
-        {
-            return {};
-        }
-        std::wstring out(static_cast<std::size_t>(chars), L'\0');
-        MultiByteToWideChar(
-            CP_UTF8,
-            0,
-            value.data(),
-            static_cast<int>(value.size()),
-            out.data(),
-            chars);
-        return out;
+        return detail::widen_code_page(value, CP_UTF8);
 #else
         return std::wstring{value.begin(), value.end()};
+#endif
+    }
+
+    /// PATH 和旧工具的窄字符输出在 Windows 上使用系统代码页。
+    [[nodiscard]]
+    inline auto widen_native(std::string_view value) -> std::wstring
+    {
+#if defined(_WIN32)
+        return detail::widen_code_page(value, CP_ACP);
+#else
+        return widen_utf8(value);
 #endif
     }
 
@@ -169,6 +203,28 @@ export namespace cg::util::platform
         return out;
 #else
         return std::string{value.begin(), value.end()};
+#endif
+    }
+
+    /// UTF-8 路径不能交给 Windows 的窄字符路径构造函数按本地代码页解释。
+    [[nodiscard]]
+    inline auto fs_path_from_utf8(std::string_view value) -> std::filesystem::path
+    {
+#if defined(_WIN32)
+        return std::filesystem::path{widen_utf8(value)};
+#else
+        return std::filesystem::path{value};
+#endif
+    }
+
+    /// 保持原生路径分隔符，只转换文本编码。
+    [[nodiscard]]
+    inline auto fs_path_to_utf8(const std::filesystem::path& path) -> std::string
+    {
+#if defined(_WIN32)
+        return narrow_utf8(path.native());
+#else
+        return path.native();
 #endif
     }
 
@@ -275,7 +331,11 @@ export namespace cg::util::platform
     [[nodiscard]]
     inline auto native_environment() noexcept -> char* const*
     {
+#if defined(__APPLE__)
+        return *_NSGetEnviron();
+#else
         return ::environ;
+#endif
     }
 #endif
 

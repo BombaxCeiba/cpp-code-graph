@@ -33,7 +33,8 @@ set(work    "${CMAKE_ARGV5}")
 # 收纳在同目录 ccg-harness.cmake，供各闸门脚本共享。
 include("${CMAKE_CURRENT_LIST_DIR}/ccg-harness.cmake")
 
-# file(WRITE) 生成的脚本没有执行权限，显式交给 sh，路径作为参数传入。
+# 仅非 Windows 分支调用。file(WRITE) 生成的脚本没有执行权限，故交给 sh。
+# Windows 分支经 PowerShell 启动 cmd，不依赖 sh。
 function(e2e_start_script script)
     execute_process(COMMAND sh -c [[sh "$1" </dev/null >/dev/null 2>&1 &]] sh "${script}"
                     COMMAND_ERROR_IS_FATAL ANY)

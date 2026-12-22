@@ -62,48 +62,39 @@ export namespace cg::util::platform
         std::function<void(const char* data, DWORD size)> on_chunk;
         std::function<void()>                             on_finish;
     };
+#endif
 
     /**
-     * @brief 捕获原语的完整配置：四份骨架的全部刻意差异都参数化在此。
+     * @brief 普通调用传入 UTF-8 参数数组，首项是程序名，其余项可以为空串。
+     *        cwd 为空时继承当前目录，指定目录只影响子进程。默认继承环境，
+     *        标准输入立即见 EOF，同时捕获两路输出。无 kill_after 时一直等待。
      *
      * @internal
-     * cmdline 由调用方完成全部引号拼装传入（各调用面的引号方言不同：
-     * 驱动器给 exe 裸引号、vswhere 拼预引号的 args_text、被包装 Rebuild
-     * 逐参数 quote 后追加逐字 extra）。application 为 nullopt 时
-     * lpApplicationName 传 nullptr——裸名（cmd.exe、PATH 上的 vswhere.exe）
-     * 必须交给 CreateProcess 的标准 PATH 搜索；有值时禁用搜索按全路径
-     * 派生。env_block 为空串时继承本进程环境；非空时必须是双 NUL 结尾的
-     * CREATE_UNICODE_ENVIRONMENT 布局（调用方负责构造）。kill_after 有值
-     * 表示带硬上限的等待，到点终止子进程（驱动器形态：任何运行都不得
-     * 永久挂起索引）；无值表示无限等待（讯问/构建/转发三形态）。超时值
-     * 非正数按 0 处理（即刻判超时），上限被钳到 0x7FFFFFFF 毫秒。
+     * Windows 的 vswhere 参数已经带引号，Rebuild 还要逐字追加额外选项。
+     * 这类调用保留 argv 为空，改用原始 cmdline 和可选的 application，
+     * 不再转义，默认使用 NullHandle。env_block 非空时须为双 NUL 结尾的
+     * CREATE_UNICODE_ENVIRONMENT 环境块。超时按 0 到 0x7FFFFFFF 毫秒处理。
      */
-    struct ChildRunSpec
-    {
-        std::wstring                cmdline;
-        std::optional<std::wstring> application;
-        std::wstring                cwd;
-        std::wstring                env_block;
-        ChildStdin                  stdin_mode = ChildStdin::NullHandle;
-        bool                        capture_stdout = true;
-        bool                        capture_stderr = true;
-        /// wrap 透传形态：不建管道、不设 STARTF_USESTDHANDLES，子进程按
-        /// 句柄继承直通本进程的 stdio（此刻 capture/stdin 字段被忽略）。
-        bool                                     inherit_parent_stdio = false;
-        bool                                     create_no_window = true;
-        std::optional<std::chrono::milliseconds> kill_after;
-        DrainTap                                 out_tap;
-        DrainTap                                 err_tap;
-    };
-#else
-    /// Linux 驱动器直接传原始参数，argv[0] 为程序名。空 cwd 继承当前目录。
     struct ChildRunSpec
     {
         std::vector<std::string>                 argv;
         std::string                              cwd;
         std::optional<std::chrono::milliseconds> kill_after;
-    };
+#if defined(_WIN32)
+        std::wstring                cmdline;
+        std::optional<std::wstring> application;
+        std::wstring                env_block;
+        std::optional<ChildStdin>   stdin_mode;
+        bool                        capture_stdout = true;
+        bool                        capture_stderr = true;
+        /// wrap 透传形态：不建管道、不设 STARTF_USESTDHANDLES，子进程按
+        /// 句柄继承直通本进程的 stdio（此刻 capture/stdin 字段被忽略）。
+        bool     inherit_parent_stdio = false;
+        bool     create_no_window = true;
+        DrainTap out_tap;
+        DrainTap err_tap;
 #endif
+    };
 
     /**
      * @brief 捕获原语的运行结果。
@@ -111,9 +102,8 @@ export namespace cg::util::platform
      * @internal
      * pipes_ok=false 表示管道创建失败（此时 started 必为 false；被包装
      * Rebuild 的调用方据此抛"无法建管道"，与派生失败区分）。spawn_error
-     * 是派生失败时的 GetLastError（在关闭任何句柄之前取好；wrap 形态的
-     * 调用方把它编进错误行）。timed_out 仅在 kill_after 有值且到点时为
-     * 真——终止路径的 exit_code 是 TerminateProcess 的约定码。
+     * 是派生失败时的 GetLastError 或 posix_spawnp 错误号。timed_out 仅在
+     * kill_after 有值且到点时为真。
      */
     struct ChildRunResult
     {
@@ -147,10 +137,8 @@ export namespace cg::util::platform
      * - 进程/线程句柄最终一律关闭（成功与失败路径同样）。
      *
      * @internal
-     * 仅 Windows：合一前的四份骨架（驱动器讯问、vswhere 讯问、被包装
-     * Rebuild、wrap 透传）全部是 Windows-only 调用面，本原语是对它们的
-     * 收敛而非新平台功能；可移植的捕获族仍是 capture_exec /
-     * capture_exec_timed（两分支皆实现，供 hook 路径跨平台使用）。
+     * Windows 的驱动器讯问、vswhere 讯问、被包装 Rebuild 和 wrap 透传
+     * 共用此实现。hook 路径仍用 capture_exec / capture_exec_timed。
      * 管道端取到即交给拥有型对象，派生之后要提前关闭的四端用显式复位；
      * 读端按移动交给排水线程，线程结束时析构关闭。排水线程创建失败时
      * 已移进线程构造函数的读端随构造失败被销毁，先建成的那条排水线程
@@ -165,13 +153,15 @@ export namespace cg::util::platform
             nullptr,
             TRUE};
         const bool use_std_handles = !spec.inherit_parent_stdio;
+        const auto stdin_mode = spec.stdin_mode.value_or(
+            spec.argv.empty() ? ChildStdin::NullHandle : ChildStdin::EofPipe);
         // 管道取到即交给拥有者：哪一条没建成都直接返回，已建成的各端随
         // 本作用域的析构关闭。
         detail::PipePair in;
         detail::PipePair out;
         detail::PipePair err;
         bool             pipes_ok = true;
-        if (use_std_handles && spec.stdin_mode == ChildStdin::EofPipe)
+        if (use_std_handles && stdin_mode == ChildStdin::EofPipe)
         {
             in = detail::make_pipe(inheritable);
             pipes_ok = in.valid();
@@ -210,7 +200,7 @@ export namespace cg::util::platform
         if (use_std_handles)
         {
             startup.dwFlags = STARTF_USESTDHANDLES;
-            switch (spec.stdin_mode)
+            switch (stdin_mode)
             {
             case ChildStdin::ParentHandle:
                 startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -239,20 +229,46 @@ export namespace cg::util::platform
         {
             flags |= CREATE_UNICODE_ENVIRONMENT;
         }
-        // CreateProcessW 可能写入命令行与环境块缓冲，本进程只持有 const
-        // 配置，两处都拷出可写副本。
-        std::wstring        cmdline = spec.cmdline;
+        // CreateProcessW 需要可写的命令行。裸名必须让系统搜索 PATH，
+        // 指定 lpApplicationName 反而会把它当成当前目录里的相对路径。
+        std::wstring cmdline = spec.cmdline;
+        auto         application = spec.application;
+        if (!spec.argv.empty())
+        {
+            if (!cmdline.empty() || application || spec.argv.front().empty())
+            {
+                result.spawn_error = ERROR_INVALID_PARAMETER;
+                return result;
+            }
+            auto exe = widen_utf8(spec.argv.front());
+            cmdline = L"\"" + exe + L"\"";
+            if (exe.find_first_of(L"/\\") != std::wstring::npos)
+            {
+                application = std::move(exe);
+            }
+            for (std::size_t i = 1; i < spec.argv.size(); ++i)
+            {
+                cmdline += L' ';
+                cmdline += quote_for_command_line(widen_utf8(spec.argv[i]));
+            }
+        }
+        else if (cmdline.empty())
+        {
+            result.spawn_error = ERROR_INVALID_PARAMETER;
+            return result;
+        }
+        const std::wstring  cwd = widen_utf8(spec.cwd);
         std::wstring        env_block = spec.env_block;
         PROCESS_INFORMATION process{};
         const BOOL          ok = CreateProcessW(
-            spec.application ? spec.application->c_str() : nullptr,
+            application ? application->c_str() : nullptr,
             cmdline.data(),
             nullptr,
             nullptr,
             TRUE,
             flags,
             env_block.empty() ? nullptr : env_block.data(),
-            spec.cwd.empty() ? nullptr : spec.cwd.c_str(),
+            cwd.empty() ? nullptr : cwd.c_str(),
             &startup,
             &process);
         const DWORD spawn_error = ok ? 0 : GetLastError();

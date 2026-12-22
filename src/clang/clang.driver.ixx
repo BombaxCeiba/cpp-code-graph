@@ -1,14 +1,3 @@
-module;
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 /**
  * @module cg.clang.driver
  *
@@ -30,8 +19,8 @@ module;
  * 加载引擎缓存（键为 loaded_clang_library_path()）：一个进程内引擎
  * 会在索引收尾之间于静止期切换（按数据库世界观，如 `ccg msbuild
  * --all`），为前一引擎构建的缓存解析绝不能补充经由新引擎的解析。
- * Windows 在 API 边界按 CP_ACP 转换。Linux 将原始参数逐项交给
- * run_child，不经过 shell 或 Windows 命令行转义。
+ * Windows 上的 PATH 和旧工具输出先按 CP_ACP 解码，再向 run_child 传
+ * UTF-8 参数。Linux 逐项传原始字节，不经过 shell 或 Windows 命令行转义。
  */
 export module cg.clang.driver;
 
@@ -98,61 +87,21 @@ export namespace cg::clang
             std::string err;
         };
 
-        /**
-         * @brief Windows API 边界的窄字符与宽字符互转（刻意 CP_ACP，非
-         * UTF-8）。
-         *
-         * 输入来自 ANSI 代码页的世界（PATH 环境值、旧式进程输出），不是
-         * UTF-8 载荷；UTF-8 边界一律用 cg::util::platform::widen_utf8——两者
-         * 代码页语义不同，合并即错，故并存且不得互相替换。
-         */
+        /// 驱动与 BMI 的 PATH、旧式工具输出在 Windows 上使用系统代码页。
         [[nodiscard]]
         auto to_wide(std::string_view text) -> std::wstring
         {
-#if defined(_WIN32)
-            if (text.empty())
-            {
-                return {};
-            }
-            const int len = MultiByteToWideChar(
-                CP_ACP,
-                0,
-                text.data(),
-                static_cast<int>(text.size()),
-                nullptr,
-                0);
-            std::wstring wide(static_cast<std::size_t>(len), L'\0');
-            MultiByteToWideChar(
-                CP_ACP,
-                0,
-                text.data(),
-                static_cast<int>(text.size()),
-                wide.data(),
-                len);
-            return wide;
-#else
-            // 保留 BMI 调用方的宽字符串接口，逐字节往返原始 argv。
-            return cg::util::platform::widen_utf8(text);
-#endif
+            return cg::util::platform::widen_native(text);
         }
 
         /**
          * @brief 运行 `exe args...`：喂空 stdin 并捕获 stdout 与 stderr。
          *
          * @internal
-         * cg::util::platform::run_child 捕获原语的驱动器配置层：EofPipe 喂空
-         * stdin（写端派生后立即关闭，子进程即时见 EOF）、两路并发排水、
-         * CREATE_NO_WINDOW、到点终止。并发排水与超时的死锁教训（失败的接口
-         * 单元向空 stdout 的 stderr 写数兆诊断，顺序排空会挂死整个索引运行）
-         * 沉淀在原语的行为清单里，此处只保留驱动器特有的差异：
-         * lpCurrentDirectory 逐子进程传递（线程池并发重放多个 producer，
-         * 进程 cwd 是共享状态，绝不能 chdir）；无路径分隔符的可执行名
-         * （cmd.exe、PATH 上的 vswhere.exe）必须交给 CreateProcess 的标准
-         * PATH 搜索（application 点名时不做搜索，裸名会被当作相对当前目录
-         * 而失败）。等待上限默认 600 秒，宽于最慢的合法调用（完整 std.pcm
-         * 构建约 2 秒；模板错误级联加的是秒级不是分钟级）；超时则终止子
-         * 进程，非零退出码经调用方常规失败路径呈现——任何驱动器运行都不得
-         * 永久挂起索引。
+         * 将驱动与 BMI 使用的宽字符串转成 run_child 的 UTF-8 参数，POSIX
+         * 上只还原原始字节。平台层负责参数转义、裸名搜索和并发读取两路
+         * 输出。线程池可同时重放多个编译命令，cwd 只传给对应子进程。
+         * 等待上限默认 600 秒，超时按非零退出码处理，避免阻塞整个索引。
          */
         [[nodiscard]]
         auto run_process(
@@ -163,21 +112,6 @@ export namespace cg::clang
                 600'000}) -> ProcResult
         {
             cg::util::platform::ChildRunSpec spec;
-#if defined(_WIN32)
-            std::wstring cmdline = L"\"" + exe + L"\"";
-            for (const std::wstring& arg : args)
-            {
-                cmdline +=
-                    L" " + cg::util::platform::quote_for_command_line(arg);
-            }
-            spec.cmdline = std::move(cmdline);
-            if (exe.find_first_of(L"/\\") != std::wstring::npos)
-            {
-                spec.application = exe;
-            }
-            spec.cwd = cwd;
-            spec.stdin_mode = cg::util::platform::ChildStdin::EofPipe;
-#else
             spec.argv.reserve(args.size() + 1);
             spec.argv.push_back(cg::util::platform::narrow_utf8(exe));
             for (const auto& arg : args)
@@ -185,7 +119,6 @@ export namespace cg::clang
                 spec.argv.push_back(cg::util::platform::narrow_utf8(arg));
             }
             spec.cwd = cg::util::platform::narrow_utf8(cwd);
-#endif
             spec.kill_after = timeout;
             cg::util::platform::ChildRunResult run =
                 cg::util::platform::run_child(spec);
@@ -1241,6 +1174,8 @@ export namespace cg::clang
         fs::path        exe{compiler};
         std::error_code ec;
 #if defined(_WIN32)
+        // Windows 仍按记录的工作目录核对生产者。改查 PATH 可能选中另一套
+        // LLVM，把原本无法确认的版本当成 BMI 生产者版本，改变兼容性判定。
         constexpr bool search_path = false;
 #else
         // 编译数据库中的裸名 clang++ 要在记录的工作目录下按 PATH 搜索。

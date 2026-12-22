@@ -200,11 +200,8 @@ export namespace cg::clang
         auto find_scan_deps(const std::string& driver) -> std::string
         {
             namespace fs = std::filesystem;
-#if defined(_WIN32)
-            constexpr auto name = "clang-scan-deps.exe";
-#else
-            constexpr auto name = "clang-scan-deps";
-#endif
+            constexpr auto tool = cg::util::platform::executable_name("clang-scan-deps");
+            const auto* name = tool.data();
             std::error_code ec;
             const fs::path beside = fs::path{driver}.parent_path() / name;
             if (fs::is_regular_file(beside, ec))

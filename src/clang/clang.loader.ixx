@@ -30,8 +30,8 @@ module;
  * 显式根可以是库文件本身，或直接持有它、持于 bin/ 下、持于 lib/ 下的
  * 前缀。解析不到东西的根是可行动的硬错误，绝不静默落到另一个引擎。
  * 全局模块片段说明：Windows 用
- * LoadLibraryExW/GetProcAddress，POSIX 用 dlopen/dlsym；卸载库的调用
- * （FreeLibrary/dlclose）只出现在 cg.util.handle 的删除器里。两分支都已
+ * LoadLibraryExW/GetProcAddress/GetModuleHandleW，POSIX 用 dlopen/dlsym。
+ * 卸载调用（FreeLibrary/dlclose）只出现在 cg.util.handle 的删除器里。两分支都已
  * 实现（跨平台要求），宏与 C 声明绝不穿越模块边界，故 include 置于全局
  * 模块片段。
  */
@@ -185,6 +185,32 @@ export namespace cg::clang::dylib
 #endif
     }
 
+    /** @brief 当前平台能否在不装载新库的前提下查询映射。 */
+    inline constexpr bool can_query_mapping =
+#if defined(_WIN32) || defined(RTLD_NOLOAD)
+        true;
+#else
+        false;
+#endif
+
+    /** @brief 查询指定路径的库是否已映射，不保留额外引用。 */
+    [[nodiscard]]
+    auto is_mapped(const std::filesystem::path& path) -> bool
+    {
+#if defined(_WIN32)
+        auto native = path;
+        return GetModuleHandleW(native.make_preferred().c_str()) != nullptr;
+#elif defined(RTLD_NOLOAD)
+        // 命中时 dlopen 增加一次引用，离开作用域时由 Library 归还。
+        const auto probe =
+            Library::adopt(dlopen(path.c_str(), RTLD_NOW | RTLD_NOLOAD));
+        return probe.get() != nullptr;
+#else
+        (void)path;
+        throw std::logic_error("library mapping queries are unavailable");
+#endif
+    }
+
     /** @brief 解析 library 里的一个符号；库未导出该符号时返回 nullptr。 */
     [[nodiscard]]
     auto symbol(const Library& library, const char* name) -> void*
@@ -221,15 +247,19 @@ export namespace cg::clang::engine
 #endif
         ;
 
+    namespace detail
+    {
+        // 让下方的视图指向常驻数组，不能直接引用函数返回的临时数组。
+        inline constexpr auto clangxx_name =
+            cg::util::platform::executable_name("clang++");
+        inline constexpr auto clang_name =
+            cg::util::platform::executable_name("clang");
+    }
+
     /** @brief 默认发现时逐 PATH 条目探测的驱动器可执行名。 */
     inline constexpr std::string_view discovery_driver_names[] = {
-#if defined(_WIN32)
-        "clang++.exe",
-        "clang.exe"
-#else
-        "clang++",
-        "clang"
-#endif
+        detail::clangxx_name.data(),
+        detail::clang_name.data()
     };
 
     /**

@@ -171,6 +171,37 @@ namespace
         return counts;
     }
 
+    // 新进程启动和首次加载 dbghelp 时，系统可能还在异步初始化线程及句柄。
+    // 只在操作之前等基线稳定，操作后的读数仍立即采集，不重试断言。
+    [[nodiscard]]
+    auto settled_counts() -> Counts
+    {
+        using namespace std::chrono;
+        constexpr auto interval = milliseconds{50};
+        const auto deadline = steady_clock::now() + seconds{3};
+        Counts previous = read_counts();
+        int stable = 0;
+        while (previous.valid && steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(interval);
+            const Counts current = read_counts();
+            if (current.valid && current.handles == previous.handles
+                && current.threads == previous.threads)
+            {
+                if (++stable == 4)
+                {
+                    return current;
+                }
+            }
+            else
+            {
+                stable = 0;
+            }
+            previous = current;
+        }
+        return Counts{.valid = false};
+    }
+
 #else
 
     /**
@@ -193,6 +224,9 @@ namespace
                                   std::filesystem::directory_iterator{}));
         return counts;
     }
+
+    [[nodiscard]]
+    auto settled_counts() -> Counts { return read_counts(); }
 
 #endif
 
@@ -244,7 +278,8 @@ namespace
     /** @brief 默认构造不持有句柄；接口的失败值一律接管成空对象。 */
     void owned_default_and_failed(R& r)
     {
-        const std::size_t before = read_counts().handles;
+        const Counts baseline = settled_counts();
+        cg::test::check(r, baseline.valid, "initial handle baseline is stable");
         hd::Owned         empty;
         empty.reset();
         cg::test::check(r, !empty.valid(), "a default object holds nothing");
@@ -275,7 +310,7 @@ namespace
         failed.reset();
         cg::test::check(
             r,
-            read_counts().handles == before,
+            read_counts().handles == baseline.handles,
             "dropping a failed value closes nothing and leaks nothing");
     }
 
@@ -843,7 +878,7 @@ namespace
             return;
         }
         std::vector<std::string> expected{
-            plat::narrow_utf8(plat::executable_path().wstring()),
+            plat::fs_path_to_utf8(plat::executable_path()),
             std::string{ECHO_ARGS}};
         expected.insert(expected.end(), extra.begin(), extra.end());
         const std::vector<std::string> lines = split_lines(run->out);
@@ -867,6 +902,15 @@ namespace
             "every argument read by the platform function round-trips "
             "unchanged (first differing argument index "
                 + std::to_string(first_diff) + ")");
+
+        plat::ChildRunSpec spec;
+        spec.argv = expected;
+        const auto child = plat::run_child(spec);
+        cg::test::check(
+            r,
+            child.started && child.exit_code == 0
+                && split_lines(child.out) == expected,
+            "run_child preserves empty, quoted and UTF-8 arguments");
     }
 
     /** @brief 环境条目取值函数：设一个变量后列表里有它的"名字=值"，
@@ -1253,19 +1297,8 @@ namespace
     {
         plat::ChildRunSpec spec;
         plat::ChildRunSpec missing;
-#if defined(_WIN32)
-        const std::wstring missing_exe = plat::widen_utf8(MISSING_EXE);
-        spec.cmdline = std::format(
-            L"\"{}\" {}",
-            exe.wstring(),
-            plat::widen_utf8(ECHO_ARGS));
-        spec.stdin_mode = plat::ChildStdin::EofPipe;
-        missing.application = missing_exe;
-        missing.cmdline = std::format(L"\"{}\" --probe", missing_exe);
-#else
-        spec.argv = {exe.string(), std::string{ECHO_ARGS}};
+        spec.argv = {plat::fs_path_to_utf8(exe), std::string{ECHO_ARGS}};
         missing.argv = {std::string{MISSING_EXE}, "--probe"};
-#endif
         return {
             .spawned = plat::run_child(spec),
             .missing = plat::run_child(missing)};
@@ -1305,33 +1338,37 @@ namespace
         check_back_to_baseline(r, baseline, after, "run_child over 8 rounds");
     }
 
-#if !defined(_WIN32)
     void platform_run_child_streams(R& r)
     {
-        const auto exe = plat::executable_path();
-        const auto parent = std::filesystem::current_path();
+        const auto         exe = plat::executable_path();
+        const auto         parent = std::filesystem::current_path();
         plat::ChildRunSpec spec;
-        spec.argv = {exe.string(), "--streams", "中文 路径"};
-        spec.cwd = exe.parent_path().string();
+        spec.argv = {plat::fs_path_to_utf8(exe), "--streams", "中文 路径"};
+        const auto dir = exe.parent_path();
+        spec.cwd =
+            plat::fs_path_to_utf8(dir == parent ? dir.parent_path() : dir);
         spec.kill_after = std::chrono::seconds{10};
+        const cg::test::EnvScope env{"CCG_RUN_CHILD_INHERIT"};
+        env.set("from-parent");
         const auto run = plat::run_child(spec);
         cg::test::check(
             r,
             run.started && !run.timed_out && run.exit_code == 23
                 && run.err == std::string(131072, 'x')
-                && run.out == spec.cwd + "\n中文 路径\n"
+                && split_lines(run.out)
+                       == std::vector<std::string>{spec.cwd, "中文 路径"}
                 && std::filesystem::current_path() == parent,
-            "run_child preserves argv, child cwd, both streams and exit code");
-        spec.argv = {exe.string(), "--wait"};
+            "run_child preserves argv, cwd, environment, both streams and exit code");
+        spec.argv = {plat::fs_path_to_utf8(exe), "--wait"};
         spec.kill_after = std::chrono::milliseconds{50};
         const auto timeout = plat::run_child(spec);
-        cg::test::check(r, timeout.started && timeout.timed_out
-                               && timeout.exit_code != 0,
-                        "run_child terminates a child at the deadline");
+        cg::test::check(
+            r,
+            timeout.started && timeout.timed_out && timeout.exit_code != 0,
+            "run_child terminates a child at the deadline");
     }
-#else
-    /** @brief 本测试程序的子进程角色参数：武装崩溃转储两次，把前后的
-     *          资源计数打印回来。 */
+#if defined(_WIN32)
+    /** @brief 本测试程序的子进程角色参数：测量崩溃转储的资源开销。 */
     constexpr std::string_view ARM_PROBE_ARG = "--crashdump-arm-probe";
 
     /** @brief 把一行资源计数打印出去：标签在前，后接有效位与三项读数。 */
@@ -1346,19 +1383,18 @@ namespace
             counts.children);
     }
 
-    /** @brief 子进程角色：设好转储目录后武装崩溃转储两次，把武装前、
-     *          第一次后、第二次后的资源计数各打印一行。
+    /** @brief 子进程角色：首次加载调试库后，再测量连续两次安装的资源增量。
      *
-     * @internal 第一次武装把调试帮助库的加载也算在内，加载带进多少句柄
-     *           随机器与已加载的依赖而定；库常驻之后再武装一次，这次的
-     *           读数差才是武装自身的开销。武装两次只在这个用完即退的子
-     *           进程里做。
+     * @internal 首次加载 dbghelp 及其依赖时，系统可能额外创建线程和句柄。
+     *           在库常驻后取基线，后两次都应恰好新增一条线程和两个事件句柄。
+     *           重复安装只在这个用完即退的子进程里做。
      */
     int crashdump_arm_probe(const char* dump_dir)
     {
-        const Counts             before = read_counts();
         const cg::test::EnvScope scope{"CCG_CRASH_DUMP_DIR"};
         scope.set(dump_dir);
+        cg::util::crashdump::install_from_env();
+        const Counts before = settled_counts();
         cg::util::crashdump::install_from_env();
         const Counts first = read_counts();
         cg::util::crashdump::install_from_env();
@@ -1424,9 +1460,8 @@ namespace
         cg::test::check(
             r,
             first.threads == before.threads + 1
-                && first.handles >= before.handles + 2,
-            "the first arming adds the dump thread and at least the two "
-            "event handles");
+                && first.handles == before.handles + 2,
+            "after loading dbghelp, arming adds one thread and two events");
         cg::test::check(
             r,
             second.handles == first.handles + 2,
@@ -1509,11 +1544,10 @@ namespace
     const cg::test::Registrar REG_PLATFORM_RUN_CHILD{
         "platform.run_child_counts",
         &platform_run_child_counts};
-#if !defined(_WIN32)
     const cg::test::Registrar REG_PLATFORM_STREAMS{
         "platform.run_child_streams",
         &platform_run_child_streams};
-#else
+#if defined(_WIN32)
     const cg::test::Registrar REG_CRASHDUMP_INSTALL{
         "crashdump.install_counts",
         &crashdump_install_counts};
@@ -1538,11 +1572,22 @@ extern "C++" int main(int argc, char* const* argv)
         // 子进程角色：武装崩溃转储，把前后的资源计数打印回去。
         return crashdump_arm_probe(argv[2]);
     }
-#else
-    if (argc == 3 && std::string_view{argv[1]} == "--streams")
+#endif
+    if (argc >= 2 && std::string_view{argv[1]} == "--streams")
     {
+        const auto args = plat::process_args_wide();
+        const auto env = plat::environment_entries_wide();
+        if (args.size() != 3
+            || !std::ranges::contains(env, L"CCG_RUN_CHILD_INHERIT=from-parent")
+            || std::cin.peek() != std::char_traits<char>::eof())
+        {
+            return 1;
+        }
         std::cerr << std::string(131072, 'x');
-        std::println("{}\n{}", std::filesystem::current_path().string(), argv[2]);
+        std::println(
+            "{}\n{}",
+            plat::fs_path_to_utf8(std::filesystem::current_path()),
+            plat::narrow_utf8(args[2]));
         return 23;
     }
     if (argc == 2 && std::string_view{argv[1]} == "--wait")
@@ -1550,6 +1595,5 @@ extern "C++" int main(int argc, char* const* argv)
         std::this_thread::sleep_for(std::chrono::seconds{5});
         return 0;
     }
-#endif
     return cg::test::run_all();
 }
