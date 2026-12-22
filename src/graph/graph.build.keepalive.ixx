@@ -82,15 +82,14 @@ export namespace cg::graph
             std::string  holder_;
             std::int64_t lease_ms_;
             std::int64_t period_ms_;
-            // 声明序=析构逆序的依赖：thread_（join）必须先于它捕获 this 的
-            // 同步原语（cv_/mx_）消亡；store_ 挂在线程函数栈上，join 后自然
-            // 已随线程退出而关闭。
-            std::jthread              thread_;
             std::mutex                mx_;
             std::condition_variable   cv_;
             bool                      stopping_ = false; // 仅在 mx_ 下读写
             std::atomic<bool>         stolen_{false};
             std::atomic<std::int64_t> beats_{0};
+            // jthread 构造时即可运行 loop_。最后声明，保证线程启动前同步
+            // 对象和状态都已构造，析构时也先等待线程退出。
+            std::jthread              thread_;
         };
 
         ParseLeaseKeepalive::ParseLeaseKeepalive(
