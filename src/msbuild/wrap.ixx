@@ -328,25 +328,8 @@ export namespace cg::msbuild
             return best;
         }
 
-        /**
-         * @brief UTF-8 路径拼写转 std::filesystem::path。
-         *
-         * @internal Windows 上 fs::path(std::string) 会把 UTF-8 经 ANSI 代码页
-         * 重解释（非 ASCII 路径已知的乱码类），宽字符往返才是精确的；非
-         * Windows 的窄路径即原生拼写。本模块写侧（open_capture_db 的父目录
-         * 兜底）与读侧（cg.msbuild.pipeline 的注册表/产物落盘）共用本单点，
-         * 转换纪律只此一处。
-         */
-        [[nodiscard]]
-        inline auto fs_path_from_utf8(const std::string& path)
-            -> std::filesystem::path
-        {
-#if defined(_WIN32)
-            return std::filesystem::path{cg::util::platform::widen_utf8(path)};
-#else
-            return std::filesystem::path{path};
-#endif
-        }
+        // 保留 pipeline 各模块使用的名字，路径编码由平台层统一处理。
+        using cg::util::platform::fs_path_from_utf8;
 
 #if defined(_WIN32)
 

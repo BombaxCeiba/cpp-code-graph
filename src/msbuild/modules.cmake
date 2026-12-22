@@ -13,6 +13,8 @@ ccg_add_dir_modules(${_ccg_target} "${CMAKE_CURRENT_LIST_DIR}"
     pipeline.outputs.ixx
     pipeline.extract.ixx
     pipeline.ixx
+    eval.model.ixx
+    eval.host.ixx
     eval.ixx
     compose.model.ixx
     compose.fields.ixx
