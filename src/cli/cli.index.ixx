@@ -454,7 +454,7 @@ export namespace cg::cli
             // 推导，命令路由期 （resolve_*）就得定。
             const std::vector<cg::clang::CompileCommand> loaded =
                 cg::clang::load(db_file, roots);
-            const ConfigSplit split = split_by_build_config(loaded);
+            ConfigSplit split = split_by_build_config(loaded);
             if (!split.split)
             {
                 if (!split.unsplit_signatures.empty())

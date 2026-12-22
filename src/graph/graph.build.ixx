@@ -772,6 +772,9 @@ export namespace cg::graph
      * 兜底路径）：dispatch 边的 caller/target 键与站点文件路径都来自
      * 库内已提交行。空库（无 call_sites）时与普通批一样自然产出空结果并
      * 清掉 stale 标注。dispatch=false 的库不适用（编辑批也不会延迟）。
+     *
+     * GCC 16.2.1 Debug 下若声明为 inline，导入方 cli.update 会引用局部
+     * 类型 BulkRestore 的析构函数却找不到定义。让本模块提供函数体和析构函数。
      */
     [[nodiscard]]
     auto converge_dispatch(

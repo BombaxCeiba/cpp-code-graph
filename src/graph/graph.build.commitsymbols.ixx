@@ -493,13 +493,13 @@ export namespace cg::graph
                 {
                     continue;
                 }
-                const detail::FileStat st = detail::stat_file(path);
-                if (st.ok)
+                const detail::FileStat file_stat = detail::stat_file(path);
+                if (file_stat.ok)
                 {
                     store_.set_fingerprint(
                         {.file_id = id,
-                         .mtime_ns = st.mtime_ns,
-                         .size = st.size,
+                         .mtime_ns = file_stat.mtime_ns,
+                         .size = file_stat.size,
                          .cmd_digest = ""});
                 }
             }

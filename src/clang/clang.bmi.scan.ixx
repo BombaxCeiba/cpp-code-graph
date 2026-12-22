@@ -220,7 +220,7 @@ export namespace cg::clang
                 return {};
             }
             // 缓冲必须具名（注释见上）：扫描器返回刺入此文本的 string_view。
-            const std::string        text = std::move(*bytes);
+            const std::string&       text = *bytes;
             std::vector<std::string> out;
             for (const ImportDeclSite& site : scan_import_decls(text))
             {

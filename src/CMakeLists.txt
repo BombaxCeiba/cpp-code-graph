@@ -1,5 +1,8 @@
-# 每层公开自己的模块，静态库只向最终程序提供实际引用的目标文件。
-# Windows 保持原 OBJECT 布局，保证 MSVC 的 sqlpp23 锚点始终进入链接行。
+# 每层的 modules.cmake 声明相对本层目录的 .ixx 接口文件，PUBLIC
+# CXX_MODULES 文件集把编译好的模块传给消费者。原先分离实现单元所
+# 规避的 MSVC C2801 现由 cmake/CcgC2801Workaround.cmake 处理。
+# 非 Windows 按层创建静态库，测试可以只构建它需要的层。例如工具层
+# 测试不需要先编译数据库和索引器。Windows 所有层仍追加到 cg_core。
 function(ccg_layer _ccg_target layer)
     if(WIN32)
         set(_ccg_target cg_core)
@@ -12,6 +15,13 @@ function(ccg_layer _ccg_target layer)
 endfunction()
 
 if(WIN32)
+    # MSVC 的模块单元不能直接引入 yyjson 的类型，故以普通 C++ 源文件
+    # 提供桥接。sqlpp23 的内联静态量在 MSVC 模块中只产生未定义引用，
+    # 而 sqlpp23 模块对象不随传递依赖进入最终链接。因此用 OBJECT 库
+    # 直接带上 db.sqlpp.anchor.cpp，确保这些静态量的定义在链接行中。
+    # Windows 的 GNU ABI Clang 还要求 util.guard 的 __try 与所有 PCM
+    # （包括合成的 std）使用相同语言选项，-fms-extensions 由 CcgUtils
+    # 在目录级统一设置，不能只对 util.guard 设置。
     add_library(cg_core OBJECT util/util.json.bridge.cpp db/db.sqlpp.anchor.cpp)
     ccg_module_target(cg_core)
     target_link_libraries(cg_core PUBLIC cg::sqlite3 cg::libclang
@@ -21,6 +31,10 @@ else()
     find_package(Threads REQUIRED)
 endif()
 
+# tree-sitter 运行时与 Bash 语法库配对，后者提供 tree_sitter_bash。
+# PCRE2 为钩子提供正则引擎，xxHash 提供 XXH3。模块的全局片段需要
+# 从这些目标继承头文件目录和静态链接宏。POSIX 子进程和装载器还需要
+# 线程支持和动态库接口。
 ccg_layer(cg_util util cg::treesitter cg::treesitter_bash cg::pcre2 cg::xxhash
           Threads::Threads ${CMAKE_DL_LIBS})
 # sqlpp23 的两个模块都是 OBJECT 库，必须直接链接才能带上 GCC 模块初始化函数。
@@ -39,6 +53,9 @@ else()
     target_link_libraries(cg_util PRIVATE cpp_yyjson::cpp_yyjson)
     set(_kernel_target cg_analysis)
 endif()
+# SymBits 的标量、AVX2、AVX-512 内核各用一个普通翻译单元。MSVC
+# 不支持逐函数指定 target，必须按文件启用指令集。标量实现保持基线
+# 指令集，既供不支持向量指令的处理器使用，也用来核对向量实现。
 target_sources(${_kernel_target} PRIVATE
     analysis/symbits.kernels.cpp
     analysis/symbits.kernels.avx2.cpp

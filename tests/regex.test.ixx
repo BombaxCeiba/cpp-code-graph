@@ -752,7 +752,9 @@ namespace
             second->full_match("run_update") == rx::Outcome::Hit
                 && second->full_match("zzz") == rx::Outcome::Miss,
             "move: move assignment replaces the old pattern");
-        *second = std::move(*second);
+        // 经别名触发自移动，验证两端指向同一对象时仍保留匹配器。
+        auto& alias = *second;
+        *second = std::move(alias);
         cg::test::check(
             r,
             second->full_match("run_update") == rx::Outcome::Hit,

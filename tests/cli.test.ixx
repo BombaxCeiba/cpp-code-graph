@@ -2166,7 +2166,7 @@ namespace
                         "to auto",
                         raw));
             }
-            for (const std::pair<const char*, int> ok :
+            for (const auto& ok :
                  {std::pair{"1", 1}, std::pair{"64", 64}})
             {
                 set_index_jobs_meta(db, ok.first);

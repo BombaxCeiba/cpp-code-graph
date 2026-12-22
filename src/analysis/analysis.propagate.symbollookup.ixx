@@ -164,7 +164,7 @@ export namespace cg::analysis
                     if (!cg::db::is_callable(e->kind)
                         || e->parent != meta.parent || e->ns != meta.ns
                         || e->sig_hash != meta.sig_hash
-                        || (e->flags & cg::db::sym_flags::is_const) != 0
+                        || ((e->flags & cg::db::sym_flags::is_const) != 0)
                                != meta.const_method)
                     {
                         continue;

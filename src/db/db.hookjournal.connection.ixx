@@ -402,8 +402,11 @@ export namespace cg::db::hookjournal
             const Values&... values) noexcept -> bool
         {
             bool ok = true;
-            int  index = 1;
-            ((ok = bind_one_(statement, index++, values) && ok), ...);
+            if constexpr (sizeof...(Values) != 0)
+            {
+                int index = 1;
+                ((ok = bind_one_(statement, index++, values) && ok), ...);
+            }
             return ok;
         }
 

@@ -33,6 +33,39 @@ import cg.graph.build.indirect;
 
 export namespace cg::graph
 {
+    namespace detail
+    {
+        /// 阶段 B 以调用双方、边类型和源位置共同标识一个站点。
+        struct EdgeSiteKey
+        {
+            cg::db::SymId    src = 0;
+            cg::db::SymId    dst = 0;
+            cg::db::EdgeType type = cg::db::EdgeType::Calls;
+            cg::db::FileId   site_file = 0;
+            int              site_line = 0;
+            bool operator==(const EdgeSiteKey&) const = default;
+        };
+
+        // Clang 要等最外层类定义完才能求值嵌套成员的条件 noexcept，
+        // 而 libstdc++ 在声明 unordered_map 时就会查询它。把类型放在
+        // 命名空间作用域，保留 cg::util::is_gcc 决定的哈希缓存策略。
+        struct EdgeSiteHash
+        {
+            [[nodiscard]]
+            auto operator()(const EdgeSiteKey& k) const noexcept(!cg::util::is_gcc)
+                -> std::size_t
+            {
+                // 直接混合整数，避免某些标准库对整数逐字节做乘法。
+                std::size_t h = cg::util::mix_hash(
+                    static_cast<std::size_t>(k.src),
+                    static_cast<std::size_t>(k.dst));
+                h = cg::util::mix_hash(h, static_cast<std::size_t>(k.type));
+                h = cg::util::mix_hash(h, static_cast<std::size_t>(k.site_file));
+                return cg::util::mix_hash(h, static_cast<std::size_t>(k.site_line));
+            }
+        };
+    } // namespace detail
+
     /**
      * @brief 索引器的链头：数据成员、嵌套类型与被多个阶段共用的
      *        小函数；成员函数照原样搬入，供上层层与 Indexer 调用。
@@ -463,47 +496,8 @@ export namespace cg::graph
          */
         struct EdgeFeed
         {
-            /** @brief 站点身份键（去重维度）。 */
-            struct Key
-            {
-                cg::db::SymId    src = 0;
-                cg::db::SymId    dst = 0;
-                cg::db::EdgeType type = cg::db::EdgeType::Calls;
-                cg::db::FileId   site_file = 0;
-                int              site_line = 0;
-                bool             operator==(const Key&) const = default;
-            };
-
-            /**
-             * @brief 站点键的哈希：五个整数字段原样逐个经 mix_hash 揉进
-             *        种子（不过标准库哈希：有的标准库对整数做逐字节的
-             *        乘法，慢好几倍）。
-             *
-             * libstdc++ 在实例化下方的 unordered_map 时就检查哈希器能否抛出。
-             * Clang 此时还没有解析完外层类的条件 noexcept，所以这里直接按
-             * 编译器选择声明，策略与 cg::util::is_gcc 一致。
-             */
-            struct KeyHash
-            {
-                [[nodiscard]]
-                auto operator()(const Key& k) const
-#if !defined(__GNUC__) || defined(__clang__)
-                    noexcept
-#endif
-                    -> std::size_t
-                {
-                    std::size_t h = cg::util::mix_hash(
-                        static_cast<std::size_t>(k.src),
-                        static_cast<std::size_t>(k.dst));
-                    h = cg::util::mix_hash(h, static_cast<std::size_t>(k.type));
-                    h = cg::util::mix_hash(
-                        h,
-                        static_cast<std::size_t>(k.site_file));
-                    return cg::util::mix_hash(
-                        h,
-                        static_cast<std::size_t>(k.site_line));
-                }
-            };
+            using Key = detail::EdgeSiteKey;
+            using KeyHash = detail::EdgeSiteHash;
 
             /** @brief 落库行（首写胜出载荷 + occurrences 累加器）。 */
             struct Row
