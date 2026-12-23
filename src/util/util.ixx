@@ -702,6 +702,36 @@ export namespace cg::util
         }
     }
 
+    namespace msvcswitch
+    {
+        // 源扩展的唯一清单在本模块。MSBuild 采集、Clang 装载与 PCH
+        // 重放在此共用可选头值判定，避免裸 /Yu 把后面的源文件吞掉。
+        [[nodiscard]]
+        inline auto cl_header_value_follows(
+            std::span<const std::string> argv,
+            std::size_t                  i) -> bool
+        {
+            return cl_value_follows(argv, i) && !is_tu_input_file(argv[i + 1]);
+        }
+
+        /// 保留 Windows 重放产物选项的旧规则。POSIX 下以 '/' 开头的源
+        /// 路径也可能过普通值检查，不能把它错记成产物。
+        [[nodiscard]]
+        inline auto output_value_follows(
+            std::span<const std::string> argv,
+            std::size_t                  i) -> bool
+        {
+            if constexpr (platform::is_windows)
+            {
+                return cl_value_follows(argv, i);
+            }
+            else
+            {
+                return cl_header_value_follows(argv, i);
+            }
+        }
+    } // namespace msvcswitch
+
     /** @brief 模块单元扩展（compile_db 的 is_module_tu 判定面）。 */
     [[nodiscard]]
     inline auto is_module_unit_file(std::string_view path) -> bool

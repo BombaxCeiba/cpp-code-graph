@@ -252,21 +252,23 @@ export namespace cg::clang
                 {
                     continue;
                 }
-                if (a == "/Fi" || a == "/Fa" || a == "/Fe" || a == "/Fm")
+                namespace sw = cg::util::msvcswitch;
+                const auto option = sw::match(a);
+                if (option.kind == sw::Kind::Dump || option.output())
                 {
-                    // 分写值只有在下一 token 不是旗标时才是输出路径（cl
-                    // 型守卫）。
-                    if (cg::clang::detail::cl_value_follows(p.argv, i))
+                    // Windows 上 /Fo、/Fd、/Fp 沿用原始采集的必填值语义。
+                    // 其他输出开关遇到相邻选项时不吞值。
+                    if (a == option.name
+                        && (option.output()
+                                ? sw::required_value_follows(p.argv, i)
+                                : sw::cl_value_follows(p.argv, i)))
                     {
                         ++i;
                     }
                     continue;
                 }
-                // /Fi* /FA* /Fa* /Fe* /Fm*：/FA 可无值（/FA、/FAs、/FAcs）。
-                if ((a.starts_with("/Fi") || a.starts_with("/FA")
-                     || a.starts_with("/Fa") || a.starts_with("/Fe")
-                     || a.starts_with("/Fm"))
-                    && a.size() > 3)
+                // /FA 可无值（/FA、/FAs、/FAcs）。
+                if (a.starts_with("/FA") && a.size() > 3)
                 {
                     continue;
                 }
@@ -313,25 +315,6 @@ export namespace cg::clang
                     }
                     continue;
                 }
-                if (a == "/Fo" || a == "/Fd")
-                {
-                    ++i;
-                    continue;
-                }
-                if ((a.starts_with("/Fo") || a.starts_with("/Fd"))
-                    && a.size() > 3)
-                {
-                    continue;
-                }
-                if (a == "/Fp")
-                {
-                    ++i;
-                    continue;
-                }
-                if (a.starts_with("/Fp") && a.size() > 3)
-                {
-                    continue;
-                }
                 argv.push_back(a);
             }
             argv.emplace_back("-Xclang");
@@ -367,7 +350,10 @@ export namespace cg::clang
             const std::string want = cg::util::norm_path(p.input);
             for (const std::string& a : argv)
             {
-                if (!a.empty() && a[0] != '-'
+                if (!a.empty()
+                    && !(
+                        p.cl_mode ? cg::util::msvcswitch::is_option(a)
+                                  : cg::clang::detail::is_gnu_flag_token(a))
                     && cg::util::norm_path(
                            (std::filesystem::path{p.directory} / a)
                                .lexically_normal()

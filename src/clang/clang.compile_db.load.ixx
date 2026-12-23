@@ -392,10 +392,7 @@ export namespace cg::clang
                 || std::ranges::any_of(
                     tokens,
                     [](const std::string& a)
-                    {
-                        return a.starts_with("/Yc") || a.starts_with("/Yu")
-                               || a.starts_with("/Fp");
-                    })
+                    { return cg::util::msvcswitch::match(a).pch(); })
                 // cc.compiler 是 argv[0] 的独立副本（原 token 已
                 // 移入此处）。
                 || detail::compiler_is_cl_family(cc.compiler);
@@ -656,6 +653,7 @@ export namespace cg::clang
 
         void CompileEntryShaper::scan_cl_token(const std::string& t)
         {
+            namespace sw = cg::util::msvcswitch;
             if (t == "/c")
             {
                 ++j;
@@ -667,126 +665,72 @@ export namespace cg::clang
                 ++j; // 条目自身的输入：解析器另行传入
                 return;
             }
-            if (detail::is_cl_separate_value_flag(t))
+            const auto option = sw::match(t);
+            const bool separate = t == option.name;
+            if (option.output())
             {
-                std::string value;
-                bool        have = false;
-                // 产物开关缺值时不要把 POSIX 绝对源路径错记成输出路径。
-                const bool output = std::filesystem::path::preferred_separator == '/'
-                                    && (t == "/Fp" || t == "/Fo" || t == "/Fd");
-                if (output ? detail::cl_header_value_follows(tokens, j)
-                           : detail::cl_value_follows(tokens, j))
+                // 产物由影子构建重定向，只记录 /Fp 用于关联 PCH。
+                if (!separate || sw::output_value_follows(tokens, j))
                 {
-                    value = tokens[j + 1];
-                    have = true;
-                    ++j;
-                }
-                if (have)
-                {
-                    if (t == "/Fp")
+                    const auto value =
+                        separate ? tokens[++j] : t.substr(option.name.size());
+                    if (option.kind == sw::Kind::PchFile)
                     {
                         fp_path = resolve_arg(value);
                     }
-                    else if (t == "/Fo" || t == "/Fd")
+                }
+                ++j;
+                return;
+            }
+            if (option.include())
+            {
+                if (!separate || sw::cl_value_follows(tokens, j))
+                {
+                    const auto abs = resolve_arg(
+                        separate ? tokens[++j] : t.substr(option.name.size()));
+                    if (option.kind == sw::Kind::ForceInclude)
                     {
-                        // 构建产物：重定向由影子构建负责。
-                    }
-                    else if (t == "/FI")
-                    {
-                        const std::string abs = resolve_arg(value);
                         cc.forced_includes.push_back(abs);
+                    }
+                    if (separate)
+                    {
                         cc.argv.push_back(t);
                         cc.argv.push_back(abs);
                     }
-                    else if (t == "/I" || t == "/external:I")
-                    {
-                        cc.argv.push_back(t);
-                        cc.argv.push_back(resolve_arg(value));
-                    }
                     else
                     {
-                        cc.argv.push_back(t);
-                        cc.argv.push_back(value);
+                        cc.argv.push_back(
+                            std::format("{}{}", option.name, abs));
                     }
                 }
                 ++j;
                 return;
             }
-            std::optional<std::string> fi_value =
-                detail::cl_joined_value(t, "/external:I");
-            if (!fi_value.has_value())
+            if (separate && option.required())
             {
-                fi_value = detail::cl_joined_value(t, "/FI");
-            }
-            if (fi_value.has_value())
-            {
-                const std::string abs = resolve_arg(*fi_value);
-                if (t.starts_with("/FI"))
+                if (sw::cl_value_follows(tokens, j))
                 {
-                    cc.forced_includes.push_back(abs);
+                    cc.argv.push_back(t);
+                    cc.argv.push_back(tokens[++j]);
                 }
-                cc.argv.push_back(
-                    std::format(
-                        "{}{}",
-                        t.starts_with("/FI") ? "/FI" : "/external:I",
-                        abs));
                 ++j;
                 return;
             }
-            if (const auto v = detail::cl_joined_value(t, "/I"))
+            if (option.pch_header())
             {
-                cc.argv.push_back(std::format("/I{}", resolve_arg(*v)));
-                ++j;
-                return;
-            }
-            if (const auto v = detail::cl_joined_value(t, "/Fp"))
-            {
-                fp_path = resolve_arg(*v);
-                ++j;
-                return;
-            }
-            if (detail::cl_joined_value(t, "/Fo").has_value()
-                || detail::cl_joined_value(t, "/Fd").has_value())
-            {
-                ++j;
-                return;
-            }
-            if (const auto v = detail::cl_joined_value(t, "/Yc"))
-            {
-                yc_set = true;
-                cc.pch_header = *v;
-                cc.argv.push_back(t);
-                ++j;
-                return;
-            }
-            if (const auto v = detail::cl_joined_value(t, "/Yu"))
-            {
-                cc.pch_use = true;
-                cc.pch_header = *v;
-                ++j;
-                return;
-            }
-            if (t == "/Yc" || t == "/Yu")
-            {
-                // 分写值守卫（cl 头值型）：源文件扩展名绝不能被
-                // 吞（v1 的 AdditionalOptions=/Yu 把下一条 TU 吃
-                // 掉的 bug）。
-                std::string value;
-                if (detail::cl_header_value_follows(tokens, j))
+                cc.pch_header = t.substr(option.name.size());
+                if (separate && sw::cl_header_value_follows(tokens, j))
                 {
-                    value = tokens[j + 1];
-                    ++j;
+                    cc.pch_header = tokens[++j];
                 }
-                if (t == "/Yc")
+                if (option.kind == sw::Kind::CreatePch)
                 {
                     yc_set = true;
-                    cc.pch_header = value;
                     cc.argv.push_back(t);
                 }
                 else
                 {
                     cc.pch_use = true;
-                    cc.pch_header = value;
                 }
                 ++j;
                 return;

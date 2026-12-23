@@ -2047,7 +2047,16 @@ still nothing
             ccls.pch_key == "E:/proj/build/app.pch",
             "consumer /Fp resolves absolute");
 
-        if constexpr (std::filesystem::path::preferred_separator == '/')
+        // Windows 记录层保留真实命令中必填值的原始配对，重放层则保护下一开关。
+        const std::vector<std::string> required{"/D", "-X"};
+        cg::test::check(
+            r,
+            cg::util::msvcswitch::required_value_follows(required, 0)
+                    == cg::util::platform::is_windows
+                && !cg::util::msvcswitch::cl_value_follows(required, 0),
+            "only Windows capture preserves switch-shaped required values");
+
+        if constexpr (!cg::util::platform::is_windows)
         {
             mb::ClInvocation posix;
             posix.cwd = "/work";
@@ -2084,6 +2093,30 @@ still nothing
                     && !contains(adapted[0].arguments, split.pch_header)
                     && !contains(adapted[0].arguments, split.pch_key),
                 "absolute /Yc and /Fp values are classified but not replayed");
+
+            posix.argv_utf8 = {
+                "cl.exe",
+                "/FI",
+                "/Forms/x.h",
+                "/Yu",
+                "/U",
+                "OLD",
+                "/Fo",
+                "/tmp/obj/main.obj",
+                "/Forms/main.cpp"};
+            const auto forms = mb::classify_cl_pch(posix);
+            const auto commands = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                forms.pch_use && forms.pch_header.empty()
+                    && forms.sources
+                           == std::vector<std::string>{"/Forms/main.cpp"}
+                    && commands.size() == 1
+                    && commands[0].file == "/Forms/main.cpp"
+                    && contains(commands[0].arguments, "/Forms/x.h")
+                    && contains(commands[0].arguments, "/U")
+                    && contains(commands[0].arguments, "OLD"),
+                "a path under /Forms is not /Fo and bare /Yu leaves /U intact");
         }
     }
 
@@ -2524,6 +2557,26 @@ still nothing
     void record_declared_outputs(R& r)
     {
         const std::string cwd = "E:/proj";
+        if constexpr (!cg::util::platform::is_windows)
+        {
+            const auto declared = declared_outputs_of(
+                "/work",
+                {"cl.exe",
+                 "/Fo",
+                 "/tmp/new/main.obj",
+                 "/Fd",
+                 "/UOLD",
+                 "/FI",
+                 "/Forms/x.h",
+                 "/Fp/tmp/new/p.pch",
+                 "/Forms/main.cpp"});
+            cg::test::check(
+                r,
+                declared
+                    == std::vector<
+                        std::string>{"/tmp/new/main.obj", "/tmp/new/p.pch"},
+                "capture recognizes POSIX output paths and ignores input and option tokens");
+        }
         {
             // 零写盘语义：替身不再推导任何缺省名（逐源 .obj、vc`<ver>`.pdb、
             // .ilk 全部退役），只收 argv 里字面写出的输出旗标值——分写 /Fo

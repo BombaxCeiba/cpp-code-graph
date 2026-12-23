@@ -54,69 +54,18 @@ export namespace cg::clang
         auto pch_marker_token(std::string_view t) -> bool
         {
             return t == "-include-pch" || t.starts_with("-include-pch=")
-                   || t == "-emit-pch" || t.starts_with("/Yc")
-                   || t.starts_with("/Yu") || t.starts_with("/Fp");
+                   || t == "-emit-pch" || cg::util::msvcswitch::match(t).pch();
         }
 
-        /**
-         * @brief C/C++ 翻译单元扩展名测试（大小写不敏感）。
-         *
-         * @internal 判定收编至 util 的扩展分类单点（is_tu_input_file——集合
-         * 与折叠规则只此一处）：cl 的分写 `/Yu`/`/Yc` 值只有在不是源文件时
-         * 才是头名，否则会吞掉下一条 TU。
-         */
-        [[nodiscard]]
-        inline auto has_source_ext_token(std::string_view token) -> bool
-        {
-            return cg::util::is_tu_input_file(token);
-        }
-
-        /**
-         * @brief "下一 token 是值"守卫族（分写旗标的吞值判定，clang 层单点）。
-         *
-         * 适配层/装载层/PCH/BMI 四处剥离与重放循环曾各自内联这套判定，口径
-         * 漂移即吞值或漏吞。判据是三型（刻意不成单函数——各型的旗标世界与
-         * 排除面不同）：
-         * 1. cl 型——旗标以 '/' 或 '-' 开头，分写的路径值在 POSIX 下也可能
-         *    以 '/' 开头，需和后续旗标区分。
-         * 2. cl 头值型——在 cl 型之上再排除源文件扩展（PCH/模块类旗标：值
-         *    是头名或产物路径，源文件是解析/重放的输入，绝不吞）；
-         * 3. gnu 型——gnu 世界旗标只以 '-' 开头，下一 token 不以 '-' 开头
-         *    即为值（-include 类；'/' 开头的路径在 gnu 世界是值）。
-         */
-        ///@{
-        /** @brief 将 cl 开关与 POSIX 绝对路径区分开，和 MSBuild 适配器共用。 */
-        [[nodiscard]]
-        inline auto is_cl_flag_token(std::string_view token) -> bool
-        {
-            return cg::util::msvcswitch::is_option(token);
-        }
+        // 与 MSBuild 采集层共用分写值判定，保留 PCH 和 BMI 调用点的名字。
+        using cg::util::msvcswitch::cl_header_value_follows;
+        using cg::util::msvcswitch::cl_value_follows;
 
         /** @brief token 是否 gnu 世界旗标（'-' 开头）。 */
         [[nodiscard]]
         inline auto is_gnu_flag_token(std::string_view token) -> bool
         {
             return token.starts_with('-');
-        }
-
-        /** @brief cl 型：位置 i 后跟分写值，含 POSIX 绝对路径。 */
-        [[nodiscard]]
-        inline auto cl_value_follows(
-            std::span<const std::string> argv,
-            std::size_t                  i) -> bool
-        {
-            return i + 1 < argv.size() && !is_cl_flag_token(argv[i + 1]);
-        }
-
-        /** @brief cl 头值型：cl 型守卫且下一 token
-         * 不是源文件（PCH/模块类分写值）。 */
-        [[nodiscard]]
-        inline auto cl_header_value_follows(
-            std::span<const std::string> argv,
-            std::size_t                  i) -> bool
-        {
-            return cl_value_follows(argv, i)
-                   && !has_source_ext_token(argv[i + 1]);
         }
 
         /** @brief gnu 型：位置 i 的下一 token 存在且不以 '-' 开头（-include
@@ -128,7 +77,6 @@ export namespace cg::clang
         {
             return i + 1 < argv.size() && !is_gnu_flag_token(argv[i + 1]);
         }
-        ///@}
 
         /** @brief 编译器 token 的基名（去目录、小写、去 .exe）。 */
         [[nodiscard]]

@@ -16,6 +16,7 @@
 export module cg.util.msvcswitch;
 
 import std;
+import cg.util.platform.environment;
 
 export namespace cg::util::msvcswitch
 {
@@ -41,13 +42,132 @@ export namespace cg::util::msvcswitch
         "interface",
         "internalPartition"};
 
-    /**
-     * @brief 当 token 可能是分写值或位置输入时，判断它是否为 cl 开关。
-     *
-     * POSIX 构建目录可能尚未生成。多段绝对路径按拼写识别，先排除
-     * /Fp/tmp/a.pch、/Irelative/inc、/DROOT=/tmp、/reference:... 等
-     * 连写开关。仅 /usr 这样的单段名称需要查文件系统消除歧义。
-     */
+    /// cl 的普通带值选项按规范大小写匹配。模块选项仍使用上面的专用清单。
+    enum class Kind
+    {
+        Unknown,
+        Include,
+        ExternalInclude,
+        ForceInclude,
+        Define,
+        Undefine,
+        Keep,
+        Output,
+        PchFile,
+        CreatePch,
+        UsePch,
+        Dump,
+        Other
+    };
+
+    struct Option
+    {
+        std::string_view name;
+        Kind             kind = Kind::Unknown;
+        bool             joined = true; // 允许前缀后直接连写值
+
+        constexpr auto include() const -> bool
+        {
+            return kind == Kind::Include || kind == Kind::ExternalInclude
+                   || kind == Kind::ForceInclude;
+        }
+
+        constexpr auto output() const -> bool
+        {
+            return kind == Kind::Output || kind == Kind::PchFile;
+        }
+
+        constexpr auto pch_header() const -> bool
+        {
+            return kind == Kind::CreatePch || kind == Kind::UsePch;
+        }
+
+        constexpr auto pch() const -> bool
+        {
+            return pch_header() || kind == Kind::PchFile;
+        }
+
+        constexpr auto required() const -> bool
+        {
+            return include() || kind == Kind::Define || kind == Kind::Undefine
+                   || kind == Kind::Keep;
+        }
+    };
+
+    inline constexpr Option options[] = {
+        {"/I", Kind::Include},
+        {"/external:I", Kind::ExternalInclude},
+        {"/FI", Kind::ForceInclude},
+        {"/D", Kind::Define},
+        {"/U", Kind::Undefine},
+        {"/FU", Kind::Keep},
+        {"/AI", Kind::Keep},
+        {"/arch", Kind::Keep, false},
+        {"/source-charset", Kind::Keep, false},
+        {"/execution-charset", Kind::Keep, false},
+        {"/validate-charset", Kind::Keep, false},
+        {"/Fo", Kind::Output},
+        {"/Fd", Kind::Output},
+        {"/Fp", Kind::PchFile},
+        {"/Yc", Kind::CreatePch},
+        {"/Yu", Kind::UsePch},
+        {"/Fi", Kind::Dump},
+        {"/Fa", Kind::Dump},
+        {"/Fe", Kind::Dump},
+        {"/Fm", Kind::Dump},
+        {"/FR", Kind::Other},
+        {"/Tc", Kind::Other},
+        {"/Tp", Kind::Other}};
+
+    /// POSIX 上区分 /Fo/tmp/a.obj、/Foobj/a.obj 和 /Forms/x.h。首段
+    /// 只碰巧以输出前缀开头时，要求后缀或目录分隔符能证明是连写产物。
+    [[nodiscard]]
+    inline auto match(std::string_view token) -> Option
+    {
+        if (!token.starts_with('/'))
+        {
+            return {};
+        }
+        for (const auto& option : options)
+        {
+            if (token == option.name)
+            {
+                return option;
+            }
+            if (!option.joined || !token.starts_with(option.name))
+            {
+                continue;
+            }
+            if constexpr (!platform::is_windows)
+            {
+                const auto value = token.substr(option.name.size());
+                const auto slash = value.find('/');
+                if (slash != std::string_view::npos && slash != 0
+                    && value.substr(0, slash).find_first_of(":=\\\"")
+                           == std::string_view::npos)
+                {
+                    // 宏名没有路径分隔符。/Users/... 不是 /U，/DROOT=/tmp
+                    // 则在上面由等号识别。
+                    if (option.kind == Kind::Define
+                        || option.kind == Kind::Undefine)
+                    {
+                        return {};
+                    }
+                    if (option.output() && !value.ends_with('/')
+                        && !value.ends_with(".obj") && !value.ends_with(".o")
+                        && !value.ends_with(".pch") && !value.ends_with(".pdb"))
+                    {
+                        return {};
+                    }
+                }
+            }
+            return option;
+        }
+        return {};
+    }
+
+    /// 只有 /usr 这样的单段 POSIX 路径需要询问文件系统。多段路径
+    /// 可能尚未生成，不能依赖目录是否已创建。
     [[nodiscard]]
     inline auto is_option(std::string_view token) -> bool
     {
@@ -56,7 +176,7 @@ export namespace cg::util::msvcswitch
             return token.starts_with('-');
         }
         namespace fs = std::filesystem;
-        if constexpr (fs::path::preferred_separator == '/')
+        if constexpr (!platform::is_windows)
         {
             if (token == "/")
             {
@@ -64,19 +184,10 @@ export namespace cg::util::msvcswitch
             }
             const auto slash = token.find('/', 1);
             const auto head = token.substr(0, slash);
-            if (head.find_first_of(":=") != std::string_view::npos)
+            if (head.find_first_of(":=") != std::string_view::npos
+                || match(token).kind != Kind::Unknown)
             {
                 return true;
-            }
-            constexpr std::string_view joined[] = {
-                "/I",  "/FI", "/FU", "/AI", "/Fo", "/Fd", "/Fp", "/Fe",
-                "/Fi", "/Fa", "/Fm", "/FR", "/Yc", "/Yu", "/Tc", "/Tp"};
-            for (const auto prefix : joined)
-            {
-                if (head.starts_with(prefix))
-                {
-                    return true;
-                }
             }
             if (slash != std::string_view::npos)
             {
@@ -88,6 +199,32 @@ export namespace cg::util::msvcswitch
         else
         {
             return true;
+        }
+    }
+
+    /// 手写编译数据库可能漏值，重放时不能误吞下一开关。
+    [[nodiscard]]
+    inline auto cl_value_follows(
+        std::span<const std::string> argv,
+        std::size_t                  i) -> bool
+    {
+        return i + 1 < argv.size() && !is_option(argv[i + 1]);
+    }
+
+    /// Windows 采集的是实际 cl 调用。必填值按原命令成对保留，即便
+    /// 值以 '-' 或 '/' 起头，也不能将它重解释为独立选项。
+    [[nodiscard]]
+    inline auto required_value_follows(
+        std::span<const std::string> argv,
+        std::size_t                  i) -> bool
+    {
+        if constexpr (platform::is_windows)
+        {
+            return i + 1 < argv.size();
+        }
+        else
+        {
+            return cl_value_follows(argv, i);
         }
     }
 
