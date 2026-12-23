@@ -2144,12 +2144,7 @@ namespace
             {
                 weight[i] = static_cast<int>((n - i) % 5); // 权重交错，非下标序
             }
-            std::vector<std::size_t> take_order;
-            std::mutex               order_mx;
-            pool::PoolRun            spec;
-            spec.count = n;
-            spec.requested = 3;
-            spec.before = [&](std::size_t a, std::size_t b)
+            const auto before = [&](std::size_t a, std::size_t b)
             {
                 // 全序谓词：权重降序，平局按下标升序。
                 if (weight[a] != weight[b])
@@ -2158,24 +2153,38 @@ namespace
                 }
                 return a < b;
             };
-            spec.task = [&](std::size_t i, int)
+            // 工人领取作业后才调用 task。多个工人争抢另一把记录锁的
+            // 顺序并不等于领取顺序。单工人验证全序，多工人各验自己的
+            // 子序列。两种情况下都检查每项作业恰好被领取一次。
+            for (const int workers : {1, 3})
             {
-                const std::scoped_lock lock{order_mx};
-                take_order.push_back(i);
-            };
-            pool::run(std::move(spec));
-            bool ordered = take_order.size() == n;
-            for (std::size_t k = 1; ordered && k < n; ++k)
-            {
-                const std::size_t prev = take_order[k - 1];
-                const std::size_t cur = take_order[k];
-                ordered = weight[prev] > weight[cur]
-                          || (weight[prev] == weight[cur] && prev < cur);
+                std::vector<std::vector<std::size_t>> orders(
+                    static_cast<std::size_t>(workers));
+                pool::PoolRun spec;
+                spec.count = n;
+                spec.requested = workers;
+                spec.before = before;
+                spec.task = [&](std::size_t i, int wid)
+                { orders.at(static_cast<std::size_t>(wid - 1)).push_back(i); };
+                pool::run(std::move(spec));
+                std::array<int, n> seen{};
+                for (const auto& order : orders)
+                {
+                    cg::test::check(
+                        r,
+                        std::ranges::is_sorted(order, before),
+                        "the before predicate drives each worker's pickup order");
+                    for (const auto i : order)
+                    {
+                        ++seen.at(i);
+                    }
+                }
+                cg::test::check(
+                    r,
+                    std::ranges::count(seen, 1)
+                        == static_cast<std::ptrdiff_t>(n),
+                    "the sorted queue delivers every job exactly once");
             }
-            cg::test::check(
-                r,
-                ordered,
-                "the before predicate drives the pickup order");
         }
 
         // 异常纪律（契约=任务体不抛、池不捕获）：任务体把异常面收编为
