@@ -1,4 +1,7 @@
-# 在各测试进程中分别初始化注册表，模块本身只需编译一次。
+# 非 Windows 下，util、shellscan 和 regex 的用例只用到 cg_util，
+# 单独构建它们无需编译数据库、图分析和 CLI。共享测试模块也只链接
+# cg_util，避免经测试模块间接引入 cg_core。各进程仍各自初始化注册表。
+# Windows 保持 cg_core OBJECT 布局，由 ccg_add_test 为每个程序编译测试模块。
 if(NOT WIN32)
     add_library(cg_test_harness STATIC)
     ccg_module_target(cg_test_harness)

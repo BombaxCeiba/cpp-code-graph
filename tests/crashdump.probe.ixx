@@ -84,9 +84,8 @@ namespace
 
 }
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) module-unit 的
-// main 是刻意为之：与 app.main 同策略（工程每个源文件都是命名模块单元）
-export int main(int argc, char* const* argv)
+// 与 app.main 一致：入口写在模块单元内，但 main 属于全局模块。
+extern "C++" int main(int argc, char* const* argv)
 {
     if (argc < 2)
     {
