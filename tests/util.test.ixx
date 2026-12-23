@@ -1072,9 +1072,8 @@ namespace
             slow.out.empty() && slow.err.empty(),
             "the timeout path returns no half-read output");
 
-        // POSIX 上 fork 先成功、execv 后失败；exec 时关闭的哨兵
-        // 必须把它变成 started=false，而非幻影的
-        // "子进程跑过并以 127 退出"。Windows 上 CreateProcess 此处直接失败。
+        // 包括 POSIX 回退分支里 fork 成功、exec 失败的情况，启动失败都要
+        // 报 started=false，不能当作目标程序正常启动后以 127 退出。
         const platform::TimedExecResult missing = platform::capture_exec_timed(
             std::filesystem::path{"ccg-no-such-executable-for-tests"},
             {"arg"},
@@ -1100,9 +1099,8 @@ namespace
     }
 #endif
 
-    // 配置化子进程捕获原语 run_child 的行为测试。合一前的四份
-    // 骨架（驱动器讯问、vswhere 讯问、被包装 Rebuild、wrap 透传）全部
-    // 刻意差异参数化进了这一个原语；本套件按四种配置逐路钉行为——
+    // 普通参数表与 Windows 原始命令行的行为测试。覆盖驱动器讯问、
+    // vswhere 讯问、被包装 Rebuild 与 wrap 透传四种配置：
     // 捕获内容/派生失败/超时终止/环境块/透传，外加并发排水的死锁回归
     // （先灌 128 KiB stderr 再写唯一一行 stdout，顺序排水在此挂死）。
     void run_child_cases(R& r)
@@ -1118,11 +1116,11 @@ namespace
 
         // 捕获形态（vswhere 讯问配置）：两路捕获、空 stdin、无限等待。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline =
                 std::format(L"\"{}\" --ccg-test-sleep 5", exe.wstring());
             spec.stdin_mode = platform::ChildStdin::NullHandle;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.pipes_ok && run.started && !run.timed_out,
@@ -1141,11 +1139,11 @@ namespace
         // 派生失败路径：不存在的可执行必须报 started=false 且携带 OS
         // 错误码（wrap/被包装 Rebuild 的调用方把它编进各自的错误报告）。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.application =
                 std::wstring{L"ccg-no-such-run-child-target.exe"};
             spec.cmdline = L"\"ccg-no-such-run-child-target.exe\" --probe";
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.pipes_ok && !run.started && run.spawn_error != 0,
@@ -1157,9 +1155,10 @@ namespace
         // 到点终止，终止码是 TerminateProcess 的约定值 WAIT_TIMEOUT(258)。
         {
             platform::ChildRunSpec spec;
-            spec.cmdline =
-                std::format(L"\"{}\" --ccg-test-sleep 8000", exe.wstring());
-            spec.stdin_mode = platform::ChildStdin::EofPipe;
+            spec.argv = {
+                platform::fs_path_to_utf8(exe),
+                "--ccg-test-sleep",
+                "8000"};
             spec.kill_after = std::chrono::milliseconds{250};
             const auto begin = std::chrono::steady_clock::now();
             const platform::ChildRunResult run = platform::run_child(spec);
@@ -1186,8 +1185,7 @@ namespace
         // 挂到超时，两路各一条排水线程则完整收下两路。
         {
             platform::ChildRunSpec spec;
-            spec.cmdline =
-                std::format(L"\"{}\" --ccg-test-flood", exe.wstring());
+            spec.argv = {platform::fs_path_to_utf8(exe), "--ccg-test-flood"};
             const platform::ChildRunResult run = platform::run_child(spec);
             cg::test::check(
                 r,
@@ -1211,14 +1209,14 @@ namespace
             block += L"CCG_RUN_CHILD_PROBE=delivered-by-block";
             block.push_back(L'\0');
             block.push_back(L'\0'); // 双 NUL 结尾的 UNICODE 环境块
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline = std::format(
                 L"\"{}\" --ccg-test-echo-env CCG_RUN_CHILD_PROBE",
                 exe.wstring());
             spec.env_block = std::move(block);
             spec.stdin_mode = platform::ChildStdin::ParentHandle;
             spec.create_no_window = false;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.started && run.exit_code == 0
@@ -1229,12 +1227,12 @@ namespace
         // 透传形态（wrap 配置）：不建管道、不设 STARTF_USESTDHANDLES，
         // 退出码原样传播、两路输出零捕获。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline =
                 std::format(L"\"{}\" --ccg-test-sleep 5", exe.wstring());
             spec.inherit_parent_stdio = true;
             spec.create_no_window = false;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.started && run.exit_code == 7,
@@ -1269,21 +1267,26 @@ namespace
         const fs::path  marker = fs::path{"ccg-handle-isolation-marker.txt"};
         std::error_code ec;
         fs::remove(marker, ec);
-        const auto start = std::chrono::steady_clock::now();
         const auto ran = platform::capture_exec(
             exe,
             {"--ccg-test-spawn-sleeper", "1500", marker.generic_string()});
+        // 只量宿主交出结果到管道 EOF 的时间。Windows 首次加载测试程序及
+        // 其运行库可能已经超过 500 ms，不能把启动成本误算成管道泄漏。
+        const auto                     eof = std::chrono::steady_clock::now();
+        std::istringstream             reply{ran ? ran->out : std::string{}};
+        std::string                    status;
+        std::chrono::steady_clock::rep sent = 0;
+        const bool ready = (reply >> status >> sent) && status == "host-ok";
         const auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
+            eof.time_since_epoch() - std::chrono::steady_clock::duration{sent};
         cg::test::check(
             r,
-            ran.has_value() && ran->exit_code == 0
-                && ran->out.find("host-ok") != std::string::npos,
+            ran.has_value() && ran->exit_code == 0 && ready,
             "the host helper runs to completion");
         cg::test::check(
             r,
-            elapsed < std::chrono::milliseconds{500},
+            ready && elapsed >= std::chrono::milliseconds::zero()
+                && elapsed < std::chrono::milliseconds{500},
             "the host pipe reaches EOF well before the detached "
             "child finishes");
         cg::test::check(
@@ -2680,12 +2683,14 @@ extern "C++" int main(int argc, char* const* argv)
                 cg::util::platform::executable_path(),
                 {"--ccg-test-sleep", ms, marker},
                 std::chrono::milliseconds{50});
-        if (!spawned.started)
+        if (!spawned.started || !spawned.timed_out)
         {
-            std::println(std::cerr, "host-spawn-failed");
+            std::println(std::cerr, "host-detach-failed");
             return 1;
         }
-        std::println("host-ok");
+        std::println(
+            "host-ok {}",
+            std::chrono::steady_clock::now().time_since_epoch().count());
         return 0;
     }
     if (argc >= 2 && std::string_view{argv[1]} == "--ccg-test-flood")

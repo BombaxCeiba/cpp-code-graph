@@ -6,10 +6,8 @@ module;
 #include <windows.h>
 #else
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -69,22 +67,26 @@ export namespace cg::util::platform
      *        cwd 为空时继承当前目录，指定目录只影响子进程。默认继承环境，
      *        标准输入立即见 EOF，同时捕获两路输出。无 kill_after 时一直等待。
      *
-     * @internal
-     * Windows 的 vswhere 参数已经带引号，Rebuild 还要逐字追加额外选项。
-     * 这类调用保留 argv 为空，改用原始 cmdline 和可选的 application，
-     * 不再转义，默认使用 NullHandle。env_block 非空时须为双 NUL 结尾的
-     * CREATE_UNICODE_ENVIRONMENT 环境块。超时按 0 到 0x7FFFFFFF 毫秒处理。
+     * @internal 超时按 0 到 0x7FFFFFFF 毫秒处理。
      */
     struct ChildRunSpec
     {
         std::vector<std::string>                 argv;
         std::string                              cwd;
         std::optional<std::chrono::milliseconds> kill_after;
+    };
+
 #if defined(_WIN32)
+    /** @brief 预先转义的 Windows 命令行。vswhere、MSBuild 包装与透传使用
+     *         这个入口，参数不会再次转义。非空的环境块须以双 NUL 结尾。 */
+    struct WindowsChildCommand
+    {
         std::wstring                cmdline;
         std::optional<std::wstring> application;
+        std::wstring                cwd;
         std::wstring                env_block;
-        std::optional<ChildStdin>   stdin_mode;
+        DWORD                       wait_ms = INFINITE;
+        ChildStdin                  stdin_mode = ChildStdin::NullHandle;
         bool                        capture_stdout = true;
         bool                        capture_stderr = true;
         /// wrap 透传形态：不建管道、不设 STARTF_USESTDHANDLES，子进程按
@@ -93,8 +95,8 @@ export namespace cg::util::platform
         bool     create_no_window = true;
         DrainTap out_tap;
         DrainTap err_tap;
-#endif
     };
+#endif
 
     /**
      * @brief 捕获原语的运行结果。
@@ -102,7 +104,7 @@ export namespace cg::util::platform
      * @internal
      * pipes_ok=false 表示管道创建失败（此时 started 必为 false；被包装
      * Rebuild 的调用方据此抛"无法建管道"，与派生失败区分）。spawn_error
-     * 是派生失败时的 GetLastError 或 posix_spawnp 错误号。timed_out 仅在
+     * 是派生失败时的 GetLastError 或 POSIX 错误号。timed_out 仅在
      * kill_after 有值且到点时为真。
      */
     struct ChildRunResult
@@ -114,7 +116,7 @@ export namespace cg::util::platform
 #if defined(_WIN32)
         DWORD       spawn_error = 0;
 #else
-        int         spawn_error = 0; // posix_spawnp 返回的错误号
+        int spawn_error = 0;
 #endif
         std::string out;
         std::string err;
@@ -145,23 +147,27 @@ export namespace cg::util::platform
      * 随它的线程对象析构时汇合；异常照旧外抛，但不再带着没关闭的句柄。
      */
     [[nodiscard]]
-    inline auto run_child(const ChildRunSpec& spec) -> ChildRunResult
+    inline auto run_windows_command(WindowsChildCommand spec) -> ChildRunResult
     {
         ChildRunResult      result;
+        if (spec.cmdline.empty())
+        {
+            result.pipes_ok = true;
+            result.spawn_error = ERROR_INVALID_PARAMETER;
+            return result;
+        }
         SECURITY_ATTRIBUTES inheritable{
             sizeof(SECURITY_ATTRIBUTES),
             nullptr,
             TRUE};
         const bool use_std_handles = !spec.inherit_parent_stdio;
-        const auto stdin_mode = spec.stdin_mode.value_or(
-            spec.argv.empty() ? ChildStdin::NullHandle : ChildStdin::EofPipe);
         // 管道取到即交给拥有者：哪一条没建成都直接返回，已建成的各端随
         // 本作用域的析构关闭。
         detail::PipePair in;
         detail::PipePair out;
         detail::PipePair err;
         bool             pipes_ok = true;
-        if (use_std_handles && stdin_mode == ChildStdin::EofPipe)
+        if (use_std_handles && spec.stdin_mode == ChildStdin::EofPipe)
         {
             in = detail::make_pipe(inheritable);
             pipes_ok = in.valid();
@@ -200,7 +206,7 @@ export namespace cg::util::platform
         if (use_std_handles)
         {
             startup.dwFlags = STARTF_USESTDHANDLES;
-            switch (stdin_mode)
+            switch (spec.stdin_mode)
             {
             case ChildStdin::ParentHandle:
                 startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
@@ -229,46 +235,17 @@ export namespace cg::util::platform
         {
             flags |= CREATE_UNICODE_ENVIRONMENT;
         }
-        // CreateProcessW 需要可写的命令行。裸名必须让系统搜索 PATH，
-        // 指定 lpApplicationName 反而会把它当成当前目录里的相对路径。
-        std::wstring cmdline = spec.cmdline;
-        auto         application = spec.application;
-        if (!spec.argv.empty())
-        {
-            if (!cmdline.empty() || application || spec.argv.front().empty())
-            {
-                result.spawn_error = ERROR_INVALID_PARAMETER;
-                return result;
-            }
-            auto exe = widen_utf8(spec.argv.front());
-            cmdline = L"\"" + exe + L"\"";
-            if (exe.find_first_of(L"/\\") != std::wstring::npos)
-            {
-                application = std::move(exe);
-            }
-            for (std::size_t i = 1; i < spec.argv.size(); ++i)
-            {
-                cmdline += L' ';
-                cmdline += quote_for_command_line(widen_utf8(spec.argv[i]));
-            }
-        }
-        else if (cmdline.empty())
-        {
-            result.spawn_error = ERROR_INVALID_PARAMETER;
-            return result;
-        }
-        const std::wstring  cwd = widen_utf8(spec.cwd);
-        std::wstring        env_block = spec.env_block;
+        // 按值接收配置，直接把可写的命令行和环境块交给 CreateProcessW。
         PROCESS_INFORMATION process{};
         const BOOL          ok = CreateProcessW(
-            application ? application->c_str() : nullptr,
-            cmdline.data(),
+            spec.application ? spec.application->c_str() : nullptr,
+            spec.cmdline.data(),
             nullptr,
             nullptr,
             TRUE,
             flags,
-            env_block.empty() ? nullptr : env_block.data(),
-            cwd.empty() ? nullptr : cwd.c_str(),
+            spec.env_block.empty() ? nullptr : spec.env_block.data(),
+            spec.cwd.empty() ? nullptr : spec.cwd.c_str(),
             &startup,
             &process);
         const DWORD spawn_error = ok ? 0 : GetLastError();
@@ -335,24 +312,11 @@ export namespace cg::util::platform
                 std::cref(spec.err_tap));
         }
 
-        if (spec.kill_after.has_value())
+        if (WaitForSingleObject(child.get(), spec.wait_ms) == WAIT_TIMEOUT)
         {
-            const std::int64_t raw = spec.kill_after->count();
-            const DWORD        ceiling = static_cast<DWORD>(
-                raw <= 0 ? 0
-                         : std::min<std::int64_t>(
-                               raw,
-                               static_cast<std::int64_t>(0x7FFFFFFF)));
-            if (WaitForSingleObject(child.get(), ceiling) == WAIT_TIMEOUT)
-            {
-                result.timed_out = true;
-                TerminateProcess(child.get(), WAIT_TIMEOUT);
-                WaitForSingleObject(child.get(), 5'000);
-            }
-        }
-        else
-        {
-            WaitForSingleObject(child.get(), INFINITE);
+            result.timed_out = true;
+            TerminateProcess(child.get(), WAIT_TIMEOUT);
+            WaitForSingleObject(child.get(), 5'000);
         }
         if (out_reader.has_value())
         {
@@ -371,96 +335,6 @@ export namespace cg::util::platform
 #else
     namespace detail
     {
-        /// 写端不能泄漏到其他子进程，否则读端要等那些进程退出才看到 EOF。
-        [[nodiscard]]
-        inline auto child_pipe() noexcept -> PipePair
-        {
-            int raw[2];
-            if (::pipe2(raw, O_CLOEXEC) != 0)
-            {
-                return {};
-            }
-            return {handle::Owned::adopt(raw[0]), handle::Owned::adopt(raw[1])};
-        }
-
-        /// 工作目录只在子进程里切换。独立进程组让超时终止同时覆盖 clang -cc1。
-        inline auto spawn_driver(
-            pid_t&             pid,
-            char* const*       argv,
-            const std::string& cwd,
-            int                out,
-            int                err) noexcept -> int
-        {
-            posix_spawn_file_actions_t actions;
-            int rc = ::posix_spawn_file_actions_init(&actions);
-            if (rc != 0)
-            {
-                return rc;
-            }
-            posix_spawnattr_t attr;
-            rc = ::posix_spawnattr_init(&attr);
-            if (rc != 0)
-            {
-                ::posix_spawn_file_actions_destroy(&actions);
-                return rc;
-            }
-            rc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-            if (rc == 0)
-            {
-                rc = ::posix_spawnattr_setpgroup(&attr, 0);
-            }
-            if (rc == 0 && !cwd.empty())
-            {
-                rc = ::posix_spawn_file_actions_addchdir_np(
-                    &actions,
-                    cwd.c_str());
-            }
-            if (rc == 0)
-            {
-                rc = ::posix_spawn_file_actions_adddup2(
-                    &actions,
-                    out,
-                    STDOUT_FILENO);
-            }
-            if (rc == 0)
-            {
-                rc = ::posix_spawn_file_actions_adddup2(
-                    &actions,
-                    err,
-                    STDERR_FILENO);
-            }
-            if (rc == 0)
-            {
-                rc = ::posix_spawn_file_actions_addopen(
-                    &actions,
-                    STDIN_FILENO,
-                    "/dev/null",
-                    O_RDONLY,
-                    0);
-            }
-#if defined(__GLIBC_PREREQ)
-#if __GLIBC_PREREQ(2, 34)
-            if (rc == 0)
-            {
-                rc = ::posix_spawn_file_actions_addclosefrom_np(&actions, 3);
-            }
-#endif
-#endif
-            if (rc == 0)
-            {
-                rc = ::posix_spawnp(
-                    &pid,
-                    argv[0],
-                    &actions,
-                    &attr,
-                    argv,
-                    native_environment());
-            }
-            ::posix_spawnattr_destroy(&attr);
-            ::posix_spawn_file_actions_destroy(&actions);
-            return rc;
-        }
-
         /// 尚未回收时若超时、读取出错或字符串分配抛异常，终止进程组并回收直接子进程。
         struct RunningChild
         {
@@ -477,39 +351,69 @@ export namespace cg::util::platform
             }
         };
     } // namespace detail
+#endif
 
-    /// 每轮每路最多读一块，确保连续输出时仍能检查另一路和超时。
+    /// 普通调用只接收参数表。先校验程序名、归一化超时，再交给平台实现。
     [[nodiscard]]
     inline auto run_child(const ChildRunSpec& spec) -> ChildRunResult
     {
         using namespace std::chrono;
+        if (spec.argv.empty() || spec.argv.front().empty())
+        {
+            ChildRunResult result;
+            result.pipes_ok = true;
+#if defined(_WIN32)
+            result.spawn_error = ERROR_INVALID_PARAMETER;
+#else
+            result.spawn_error = EINVAL;
+#endif
+            return result;
+        }
+        const auto& exe = spec.argv.front();
+        const auto  args = std::span<const std::string>{spec.argv}.subspan(1);
+        const auto  timeout = spec.kill_after.transform(
+            [](milliseconds ms)
+            {
+                return std::clamp(
+                    ms,
+                    milliseconds::zero(),
+                    milliseconds{0x7fffffff});
+            });
+#if defined(_WIN32)
+        WindowsChildCommand command;
+        auto                wide_exe = widen_utf8(exe);
+        command.cmdline = windows_command_line(wide_exe, args);
+        // 裸名交给 CreateProcessW 的 PATH 搜索。显式传 application 时
+        // Windows 会按相对当前目录的路径解释裸名。
+        if (wide_exe.find_first_of(L"/\\") != std::wstring::npos)
+        {
+            command.application = std::move(wide_exe);
+        }
+        command.cwd = widen_utf8(spec.cwd);
+        command.stdin_mode = ChildStdin::EofPipe;
+        if (timeout)
+        {
+            command.wait_ms = static_cast<DWORD>(timeout->count());
+        }
+        return run_windows_command(std::move(command));
+#else
         ChildRunResult   result;
-        detail::PipePair out = detail::child_pipe();
-        detail::PipePair err = detail::child_pipe();
+        detail::PipePair out = detail::make_pipe();
+        detail::PipePair err = detail::make_pipe();
         if (!out.valid() || !err.valid())
         {
             return result;
         }
         result.pipes_ok = true;
-        if (spec.argv.empty() || spec.argv.front().empty())
-        {
-            result.spawn_error = EINVAL;
-            return result;
-        }
-        std::vector<char*> argv;
-        argv.reserve(spec.argv.size() + 1);
-        for (const auto& arg : spec.argv)
-        {
-            argv.push_back(const_cast<char*>(arg.c_str()));
-        }
-        argv.push_back(nullptr);
         pid_t pid = -1;
-        result.spawn_error = detail::spawn_driver(
+        result.spawn_error = detail::spawn_posix(
             pid,
-            argv.data(),
-            spec.cwd,
+            exe,
+            args,
+            detail::SpawnMode::Driver,
             out.write.get(),
-            err.write.get());
+            err.write.get(),
+            spec.cwd);
         if (result.spawn_error != 0)
         {
             return result;
@@ -518,13 +422,9 @@ export namespace cg::util::platform
         result.started = true;
         out.write.reset();
         err.write.reset();
-        const auto deadline = spec.kill_after
-                                  ? steady_clock::now()
-                                        + std::clamp(
-                                            *spec.kill_after,
-                                            milliseconds::zero(),
-                                            milliseconds{0x7fffffff})
-                                  : steady_clock::time_point::max();
+        const auto deadline = timeout ? steady_clock::now() + *timeout
+                                      : steady_clock::time_point::max();
+        // 每轮每路最多读一块，确保连续输出时仍能检查另一路和超时。
         pollfd     streams[] = {
             {out.read.get(), POLLIN, 0},
             {err.read.get(), POLLIN, 0}};
@@ -537,7 +437,7 @@ export namespace cg::util::platform
             {
                 int         status = 0;
                 const pid_t done =
-                    ::waitpid(pid, &status, spec.kill_after ? WNOHANG : 0);
+                    ::waitpid(pid, &status, timeout ? WNOHANG : 0);
                 if (done == pid || (done < 0 && errno == ECHILD))
                 {
                     child.pid = -1;
@@ -561,7 +461,7 @@ export namespace cg::util::platform
                 }
             }
             int wait_ms = -1;
-            if (spec.kill_after)
+            if (timeout)
             {
                 const auto remaining =
                     ceil<milliseconds>(deadline - steady_clock::now());
@@ -608,7 +508,7 @@ export namespace cg::util::platform
                 }
             }
         }
-    }
 #endif // defined(_WIN32)
+    }
 
 } // namespace cg::util::platform

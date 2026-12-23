@@ -26,12 +26,13 @@ import cg.util.handle;
 
 export namespace cg::util::platform
 {
-    inline constexpr std::string_view executable_suffix =
 #if defined(_WIN32)
-        ".exe";
+    inline constexpr bool is_windows = true;
 #else
-        "";
+    inline constexpr bool is_windows = false;
 #endif
+    inline constexpr std::string_view executable_suffix =
+        is_windows ? ".exe" : "";
 
     /// 为不带扩展名的工具名补齐平台后缀，保留末尾的 NUL。
     template<std::size_t N>

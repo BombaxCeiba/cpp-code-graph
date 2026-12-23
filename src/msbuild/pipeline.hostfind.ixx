@@ -45,7 +45,7 @@ export namespace cg::msbuild
          * 驱动器讯问风格）并继承环境；stderr 由原语并发排空后丢弃。
          *
          * @internal
-         * cg::util::platform::run_child 捕获原语的讯问配置层：两路捕获、无
+         * cg::util::platform::run_windows_command 的讯问配置层：两路捕获、无
          * stdin（子进程不需要）、无限等待、继承环境、CREATE_NO_WINDOW、
          * 裸名 PATH 搜索（application 不点名）。常规子进程都安静（vswhere
          * 查找、-getProperty 值、cl /? 横幅），但 --cl 允许任何可执行文件成为
@@ -60,15 +60,10 @@ export namespace cg::msbuild
             const std::wstring& exe,
             const std::wstring& args_text) -> RunResult
         {
-            cg::util::platform::ChildRunSpec spec;
-            spec.cmdline = std::format(
-                L"{} {}",
-                cg::util::platform::quote_for_command_line(exe),
-                args_text);
-            spec.stdin_mode = cg::util::platform::ChildStdin::NullHandle;
-            spec.create_no_window = true;
-            const cg::util::platform::ChildRunResult run =
-                cg::util::platform::run_child(spec);
+            cg::util::platform::WindowsChildCommand spec;
+            spec.cmdline =
+                cg::util::platform::windows_command_line(exe, {}, args_text);
+            auto run = cg::util::platform::run_windows_command(std::move(spec));
             RunResult result;
             result.started = run.started && run.pipes_ok;
             result.exit_code = run.exit_code;
@@ -718,8 +713,8 @@ export namespace cg::msbuild
         std::string cl;      // 绝对 cl.exe，失败时 ""
         std::string
             resolution; // override | project-property | vswhere-fallback | ""
-        std::string active_cfg; ///< 成员 ActiveCfg（"Debug|x64"），vcxproj ""
-        std::optional<bool> in_build; ///< Build.0 参与位；nullopt = 无此事实
+        std::string active_cfg{}; ///< 成员 ActiveCfg（"Debug|x64"），vcxproj ""
+        std::optional<bool> in_build = std::nullopt; ///< 无 Build.0 事实时为空
     };
 
 #if defined(_WIN32)

@@ -262,20 +262,6 @@ export namespace cg::msbuild
         // （capture_db_ensure）。
         detail::capture_db_ensure(detail::capture_db_of_log_path(p.log_path));
 
-        std::wstring cmdline = cg::util::platform::quote_for_command_line(
-            cg::util::platform::widen_utf8(p.msbuild));
-        for (const std::string& arg : build_extract_args(p))
-        {
-            cmdline += L' ';
-            cmdline += cg::util::platform::quote_for_command_line(
-                cg::util::platform::widen_utf8(arg));
-        }
-        if (!p.extra_args.empty())
-        {
-            cmdline += L' ';
-            cmdline += cg::util::platform::widen_utf8(p.extra_args); // 逐字拼接
-        }
-
         std::vector<std::pair<std::wstring, std::wstring>> overrides{
             {L"CCG_CLWRAP_LOG", cg::util::platform::widen_utf8(p.log_path)},
             {L"CCG_CLWRAP_REAL_CL", cg::util::platform::widen_utf8(p.real_cl)}};
@@ -321,8 +307,11 @@ export namespace cg::msbuild
         // 形态等价）；两路输出改管道；环境块经 CREATE_UNICODE_ENVIRONMENT
         // 定制（上面 build_child_env 的产物）；不设 CREATE_NO_WINDOW——构建
         // 子进程与本进程共享控制台是既有形态。
-        cg::util::platform::ChildRunSpec spec;
-        spec.cmdline = std::move(cmdline);
+        cg::util::platform::WindowsChildCommand spec;
+        spec.cmdline = cg::util::platform::windows_command_line(
+            cg::util::platform::widen_utf8(p.msbuild),
+            build_extract_args(p),
+            cg::util::platform::widen_utf8(p.extra_args));
         spec.env_block = std::move(env_block);
         spec.stdin_mode = cg::util::platform::ChildStdin::ParentHandle;
         spec.create_no_window = false;
@@ -334,8 +323,7 @@ export namespace cg::msbuild
             std::cerr,
             suppressed_err,
             suppress_exec_failures);
-        const cg::util::platform::ChildRunResult run =
-            cg::util::platform::run_child(spec);
+        auto run = cg::util::platform::run_windows_command(std::move(spec));
         if (!run.pipes_ok)
         {
             throw std::runtime_error(

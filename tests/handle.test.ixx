@@ -9,6 +9,7 @@ module;
 #include <windows.h>
 #include <tlhelp32.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -1343,6 +1344,14 @@ namespace
         const auto         exe = plat::executable_path();
         const auto         parent = std::filesystem::current_path();
         plat::ChildRunSpec spec;
+        const auto         no_args = plat::run_child(spec);
+        spec.argv = {"", "--wait"};
+        const auto empty_exe = plat::run_child(spec);
+        cg::test::check(
+            r,
+            !no_args.started && no_args.spawn_error != 0 && !empty_exe.started
+                && empty_exe.spawn_error == no_args.spawn_error,
+            "run_child rejects missing and empty program names consistently");
         spec.argv = {plat::fs_path_to_utf8(exe), "--streams", "中文 路径"};
         const auto dir = exe.parent_path();
         spec.cwd =
@@ -1366,6 +1375,12 @@ namespace
             r,
             timeout.started && timeout.timed_out && timeout.exit_code != 0,
             "run_child terminates a child at the deadline");
+        spec.kill_after = std::chrono::milliseconds{-1};
+        const auto expired = plat::run_child(spec);
+        cg::test::check(
+            r,
+            expired.started && expired.timed_out && expired.exit_code != 0,
+            "a negative time budget expires immediately");
     }
 #if defined(_WIN32)
     /** @brief 本测试程序的子进程角色参数：测量崩溃转储的资源开销。 */
@@ -1473,6 +1488,51 @@ namespace
             "each arming leaves exactly one resident dump thread");
     }
 
+#else
+    // F_DUPFD 不设置 FD_CLOEXEC。选择较高的编号，避免测试进程启动时
+    // 打开标准库等文件重用同一编号，误判成从父进程继承。
+    void platform_child_fd_isolation(R& r)
+    {
+        const hd::Owned source = hd::Owned::adopt_file(make_null_handle());
+        const hd::Owned probe =
+            hd::Owned::adopt(::fcntl(source.get(), F_DUPFD, 64));
+        const bool inheritable =
+            probe.valid() && ::fcntl(probe.get(), F_GETFD) == 0;
+        cg::test::check(
+            r,
+            inheritable,
+            "the parent owns an inheritable descriptor");
+        if (!inheritable)
+        {
+            return;
+        }
+        const auto                     exe = plat::executable_path();
+        const std::vector<std::string> args{
+            "--check-fd",
+            std::to_string(probe.get())};
+        const auto plain = plat::capture_exec(exe, args);
+        const auto timed =
+            plat::capture_exec_timed(exe, args, std::chrono::seconds{10});
+        plat::ChildRunSpec spec;
+        spec.argv = {plat::fs_path_to_utf8(exe), args[0], args[1]};
+        const auto child = plat::run_child(spec);
+        cg::test::check(
+            r,
+            plain && plain->exit_code == 0,
+            "capture_exec closes extra fds");
+        cg::test::check(
+            r,
+            timed.started && timed.exit_code == 0,
+            "capture_exec_timed closes extra fds");
+        cg::test::check(
+            r,
+            child.started && child.exit_code == 0,
+            "run_child closes extra fds");
+        cg::test::check(
+            r,
+            ::fcntl(probe.get(), F_GETFD) == 0,
+            "the parent descriptor and its flags are unchanged");
+    }
 #endif
 
     const cg::test::Registrar REG_OWNED_DEFAULT{
@@ -1551,6 +1611,10 @@ namespace
     const cg::test::Registrar REG_CRASHDUMP_INSTALL{
         "crashdump.install_counts",
         &crashdump_install_counts};
+#else
+    const cg::test::Registrar REG_CHILD_FD_ISOLATION{
+        "platform.child_fd_isolation",
+        &platform_child_fd_isolation};
 #endif
 
 } // namespace
@@ -1571,6 +1635,12 @@ extern "C++" int main(int argc, char* const* argv)
     {
         // 子进程角色：武装崩溃转储，把前后的资源计数打印回去。
         return crashdump_arm_probe(argv[2]);
+    }
+#else
+    if (argc == 3 && std::string_view{argv[1]} == "--check-fd")
+    {
+        const int fd = std::stoi(argv[2]);
+        return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF ? 0 : 1;
     }
 #endif
     if (argc >= 2 && std::string_view{argv[1]} == "--streams")

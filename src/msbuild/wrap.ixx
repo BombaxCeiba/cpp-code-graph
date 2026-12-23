@@ -725,19 +725,17 @@ export namespace cg::msbuild
             // 仍记原始值——解释器前缀只属于拉起形态，不属于记录契约。
             const std::string real_cl_lower =
                 cg::util::ascii_lower(real_cl_utf8);
-            std::wstring cmdline;
-            if (real_cl_lower.ends_with(".py"))
+            // 捕获已经完成，复用参数表，将包装器名换成实际编译器名。
+            if (expanded.empty())
             {
-                cmdline += L"python ";
+                expanded.emplace_back();
             }
-            cmdline += cg::util::platform::quote_for_command_line(
-                cg::util::platform::widen_utf8(real_cl_utf8));
-            for (std::size_t i = 1; i < expanded.size(); ++i)
-            {
-                cmdline += L' ';
-                cmdline += cg::util::platform::quote_for_command_line(
-                    cg::util::platform::widen_utf8(expanded[i]));
-            }
+            expanded.front() = std::move(real_cl_utf8);
+            const bool script = real_cl_lower.ends_with(".py");
+            auto       cmdline = cg::util::platform::windows_command_line(
+                script ? L"python"
+                       : cg::util::platform::widen_utf8(expanded.front()),
+                std::span<const std::string>{expanded}.subspan(script ? 0 : 1));
             if (cmdline.size() > 32766)
             {
                 CaptureRow row;
@@ -755,12 +753,12 @@ export namespace cg::msbuild
             // stdio（MSBuild 的重定向管道因此原样
             // 延伸到真实编译器）；无窗口/环境块定制——包装器与调用者共享控制台
             // 且继承完整环境是既有形态。
-            cg::util::platform::ChildRunSpec spec;
+            cg::util::platform::WindowsChildCommand spec;
             spec.cmdline = std::move(cmdline);
             spec.inherit_parent_stdio = true;
             spec.create_no_window = false;
             const cg::util::platform::ChildRunResult run =
-                cg::util::platform::run_child(spec);
+                cg::util::platform::run_windows_command(std::move(spec));
             if (!run.started)
             {
                 CaptureRow row;
