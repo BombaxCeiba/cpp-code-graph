@@ -59,13 +59,12 @@ export namespace cg::clang
         [[nodiscard]]
         inline auto driver_prefix_of(const std::string& driver) -> std::string
         {
-            namespace fs = std::filesystem;
-            fs::path dir = fs::path{cg::util::to_forward_slashes(driver)}.parent_path();
-            if (dir.filename() == "bin")
+            auto dir = tool_directory(cg::util::to_forward_slashes(driver));
+            if (dir.filename() == engine::driver_subdir)
             {
                 dir = dir.parent_path();
             }
-            return cg::util::norm_path(dir.lexically_normal().generic_string());
+            return engine::detail::normalized(dir);
         }
 
         [[nodiscard]]
@@ -179,7 +178,7 @@ export namespace cg::clang
             // cwd 由 CreateProcess 的 lpCurrentDirectory 逐子进程传递；调用方
             // 绝不能以 chdir 模拟（线程池共享进程 cwd）。
             return run_process(
-                to_wide(exe),
+                cg::util::platform::widen_utf8(exe),
                 wide,
                 cwd.empty() ? std::wstring{} : to_wide(cwd));
         }
@@ -239,10 +238,11 @@ export namespace cg::clang
                 {
                     continue;
                 }
-                const fs::path candidate = fs::path{entry} / name;
+                const fs::path candidate =
+                    cg::util::platform::fs_path_from_utf8(entry) / name;
                 if (fs::is_regular_file(candidate, ec))
                 {
-                    return candidate.lexically_normal().generic_string();
+                    return engine::detail::normalized(candidate);
                 }
             }
             return {};
@@ -775,21 +775,20 @@ export namespace cg::clang
             return *src;
         }
         std::string gxx;
-        if (const auto env = cg::util::cstd::get_env("CCG_GXX"))
+        if (const auto env = engine::path_environment("CCG_GXX"); !env.empty())
         {
-            gxx = cg::util::norm_path(*env);
+            gxx = cg::util::norm_path(env);
             std::error_code ec;
-            if (!fs::is_regular_file(fs::path{gxx}, ec))
+            if (!fs::is_regular_file(
+                    cg::util::platform::fs_path_from_utf8(gxx),
+                    ec))
             {
                 gxx.clear();
             }
         }
         if (gxx.empty())
         {
-            if (const auto env = cg::util::cstd::get_env("PATH"))
-            {
-                gxx = detail::gxx_on_path_from(*env);
-            }
+            gxx = detail::gxx_on_path_from(engine::path_environment("PATH"));
         }
         if (!gxx.empty())
         {

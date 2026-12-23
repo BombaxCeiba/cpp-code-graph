@@ -25,10 +25,9 @@ module;
  *
  * @internal
  * 解析优先级（既定设计）：数据库的 llvm-path 配置，其次 $CCG_LLVM_ROOT，
- * 最后默认发现——PATH 上的 clang 驱动器，其工具链根提供
- * lib/libclang.`<ext>`（bin/ 布局下 dll 也位于驱动器旁；两处都探测）。
- * 显式根可以是库文件本身，或直接持有它、持于 bin/ 下、持于 lib/ 下的
- * 前缀。解析不到东西的根是可行动的硬错误，绝不静默落到另一个引擎。
+ * 最后从 PATH 上的 clang 驱动器发现。显式根可以是库文件本身或安装前缀。
+ * 优先看前缀本身（PATH 发现时为驱动器旁），再按安装布局清单查找。
+ * 解析不到东西的根是可行动的硬错误，绝不静默落到另一个引擎。
  * 全局模块片段说明：Windows 用
  * LoadLibraryExW/GetProcAddress/GetModuleHandleW，POSIX 用 dlopen/dlsym。
  * 卸载调用（FreeLibrary/dlclose）只出现在 cg.util.handle 的删除器里。两分支都已
@@ -116,7 +115,7 @@ export namespace cg::clang::dylib
     };
 
     /**
-     * @brief 打开 path 处的共享库。
+     * @brief 按 UTF-8 路径打开共享库。
      *
      * @internal
      * Windows 用 LOAD_WITH_ALTERED_SEARCH_PATH：引擎自身的目录解析其依赖
@@ -128,9 +127,9 @@ export namespace cg::clang::dylib
     auto open(const std::string& path) -> Library
     {
 #if defined(_WIN32)
-        const std::wstring wide = std::filesystem::path{path}.wstring();
-        HMODULE            library = LoadLibraryExW(
-            wide.c_str(),
+        auto    native = cg::util::platform::fs_path_from_utf8(path);
+        HMODULE library = LoadLibraryExW(
+            native.make_preferred().c_str(),
             nullptr,
             LOAD_WITH_ALTERED_SEARCH_PATH);
         if (library == nullptr)
@@ -152,8 +151,8 @@ export namespace cg::clang::dylib
             std::string text = std::format("Windows error {}", err);
             if (n != 0 && message)
             {
-                std::string decoded =
-                    std::filesystem::path{message.get()}.string();
+                std::string decoded = cg::util::platform::narrow_utf8(
+                    std::wstring_view{message.get(), n});
                 while (!decoded.empty()
                        && (decoded.back() == '\r' || decoded.back() == '\n'
                            || decoded.back() == ' '))
@@ -193,12 +192,12 @@ export namespace cg::clang::dylib
         false;
 #endif
 
-    /** @brief 查询指定路径的库是否已映射，不保留额外引用。 */
+    /** @brief 按与 open 相同的 UTF-8 路径查询映射，不保留额外引用。 */
     [[nodiscard]]
-    auto is_mapped(const std::filesystem::path& path) -> bool
+    auto is_mapped(const std::string& path) -> bool
     {
 #if defined(_WIN32)
-        auto native = path;
+        auto native = cg::util::platform::fs_path_from_utf8(path);
         return GetModuleHandleW(native.make_preferred().c_str()) != nullptr;
 #elif defined(RTLD_NOLOAD)
         // 命中时 dlopen 增加一次引用，离开作用域时由 Library 归还。
@@ -262,6 +261,14 @@ export namespace cg::clang::engine
         detail::clang_name.data()
     };
 
+    // 库查找与从库反推驱动器共用这份清单。lib64 排在原有目录之后，
+    // 避免改变已能找到引擎的安装所选用的库。
+    inline constexpr std::string_view driver_subdir = "bin";
+    inline constexpr std::string_view installation_subdirs[] = {
+        driver_subdir,
+        "lib",
+        "lib64"};
+
     /**
      * @brief 项目中一切引擎失败消息共用的可行动解析提示。
      *
@@ -275,7 +282,8 @@ export namespace cg::clang::engine
                "`ccg config unset llvm-path` restores default resolution), "
                "then the CCG_LLVM_ROOT environment variable, then the clang "
                "toolchain found on PATH (the library is looked up beside the "
-               "clang++/clang driver and under its root's lib/). One database "
+               "clang++/clang driver, then in bin/, lib/ and lib64/ under its "
+               "installation prefix). One database "
                "is parsed by exactly one engine - a missing engine is never "
                "silently replaced by another.";
     }
@@ -286,34 +294,30 @@ export namespace cg::clang::engine
         [[nodiscard]]
         auto normalized(const std::filesystem::path& p) -> std::string
         {
-            return cg::util::norm_path(p.lexically_normal().generic_string());
+            return cg::util::norm_path(
+                cg::util::platform::fs_path_to_utf8(p.lexically_normal()));
         }
 
         /**
-         * @brief 取 root 下的引擎库：root 本身是文件时即它，否则依次探测
-         * root/`<library_file_name>`、root/bin/`<library_file_name>`、
-         * root/lib/`<library_file_name>`；都不存在时返回 ""。
+         * @brief 先探测指定目录，再按安装前缀下的子目录顺序查找。
+         * 显式配置优先看前缀根，PATH 发现优先看驱动器所在目录。
          */
         [[nodiscard]]
-        auto library_under(const std::string& root) -> std::string
+        auto library_near(
+            const std::filesystem::path& first,
+            const std::filesystem::path& prefix) -> std::string
         {
-            if (root.empty())
-            {
-                return {};
-            }
             namespace fs = std::filesystem;
             std::error_code ec;
-            const fs::path  base{root};
-            if (fs::is_regular_file(base, ec))
+            const fs::path  beside = first / library_file_name;
+            if (fs::is_regular_file(beside, ec))
             {
-                return normalized(base);
+                return normalized(beside);
             }
-            for (const std::string_view sub : {"", "bin", "lib"})
+            for (const auto sub : installation_subdirs)
             {
-                const fs::path candidate = sub.empty()
-                                               ? base / library_file_name
-                                               : base / sub / library_file_name;
-                if (fs::is_regular_file(candidate, ec))
+                const fs::path candidate = prefix / sub / library_file_name;
+                if (candidate != beside && fs::is_regular_file(candidate, ec))
                 {
                     return normalized(candidate);
                 }
@@ -338,8 +342,7 @@ export namespace cg::clang::engine
      * （"`<toolchain>`/bin/"、"`<toolchain>`/bin/."），须先折叠——
      * parent_path() 会保留空的末尾元素，未修剪的 "`<toolchain>`/bin/" 会把
      * 工具链根推导成 "`<toolchain>`/bin" 自身，随后的驱动器旁探测会找进
-     * bin/bin，漏掉合法的驱动器旁布局（与 library_under 的根处理不一致）。
-     * 找到驱动器后，库位于驱动器旁（"" 条目）或工具链根的 bin/、lib/ 下。
+     * bin/bin，漏掉合法的驱动器旁布局。
      */
     [[nodiscard]]
     auto resolve_library_from(
@@ -355,19 +358,20 @@ export namespace cg::clang::engine
             {
                 continue;
             }
-            const std::string hit = detail::library_under(root);
+            const auto base = cg::util::platform::fs_path_from_utf8(root);
+            if (fs::is_regular_file(base, ec))
+            {
+                return detail::normalized(base);
+            }
+            const std::string hit = detail::library_near(base, base);
             if (hit.empty())
             {
                 throw std::runtime_error(
                     std::format(
-                        "LLVM engine resolution failed for '{}': no {} at "
-                        "'{}', '{}', '{}/bin', or '{}/lib'. {}",
+                        "LLVM engine resolution failed for '{}': no {} in the "
+                        "specified directory or its installation subdirectories. {}",
                         root,
                         library_file_name,
-                        root,
-                        root,
-                        root,
-                        root,
                         resolution_hint()));
             }
             return hit;
@@ -381,7 +385,7 @@ export namespace cg::clang::engine
             {
                 continue;
             }
-            fs::path dir{entry};
+            fs::path dir = cg::util::platform::fs_path_from_utf8(entry);
             {
                 const fs::path folded = dir.lexically_normal();
                 if (!folded.empty())
@@ -405,25 +409,17 @@ export namespace cg::clang::engine
                 {
                     continue;
                 }
-                const fs::path root = dir.parent_path();
-                for (const std::string_view sub : {"", "bin", "lib"})
+                const auto hit = detail::library_near(dir, dir.parent_path());
+                if (!hit.empty())
                 {
-                    const fs::path candidate =
-                        sub.empty() ? dir / library_file_name
-                                    : root / sub / library_file_name;
-                    if (fs::is_regular_file(candidate, ec))
-                    {
-                        return detail::normalized(candidate);
-                    }
+                    return hit;
                 }
                 throw std::runtime_error(
                     std::format(
                         "the clang driver '{}' found on PATH provides no {} "
-                        "beside it or under '{}/bin' or '{}/lib'. {}",
-                        driver.string(),
+                        "beside it or under its installation prefix. {}",
+                        cg::util::platform::fs_path_to_utf8(driver),
                         library_file_name,
-                        root.string(),
-                        root.string(),
                         resolution_hint()));
             }
         }
@@ -434,21 +430,26 @@ export namespace cg::clang::engine
         throw std::runtime_error(message);
     }
 
+    /// C 运行库在 Windows 上按系统代码页返回路径。发现链统一接收 UTF-8。
+    [[nodiscard]]
+    auto path_environment(const char* name) -> std::string
+    {
+        if (const auto value = cg::util::cstd::get_env(name))
+        {
+            return cg::util::platform::narrow_utf8(
+                cg::util::platform::widen_native(*value));
+        }
+        return {};
+    }
+
     /** @brief 进程侧包装：实时读取 $CCG_LLVM_ROOT 与 $PATH。 */
     [[nodiscard]]
     auto resolve_library(const std::string& configured) -> std::string
     {
-        std::string env_root;
-        if (const auto env = cg::util::cstd::get_env("CCG_LLVM_ROOT"))
-        {
-            env_root = *env;
-        }
-        std::string path_env;
-        if (const auto env = cg::util::cstd::get_env("PATH"))
-        {
-            path_env = *env;
-        }
-        return resolve_library_from(configured, env_root, path_env);
+        return resolve_library_from(
+            configured,
+            path_environment("CCG_LLVM_ROOT"),
+            path_environment("PATH"));
     }
 
 } // namespace cg::clang::engine

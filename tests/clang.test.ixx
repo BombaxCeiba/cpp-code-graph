@@ -3664,7 +3664,8 @@ namespace
         cg::test::check(
             r,
             out.good(),
-            std::string{"fake engine entry created: "} + p.generic_string());
+            std::string{"fake engine entry created: "}
+                + cg::util::platform::fs_path_to_utf8(p));
     }
 
     /// 建出假驱动条目文件（含父目录）并断言创建成功。
@@ -3835,6 +3836,56 @@ namespace
             r,
             resolve_throws_with("", "", dir_d, "driver"),
             "driver without a library fails naming the driver");
+
+        // 先只有 lib64，再逐个补齐更优先的目录。PATH 发现从驱动旁开始，
+        // 不能因为前缀根也有库就改变选择。
+        namespace plat = cg::util::platform;
+        const fs::path prefix = proj.base / plat::fs_path_from_utf8("工具 链");
+        const std::string root =
+            cg::util::norm_path(plat::fs_path_to_utf8(prefix));
+        const std::string bin = root + "/bin";
+        const std::string lib64 = root + "/lib64/" + lib;
+        touch_fake_entry(r, prefix / "bin" / driver);
+        touch_fake_entry(r, prefix / "lib64" / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, root_b, path_c) == lib64
+                && cc::engine::resolve_library_from("", root, path_c) == lib64
+                && cc::engine::resolve_library_from("", "", bin + "/.")
+                       == lib64,
+            "configured, environment and PATH roots find the UTF-8 lib64 layout");
+        cg::test::check(
+            r,
+            driver_chain_of("", lib64, root_a, path_c) == bin + "/" + driver,
+            "a lib64 engine selects its bin driver before environment and PATH");
+        constexpr auto scanner = plat::executable_name("clang-scan-deps");
+        touch_fake_entry(r, prefix / "bin" / scanner.data());
+        const std::string driver_path = bin + "/" + driver;
+        cg::test::check(
+            r,
+            cc::detail::driver_prefix_of(driver_path) == root
+                && cc::detail::find_scan_deps(driver_path)
+                       == bin + "/" + scanner.data(),
+            "the UTF-8 driver path also locates its prefix and dependency scanner");
+        touch_fake_entry(r, prefix / "lib" / lib);
+        const std::string in_lib = root + "/lib/" + lib;
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == in_lib
+                && cc::engine::resolve_library_from("", "", bin) == in_lib,
+            "lib retains priority over lib64");
+        touch_fake_entry(r, prefix / "bin" / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == bin + "/" + lib,
+            "bin retains priority over both library directories");
+        touch_fake_entry(r, prefix / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == root + "/" + lib
+                && cc::engine::resolve_library_from("", "", bin)
+                       == bin + "/" + lib,
+            "explicit roots and PATH drivers each prefer their adjacent library");
     }
 
     void engine_load_identity(R& r)
@@ -3849,7 +3900,10 @@ namespace
         std::error_code   ec;
         cg::test::check(
             r,
-            !loaded.empty() && fs::is_regular_file(loaded, ec),
+            !loaded.empty()
+                && fs::is_regular_file(
+                    cg::util::platform::fs_path_from_utf8(loaded),
+                    ec),
             "loaded engine path is recorded and exists");
         const std::string version = cc::libclang_version();
         cg::test::check(
@@ -3891,7 +3945,7 @@ namespace
         bool refused = false;
         try
         {
-            cc::load_clang_library(other.generic_string());
+            cc::load_clang_library(cg::util::platform::fs_path_to_utf8(other));
         }
         catch (const std::runtime_error&)
         {
@@ -4016,6 +4070,7 @@ namespace
     void driver_cache_rekeys_on_engine_switch(R& r)
     {
         namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
 #if defined(_WIN32)
         // 启动清扫：%TEMP% 下历史轮残留的 ccg-rekey-* 目录在此
         // 尽力删除（remove_all、失败静默）。残留多数是 OS 装载器
@@ -4031,8 +4086,8 @@ namespace
             {
                 std::error_code kind_ec;
                 if (!entry.is_directory(kind_ec)
-                    || entry.path().filename().string().rfind("ccg-rekey-", 0)
-                           != 0)
+                    || !plat::fs_path_to_utf8(entry.path().filename())
+                            .starts_with("ccg-rekey-"))
                 {
                     continue;
                 }
@@ -4077,16 +4132,18 @@ namespace
                 cc::engine::discovery_driver_names[0]};
             const fs::path lib_copy =
                 proj.base / std::string{cc::engine::library_file_name};
+            const std::string copy_path = plat::fs_path_to_utf8(lib_copy);
+            const fs::path    original_file = plat::fs_path_from_utf8(original);
 #if defined(_WIN32)
             fs::copy_file(
-                fs::path{original},
+                original_file,
                 lib_copy,
                 fs::copy_options::overwrite_existing,
                 ec);
 #else
             // 这里只验证引擎路径改变后驱动缓存是否更新。符号链接让安装
             // 目录不同，仍可复用同一份 libclang，不要求两份引擎同时加载。
-            fs::create_symlink(fs::absolute(original), lib_copy, ec);
+            fs::create_symlink(fs::absolute(original_file), lib_copy, ec);
 #endif
             cg::test::check(r, !ec, "temporary engine path created");
             // 副本旁的驱动形状标记：选择只探测
@@ -4099,7 +4156,7 @@ namespace
             bool switched = true;
             try
             {
-                cc::load_clang_library(lib_copy.generic_string());
+                cc::load_clang_library(copy_path);
             }
             catch (const std::exception&)
             {
@@ -4112,7 +4169,7 @@ namespace
                     r,
                     cg::util::norm_path(d2)
                         == cg::util::norm_path(
-                            (proj.base / driver_name).generic_string()),
+                            plat::fs_path_to_utf8(proj.base / driver_name)),
                     "driver cache re-keys onto the switched engine");
 #if defined(_WIN32)
                 // 只记下引擎已持有的那次加载，切回成功后才能接管它。
@@ -4147,12 +4204,12 @@ namespace
                     cg::test::check(
                         r,
                         copy_owner.get() != nullptr
-                            && cc::dylib::is_mapped(lib_copy),
+                            && cc::dylib::is_mapped(copy_path),
                         "the copy engine module stays mapped before unload");
                 }
                 cg::test::check(
                     r,
-                    !cc::dylib::is_mapped(lib_copy),
+                    !cc::dylib::is_mapped(copy_path),
                     "the copy engine module is unloaded");
 #endif
             }
@@ -4195,7 +4252,7 @@ namespace
                 "has live entries after unload (delete-pending entries "
                 "and empty/delete-pending dirs are tolerated; waited {} "
                 "retries)",
-                temp_base.string(),
+                plat::fs_path_to_utf8(temp_base),
                 gone_retries));
         // 断言已判文件级干净，这里再尽力把空壳/挂起目录本身删
         // 掉：句柄此刻若已散尽，%TEMP% 当轮即全净；仍挂起则留给
@@ -4356,6 +4413,39 @@ namespace
             r,
             !cc::dylib::is_mapped(path),
             "a re-adopted library is unloaded with its owner");
+
+        // 即使构建目录全是 ASCII，也用非 ASCII 目录下的副本验证打开、
+        // 查询与卸载观察的是同一个路径，且查询不增加常驻引用。
+        namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
+        const cg::test::ScratchDir scratch{
+            fs::temp_directory_path()
+            / plat::fs_path_from_utf8(
+                "ccg-动态库 ü-" + std::to_string(plat::make_nonce()))};
+        const fs::path  source = plat::fs_path_from_utf8(path);
+        const fs::path  copy = scratch.base / source.filename();
+        std::error_code ec;
+        if (!fs::copy_file(source, copy, ec))
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format("copy to UTF-8 directory failed: {}", ec.value()));
+            return;
+        }
+        const std::string copy_path = plat::fs_path_to_utf8(copy);
+        {
+            const auto library = cc::dylib::open(copy_path);
+            cg::test::check(
+                r,
+                cc::dylib::is_mapped(copy_path)
+                    && cc::dylib::symbol(library, "ccg_dylib_probe") != nullptr,
+                "open and mapping query agree on the UTF-8 library path");
+        }
+        cg::test::check(
+            r,
+            !cc::dylib::is_mapped(copy_path),
+            "querying the UTF-8 path did not keep the library mapped");
     }
 
     // PCH 加载器规范化：`-Xclang` 原子对、`-include-pch` /
@@ -4375,15 +4465,41 @@ namespace
             cc::detail::cl_value_follows(outputs, 0)
                 && cc::detail::cl_value_follows(outputs, 2),
             "absolute cl values do not depend on generated directories");
-        for (const auto* option : {"/I/usr/include", "/Irelative/inc", "/FI/tmp/pch.h",
-                                   "/Fp/tmp/out.pch", "/DROOT=/tmp", "/reference:m=/tmp/m.ifc",
-                                   "/c", "-X"})
+        for (const auto* option :
+             {"/I/usr/include",
+              "/Irelative/inc",
+              "/FI/tmp/pch.h",
+              "/Fp/tmp/out.pch",
+              "/DROOT=/tmp",
+              "/reference:m=/tmp/m.ifc",
+              "/U",
+              "/UOLD_MACRO",
+              "/Foobj/app.obj",
+              "/c",
+              "-X"})
         {
             const std::vector<std::string> adjacent{"/Yu", option};
             cg::test::check(
                 r,
                 !cc::detail::cl_value_follows(adjacent, 0),
                 std::format("bare /Yu does not consume {}", option));
+        }
+        if constexpr (!cg::util::platform::is_windows)
+        {
+            const std::vector<std::string> paths{
+                "/FI",
+                "/Forms/x.h",
+                "/I",
+                "/Users/include",
+                "/Yu",
+                "/Forms/main.cpp"};
+            cg::test::check(
+                r,
+                cc::detail::cl_value_follows(paths, 0)
+                    && cc::detail::cl_value_follows(paths, 2)
+                    && cc::detail::cl_value_follows(paths, 4)
+                    && !cc::detail::cl_header_value_follows(paths, 4),
+                "POSIX directory names starting with /Fo and /U are not switches");
         }
         proj.put(
             proj.base / "main.cpp",

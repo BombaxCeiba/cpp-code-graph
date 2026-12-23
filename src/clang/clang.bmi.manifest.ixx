@@ -9,7 +9,7 @@ export module cg.clang.bmi.manifest;
 
 import std;
 import cg.util;
-import cg.util.cstd;
+import cg.clang.driver;
 import cg.clang.loader;
 import cg.clang.compile_db;
 import cg.clang.bmi.model;
@@ -203,14 +203,15 @@ export namespace cg::clang
             constexpr auto tool = cg::util::platform::executable_name("clang-scan-deps");
             const auto* name = tool.data();
             std::error_code ec;
-            const fs::path beside = fs::path{driver}.parent_path() / name;
+            namespace plat = cg::util::platform;
+            const fs::path beside = tool_directory(driver) / name;
             if (fs::is_regular_file(beside, ec))
             {
-                return beside.lexically_normal().generic_string();
+                return engine::detail::normalized(beside);
             }
-            if (const auto env = cg::util::cstd::get_env("PATH"))
+            if (const auto env = engine::path_environment("PATH"); !env.empty())
             {
-                std::stringstream env_stream{*env};
+                std::stringstream env_stream{env};
                 std::string       entry;
                 while (std::getline(env_stream, entry, engine::path_list_separator))
                 {
@@ -218,10 +219,11 @@ export namespace cg::clang
                     {
                         continue;
                     }
-                    const fs::path candidate = fs::path{entry} / name;
+                    const fs::path candidate =
+                        plat::fs_path_from_utf8(entry) / name;
                     if (fs::is_regular_file(candidate, ec))
                     {
-                        return candidate.lexically_normal().generic_string();
+                        return engine::detail::normalized(candidate);
                     }
                 }
             }
