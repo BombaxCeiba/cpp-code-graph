@@ -11,6 +11,7 @@ module;
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 // 只为两条查询接口（枚举连接上的语句，证明没有遗留；生成一段库分配的
@@ -1533,6 +1534,160 @@ namespace
             ::fcntl(probe.get(), F_GETFD) == 0,
             "the parent descriptor and its flags are unchanged");
     }
+
+    /** @brief 在临时目录里写一个可执行文件。 */
+    void write_executable(
+        const std::filesystem::path& path,
+        std::string_view             text)
+    {
+        std::ofstream out{path, std::ios::binary};
+        out << text;
+        out.close();
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+    }
+
+    /** @brief 没有 #! 的可执行文本不经 /bin/sh：只捕获执行和带超时的
+     *          执行都报启动失败，带 #! 的和二进制照常运行。 */
+    void platform_exec_shebangless_script(R& r)
+    {
+        namespace fs = std::filesystem;
+        const cg::test::ScratchDir scratch{
+            fs::temp_directory_path()
+            / ("ccg-handle-shebang-" + std::to_string(plat::make_nonce()))};
+        const fs::path plain = scratch.base / "plain";
+        const fs::path shebang = scratch.base / "shebang";
+        const fs::path empty = scratch.base / "empty";
+        write_executable(plain, "echo ran-without-shebang\n");
+        write_executable(shebang, "#!/bin/sh\nexit 7\n");
+        write_executable(empty, "");
+        const auto as_plain = plat::capture_exec(plain, {});
+        const auto as_shebang = plat::capture_exec(shebang, {});
+        const auto as_empty = plat::capture_exec(empty, {});
+        cg::test::check(
+            r,
+            !as_plain.has_value(),
+            "a shebang-less script is not started by capture_exec");
+        cg::test::check(
+            r,
+            as_shebang && as_shebang->exit_code == 7,
+            "a script with a shebang runs and reports its exit code");
+        cg::test::check(
+            r,
+            !as_empty.has_value(),
+            "an empty executable file is not started");
+        const auto timed_plain =
+            plat::capture_exec_timed(plain, {}, std::chrono::seconds{5});
+        const auto timed_shebang =
+            plat::capture_exec_timed(shebang, {}, std::chrono::seconds{5});
+        cg::test::check(
+            r,
+            !timed_plain.started && !timed_plain.timed_out,
+            "a shebang-less script is not started by capture_exec_timed");
+        cg::test::check(
+            r,
+            timed_shebang.started && timed_shebang.exit_code == 7,
+            "capture_exec_timed runs a script with a shebang");
+        plat::ChildRunSpec spec;
+        spec.argv = {plain.string()};
+        const auto driver = plat::run_child(spec);
+        cg::test::check(
+            r,
+            !driver.started && driver.spawn_error == ENOEXEC,
+            "the driver reports ENOEXEC without trying a shell");
+    }
+
+    /** @brief 驱动器按裸名搜索 PATH：空段按工作目录算，首、中、尾的空
+     *          段都一样，和 posix_spawnp 的语义一致。 */
+    void platform_exec_path_empty_entry(R& r)
+    {
+        namespace fs = std::filesystem;
+        const cg::test::EnvScope   path_env{"PATH"};
+        const cg::test::ScratchDir scratch{
+            fs::temp_directory_path()
+            / ("ccg-handle-path-" + std::to_string(plat::make_nonce()))};
+        // 探针放在工作目录里：PATH 的空段指的就是它。
+        const fs::path copy = scratch.base / "ccg-path-probe";
+        fs::create_symlink(plat::executable_path(), copy);
+        plat::ChildRunSpec spec;
+        spec.argv = {"ccg-path-probe", std::string{ECHO_ARGS}};
+        spec.cwd = plat::fs_path_to_utf8(scratch.base);
+        struct Case
+        {
+            std::string_view path;
+            bool             found;
+        };
+        const Case cases[]{
+            {":/nonexistent-ccg-dir", true}, // 首段为空
+            // 中段为空
+            {"/nonexistent-ccg-dir::/nonexistent-ccg-dir", true},
+            {"/nonexistent-ccg-dir:", true}, // 尾段为空
+            {"/nonexistent-ccg-dir", false},
+        };
+        int matched = 0;
+        for (const auto& item : cases)
+        {
+            path_env.set(item.path);
+            const plat::ChildRunResult child = plat::run_child(spec);
+            const bool                 ok =
+                child.started == item.found
+                && (!item.found
+                    || (child.exit_code == 0
+                        && child.out.find(ECHO_ARGS) != std::string::npos))
+                && (item.found || child.spawn_error != 0);
+            matched += tally(ok);
+        }
+        cg::test::check(
+            r,
+            matched == 4,
+            "PATH empty entries mean the working directory");
+    }
+
+    /** @brief 带超时的执行到点后不阻塞，子进程继续跑到自然结束，退出
+     *          后被回收（kill(pid, 0) 报 ESRCH，而不是留在僵尸状态）。 */
+    void platform_exec_timed_reaps(R& r)
+    {
+        namespace fs = std::filesystem;
+        using Clock = std::chrono::steady_clock;
+        const cg::test::ScratchDir scratch{
+            fs::temp_directory_path()
+            / ("ccg-reap-" + std::to_string(plat::make_nonce()))};
+        const auto                  release = scratch.base / "release";
+        const auto                  finished = scratch.base / "finished";
+        const plat::TimedExecResult slow = plat::capture_exec_timed(
+            plat::executable_path(),
+            {"--wait-for-release", release.string(), finished.string()},
+            std::chrono::milliseconds{50});
+        cg::test::check(
+            r,
+            slow.started && slow.timed_out && slow.child_pid > 0,
+            "the timed child is reported as still running");
+        if (!slow.started || !slow.timed_out || slow.child_pid <= 0)
+        {
+            return;
+        }
+        // 只在 API 返回后允许子进程退出，避免用进程启动耗时推断时序。
+        scratch.put(release, "go");
+        const auto pid = static_cast<pid_t>(slow.child_pid);
+        bool       reaped = false;
+        const auto deadline = Clock::now() + std::chrono::seconds{10};
+        while (Clock::now() < deadline)
+        {
+            if (::kill(pid, 0) < 0 && errno == ESRCH)
+            {
+                reaped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        cg::test::check(
+            r,
+            reaped,
+            "the timed-out child is reaped after it exits");
+        cg::test::check(
+            r,
+            fs::exists(finished),
+            "the timed-out child ran to its natural end");
+    }
 #endif
 
     const cg::test::Registrar REG_OWNED_DEFAULT{
@@ -1615,6 +1770,15 @@ namespace
     const cg::test::Registrar REG_CHILD_FD_ISOLATION{
         "platform.child_fd_isolation",
         &platform_child_fd_isolation};
+    const cg::test::Registrar REG_EXEC_SHEBANGLESS{
+        "platform.exec_shebangless_script",
+        &platform_exec_shebangless_script};
+    const cg::test::Registrar REG_EXEC_PATH_EMPTY{
+        "platform.exec_path_empty_entry",
+        &platform_exec_path_empty_entry};
+    const cg::test::Registrar REG_EXEC_TIMED_REAPS{
+        "platform.exec_timed_reaps",
+        &platform_exec_timed_reaps};
 #endif
 
 } // namespace
@@ -1641,6 +1805,21 @@ extern "C++" int main(int argc, char* const* argv)
     {
         const int fd = std::stoi(argv[2]);
         return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF ? 0 : 1;
+    }
+    if (argc == 4 && std::string_view{argv[1]} == "--wait-for-release")
+    {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (std::filesystem::exists(argv[2]))
+            {
+                std::ofstream marker{argv[3]};
+                return (marker << "done") ? 0 : 1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        return 1;
     }
 #endif
     if (argc >= 2 && std::string_view{argv[1]} == "--streams")

@@ -327,8 +327,10 @@ export namespace cg::util::platform
             err_reader->join();
         }
         DWORD code = 0;
-        GetExitCodeProcess(child.get(), &code);
-        result.exit_code = static_cast<int>(code);
+        if (GetExitCodeProcess(child.get(), &code))
+        {
+            result.exit_code = static_cast<int>(code);
+        } // 查询失败时保留 -1，不能把未知状态报告成成功。
         return result;
     }
 

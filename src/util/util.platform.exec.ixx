@@ -13,10 +13,13 @@ module;
 #include <cerrno>
 #include <csignal>
 #if defined(__linux__)
+#include <dirent.h>
 #include <sys/syscall.h>
 #endif
 #if defined(__GLIBC_PREREQ) && defined(POSIX_SPAWN_SETSID)
-#if __GLIBC_PREREQ(2, 34)
+// 定义 CCG_EXEC_NO_POSIX_SPAWN 可以在新的 glibc 上走 fork 那条路，
+// 供测试两条路的差异。
+#if __GLIBC_PREREQ(2, 34) && !defined(CCG_EXEC_NO_POSIX_SPAWN)
 #define CCG_POSIX_SPAWN_CLOSEFROM
 #endif
 #endif
@@ -178,7 +181,8 @@ export namespace cg::util::platform
 
 #if !defined(CCG_POSIX_SPAWN_CLOSEFROM)
         /// 没有 spawn closefrom 的系统必须在 fork 后关闭多余描述符。
-        /// 上限在父进程读取，不把高于 65535 的合法描述符漏给子进程。
+        /// 上限取硬上限：软上限调低之前打开的描述符照常有效，按软上限
+        /// 截断会把它们漏给子进程。
         [[nodiscard]]
         inline auto descriptor_limit() noexcept -> int
         {
@@ -196,8 +200,70 @@ export namespace cg::util::platform
                        : -1;
         }
 
+#if defined(__linux__) && defined(SYS_getdents64)
+        /// 按 /proc/self/fd 关掉真实打开着的描述符。fork 后不能 opendir
+        /// （分配内存、加锁），这里只用 open 和 getdents64 两个系统调用，
+        /// 目录描述符交给拥有型对象关。读不了 /proc 或读到一半出错返回
+        /// false，由调用方退回逐个关闭。
+        inline auto close_listed_fds(int report) noexcept -> bool
+        {
+            handle::Owned dir = handle::Owned::adopt(
+                ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (!dir.valid())
+            {
+                return false;
+            }
+            alignas(::dirent64) char buffer[4096];
+            for (;;)
+            {
+                const auto got = ::syscall(
+                    SYS_getdents64,
+                    dir.get(),
+                    buffer,
+                    sizeof(buffer));
+                if (got == 0)
+                {
+                    return true;
+                }
+                if (got < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                for (long offset = 0; offset < got;)
+                {
+                    const auto* entry =
+                        reinterpret_cast<const ::dirent64*>(buffer + offset);
+                    if (entry->d_reclen == 0 || offset + entry->d_reclen > got)
+                    {
+                        return false; // 条目被截断，不该发生
+                    }
+                    offset += entry->d_reclen;
+                    int fd = 0;
+                    for (const char* digit = entry->d_name; *digit; ++digit)
+                    {
+                        if (*digit < '0' || *digit > '9')
+                        {
+                            fd = -1; // "." 和 ".."
+                            break;
+                        }
+                        fd = fd * 10 + (*digit - '0');
+                    }
+                    if (fd > STDERR_FILENO && fd != report && fd != dir.get())
+                    {
+                        handle::Owned::adopt(fd).reset();
+                    }
+                }
+            }
+        }
+#endif
+
         /// 只保留 0/1/2 和带 FD_CLOEXEC 的错误管道写端。fork 后不能使用
-        /// 会分配内存或加锁的 opendir/readdir，旧内核逐个关闭描述符。
+        /// 会分配内存或加锁的 opendir/readdir。有 close_range 用它，其次
+        /// 按 /proc/self/fd 关，都没有才按上限逐个关。
         inline void close_inherited_fds(int report, int limit) noexcept
         {
 #if defined(__linux__) && defined(SYS_close_range)
@@ -214,6 +280,12 @@ export namespace cg::util::platform
                        ~0u,
                        0u)
                        == 0)
+            {
+                return;
+            }
+#endif
+#if defined(__linux__) && defined(SYS_getdents64)
+            if (close_listed_fds(report))
             {
                 return;
             }
@@ -238,20 +310,18 @@ export namespace cg::util::platform
             {
                 return {exe};
             }
+            // PATH 里的空段按当前目录算，和 posix_spawnp 一致。
             const auto path = cstd::get_env("PATH").value_or("/bin:/usr/bin");
             std::vector<std::string> paths;
-            std::size_t              begin = 0;
-            for (;;)
-            {
-                const auto end = path.find(':', begin);
-                auto       dir = path.substr(begin, end - begin);
-                paths.push_back(dir.empty() ? exe : dir + '/' + exe);
-                if (end == std::string::npos)
+            for_each_path_entry(
+                path,
+                [&](std::string_view dir)
                 {
-                    return paths;
-                }
-                begin = end + 1;
-            }
+                    paths.push_back(
+                        dir.empty() ? exe : std::string{dir} + '/' + exe);
+                    return false;
+                });
+            return paths;
         }
 
         [[noreturn]]
@@ -262,6 +332,7 @@ export namespace cg::util::platform
             }
             ::_exit(127);
         }
+
 #endif
 
         /** @brief 三种派生共用参数、重定向和描述符继承规则。
@@ -348,6 +419,8 @@ export namespace cg::util::platform
                     &actions,
                     STDERR_FILENO + 1);
             }
+            // 此分支只在支持 closefrom 的新 glibc 上使用。无 #! 的文本
+            // 直接返回 ENOEXEC，与回退的 execve 一致，不经 shell 重试。
             if (rc == 0)
             {
                 const auto spawn = driver ? ::posix_spawnp : ::posix_spawn;
@@ -950,6 +1023,29 @@ export namespace cg::util::platform
             return out;
         }
 
+        inline void reap_when_done(pid_t pid) noexcept
+        {
+            try
+            {
+                std::jthread waiter{
+                    [pid]
+                    {
+                        while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR)
+                        {
+                        }
+                    }};
+                waiter.detach();
+            }
+            catch (...)
+            {
+                // 资源耗尽无法启动线程时也不能阻塞或终止子进程。
+                // 若子进程已退出，尽可能在返回前回收。
+                while (::waitpid(pid, nullptr, WNOHANG) < 0 && errno == EINTR)
+                {
+                }
+            }
+        }
+
         /// capture_exec_timed 的 POSIX 分支：会话脱离与 fd 收窄的机制
         /// 说明随 capture_exec_timed 的文档块。
         [[nodiscard]]
@@ -999,7 +1095,9 @@ export namespace cg::util::platform
                 }
                 if (waited < 0 && errno != EINTR)
                 {
-                    break; // 无法再观察（ECHILD 等）：按已分离处理
+                    // ECHILD 等情况下已不能等待，不能再按旧 PID 启动回收线程。
+                    result.timed_out = true;
+                    return result;
                 }
                 if (std::chrono::steady_clock::now() - start >= timeout)
                 {
@@ -1018,7 +1116,10 @@ export namespace cg::util::platform
             }
             else
             {
-                result.timed_out = true; // 不 kill、不 wait：让它跑完
+                // 只等待这个 PID。不能装全局 SIGCHLD 处理器，也不能
+                // 用 waitpid(-1) 抢走其他调用方要读取的退出状态。
+                result.timed_out = true;
+                reap_when_done(pid);
             }
             return result;
         }
@@ -1055,7 +1156,8 @@ export namespace cg::util::platform
      * 存活的前提；job 不允许 breakaway 时回退到 CREATE_NO_WINDOW。
      * POSIX 分支：子进程在 exec 前 setsid()，脱离父进程的会话与控制
      * 终端，并关闭 3 号以上全部 fd（宿主的管道写端不得被后台子进程持
-     * 有）；父进程用 waitpid(WNOHANG) 轮询，不 kill、超时后不再 wait。
+     * 有）；父进程用 waitpid(WNOHANG) 轮询，不 kill。到点放弃等待后，一个只等
+     * 这个 pid 的线程负责回收，子进程退出后不留僵尸。
      */
     [[nodiscard]]
     inline auto capture_exec_timed(
