@@ -328,25 +328,8 @@ export namespace cg::msbuild
             return best;
         }
 
-        /**
-         * @brief UTF-8 路径拼写转 std::filesystem::path。
-         *
-         * @internal Windows 上 fs::path(std::string) 会把 UTF-8 经 ANSI 代码页
-         * 重解释（非 ASCII 路径已知的乱码类），宽字符往返才是精确的；非
-         * Windows 的窄路径即原生拼写。本模块写侧（open_capture_db 的父目录
-         * 兜底）与读侧（cg.msbuild.pipeline 的注册表/产物落盘）共用本单点，
-         * 转换纪律只此一处。
-         */
-        [[nodiscard]]
-        inline auto fs_path_from_utf8(const std::string& path)
-            -> std::filesystem::path
-        {
-#if defined(_WIN32)
-            return std::filesystem::path{cg::util::platform::widen_utf8(path)};
-#else
-            return std::filesystem::path{path};
-#endif
-        }
+        // 保留 pipeline 各模块使用的名字，路径编码由平台层统一处理。
+        using cg::util::platform::fs_path_from_utf8;
 
 #if defined(_WIN32)
 
@@ -374,6 +357,7 @@ export namespace cg::msbuild
             value.resize(got);
             return value;
         }
+#endif // defined(_WIN32)
 
         /** @brief capture 表的一行载荷（kind=invocation 或 error）。 */
         struct CaptureRow
@@ -596,6 +580,7 @@ export namespace cg::msbuild
             }
         }
 
+#if defined(_WIN32)
         /**
          * @brief wrap 模式的进程主体（Windows）。返回 ccg.exe 必须传播的子进程
          * 退出码；此处不会返回 nullopt（环境门控已先行通过）。
@@ -740,19 +725,17 @@ export namespace cg::msbuild
             // 仍记原始值——解释器前缀只属于拉起形态，不属于记录契约。
             const std::string real_cl_lower =
                 cg::util::ascii_lower(real_cl_utf8);
-            std::wstring cmdline;
-            if (real_cl_lower.ends_with(".py"))
+            // 捕获已经完成，复用参数表，将包装器名换成实际编译器名。
+            if (expanded.empty())
             {
-                cmdline += L"python ";
+                expanded.emplace_back();
             }
-            cmdline += cg::util::platform::quote_for_command_line(
-                cg::util::platform::widen_utf8(real_cl_utf8));
-            for (std::size_t i = 1; i < expanded.size(); ++i)
-            {
-                cmdline += L' ';
-                cmdline += cg::util::platform::quote_for_command_line(
-                    cg::util::platform::widen_utf8(expanded[i]));
-            }
+            expanded.front() = std::move(real_cl_utf8);
+            const bool script = real_cl_lower.ends_with(".py");
+            auto       cmdline = cg::util::platform::windows_command_line(
+                script ? L"python"
+                       : cg::util::platform::widen_utf8(expanded.front()),
+                std::span<const std::string>{expanded}.subspan(script ? 0 : 1));
             if (cmdline.size() > 32766)
             {
                 CaptureRow row;
@@ -770,12 +753,12 @@ export namespace cg::msbuild
             // stdio（MSBuild 的重定向管道因此原样
             // 延伸到真实编译器）；无窗口/环境块定制——包装器与调用者共享控制台
             // 且继承完整环境是既有形态。
-            cg::util::platform::ChildRunSpec spec;
+            cg::util::platform::WindowsChildCommand spec;
             spec.cmdline = std::move(cmdline);
             spec.inherit_parent_stdio = true;
             spec.create_no_window = false;
             const cg::util::platform::ChildRunResult run =
-                cg::util::platform::run_child(spec);
+                cg::util::platform::run_windows_command(std::move(spec));
             if (!run.started)
             {
                 CaptureRow row;

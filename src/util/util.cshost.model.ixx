@@ -67,7 +67,7 @@ export namespace cg::util::cshost
     struct ObjOutcome
     {
         std::int32_t rc{static_cast<std::int32_t>(ObjErr::Ok)};
-        std::string  payload;
+        std::string  payload{};
 
         /** @brief 是否成功。 */
         [[nodiscard]]

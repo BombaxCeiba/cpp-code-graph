@@ -10,7 +10,9 @@
 export module cg.analysis.propagate.family;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.query.members;
 import cg.analysis.propagate.symbits;
 import cg.analysis.propagate.slots;
 import cg.analysis.propagate.base;

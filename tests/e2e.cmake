@@ -33,6 +33,13 @@ set(work    "${CMAKE_ARGV5}")
 # 收纳在同目录 ccg-harness.cmake，供各闸门脚本共享。
 include("${CMAKE_CURRENT_LIST_DIR}/ccg-harness.cmake")
 
+# 仅非 Windows 分支调用。file(WRITE) 生成的脚本没有执行权限，故交给 sh。
+# Windows 分支经 PowerShell 启动 cmd，不依赖 sh。
+function(e2e_start_script script)
+    execute_process(COMMAND sh -c [[sh "$1" </dev/null >/dev/null 2>&1 &]] sh "${script}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+endfunction()
+
 # 只占声明不干活的第一写者陪跑：写按平台的占声明保持脚本（update
 # --drain 在占声明上长睡）、后台拉起，轮询占声明标记出现（至多 20
 # 秒），超时即致命。marker 路径由调用方给定，后文要断言提交时机的
@@ -55,7 +62,7 @@ set CCG_TEST_CLAIM_MARKER=${marker}
         execute_process(COMMAND powershell -NoProfile -Command
             "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/${config}-hold.cmd' -WindowStyle Hidden")
     else()
-        execute_process(COMMAND sh -c "\"${work}/${config}-hold.sh\" >/dev/null 2>&1 &")
+        e2e_start_script("${work}/${config}-hold.sh")
     endif()
     set(_held FALSE)
     foreach(_attempt RANGE 1 20)
@@ -1821,7 +1828,7 @@ set CCG_TEST_CLAIM_MARKER=${_dg_marker}
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/digest-hold.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/digest-hold.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/digest-hold.sh")
 endif()
 set(_dg_held FALSE)
 foreach(_attempt RANGE 1 20)
@@ -2027,7 +2034,7 @@ set CCG_TEST_CLAIM_MARKER=${_lc_marker}
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease-hold.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/lease-hold.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease-hold.sh")
 endif()
 set(_lc_held FALSE)
 foreach(_attempt RANGE 1 20)
@@ -2114,7 +2121,7 @@ set CCG_TEST_COMMIT_HEARTBEAT_MS=1000
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease2-hold.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/lease2-hold.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease2-hold.sh")
 endif()
 set(_l2_held FALSE)
 foreach(_attempt RANGE 1 30)
@@ -2227,7 +2234,7 @@ set CCG_TEST_CLAIM_MARKER=${_l4_marker}
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease4-hold.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/lease4-hold.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease4-hold.sh")
 endif()
 set(_l4_held FALSE)
 foreach(_attempt RANGE 1 20)
@@ -2484,7 +2491,7 @@ export CCG_TEST_COMMIT_HEARTBEAT_MS=1000
 export CCG_TEST_INDEX_CLAIM_MARKER=\"${_l7c_marker}\"
 \"${exe}\" index \"${work}/lease7c\" -o \"${work}\" --config lease7c >\"${work}/lease7c-index.out\" 2>\"${work}/lease7c-index.err\" &
 ")
-    execute_process(COMMAND sh -c "\"${work}/lease7c-run.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease7c-run.sh")
 endif()
 # 等 index 的主提交段开始（marker 被 index 重写为记号行）。
 set(_l7c_commit FALSE)
@@ -2642,7 +2649,7 @@ echo %ERRORLEVEL% >\"${work}/lease8.rc\"
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease8-run.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/lease8-run.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease8-run.sh")
 endif()
 set(_l8_parse FALSE)
 foreach(_attempt RANGE 1 30)
@@ -2732,7 +2739,7 @@ echo %ERRORLEVEL% >\"${work}/lease8b.rc\"
     execute_process(COMMAND powershell -NoProfile -Command
         "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','${work}/lease8b-run.cmd' -WindowStyle Hidden")
 else()
-    execute_process(COMMAND sh -c "\"${work}/lease8b-run.sh\" >/dev/null 2>&1 &")
+    e2e_start_script("${work}/lease8b-run.sh")
 endif()
 set(_l8b_parse FALSE)
 foreach(_attempt RANGE 1 30)

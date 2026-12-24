@@ -9,10 +9,14 @@ export module cg.cli.render.base;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.graph;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.db.store;
+import cg.db.query.lookup;
+import cg.db.query.members;
+import cg.graph.build.model;
+import cg.graph.traverse.model;
 import cg.analysis.model;
-import cg.cli.parse;
 
 export namespace cg::cli::render
 {

@@ -20,7 +20,10 @@ export module cg.analysis.collect;
 
 import std;
 import cg.util;
-import cg.clang;
+import cg.clang.capi.model;
+import cg.clang.capi.cursor;
+import cg.clang.capi.instwalk;
+import cg.clang.tu.argv;
 import cg.analysis.model;
 
 export import cg.analysis.collect.common;

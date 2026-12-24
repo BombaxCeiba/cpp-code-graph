@@ -8,7 +8,8 @@
 export module cg.analysis.collect.flow;
 
 import std;
-import cg.clang;
+import cg.clang.capi.model;
+import cg.clang.capi.cursor;
 import cg.analysis.model;
 import cg.analysis.collect.common;
 import cg.analysis.collect.evidence;

@@ -43,7 +43,7 @@ export namespace cg::clang
     struct ScanRequire
     {
         std::string name;
-        std::string source; // 扫描器无法归属时为 ""
+        std::string source{}; // 扫描器无法归属时为 ""
     };
 
     struct ScanRule
@@ -357,13 +357,13 @@ export namespace cg::clang
         struct BmiNode
         {
             std::string              name;
-            std::string              source;
+            std::string              source{};
             bool                     interface = true;
-            std::vector<std::string> direct;
+            std::vector<std::string> direct{};
             bool        reusable = false;  // 磁盘有 pcm + 键匹配，无需重建
             bool        available = false; // 已构建或可复用
-            std::string pcm;               // 绝对 pcm 路径（不可用时为 ""）
-            std::string failure;           // 不可用时的点名类文本
+            std::string pcm{};             // 绝对 pcm 路径（不可用时为 ""）
+            std::string failure{};         // 不可用时的点名类文本
         };
 
         /** @brief 跨配置捐赠命中：donor 的绝对 pcm 路径与清单记录尺寸。 */

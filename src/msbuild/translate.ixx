@@ -132,37 +132,8 @@ export namespace cg::msbuild
     namespace detail
     {
 
-        /**
-         * @brief 大小写敏感的精确匹配 / 连缀前缀匹配表。
-         *
-         * @internal 规范 cl 拼写以 MSBuild 实际发出的为准；大小写规则的理由
-         * 见本模块的模块级说明。
-         */
-        constexpr std::string_view sep_include[] = {"/I", "/external:I", "/FI"};
-        constexpr std::string_view sep_drop[] =
-            {"/Fo", "/Fd", "/Fp", "/Yc", "/Yu"};
+        // 带值选项的拼写与分类在 cg.util.msvcswitch，黑名单只用于采集。
         constexpr std::string_view blacklist[] = {"/Gf", "/u-"};
-        // /D 不在此表：分写值改拼为单 token（/DMACRO=VALUE，见适配循环内的
-        // 专属分支）——clang 响应文件按空白切 token，分离的 "/D" "MACRO" 两个
-        // token 会被当成两个独立参数，破坏响应文件兼容。
-        // MSVC 模块带值开关六项（/ifcOutput /scanDependencies
-        // /sourceDependencies /ifcSearchDir /reference /exportHeader）不在
-        // 此表而在 cg.util.msvcswitch 单点清单：名单与剥离层共用一份，
-        // '/' 前缀的适配由 is_module_valued_switch 在本侧一处完成。
-        constexpr std::string_view sep_value_kept[] = {
-            "/U",
-            "/FU",
-            "/AI",
-            "/arch",
-            "/source-charset",
-            "/execution-charset",
-            "/validate-charset"};
-        constexpr std::string_view joined_include[] = {
-            "/external:I",
-            "/FI",
-            "/I"};
-        constexpr std::string_view joined_drop[] =
-            {"/Fo", "/Fd", "/Fp", "/Yc", "/Yu"};
         /**
          * @brief 绝不可到达 libclang 的非 C/C++ 工具基名（rc=4 失败类）。
          *
@@ -185,7 +156,7 @@ export namespace cg::msbuild
         }
 
         /**
-         * @brief token 是否 MSVC 模块带值开关的规范 '/' 拼写（精确大小写）。
+         * @brief 采集层的普通选项或模块选项是否带有分写的必填值。
          *
          * @internal 名单出自 cg::util::msvcswitch::valued 单点清单（与剥离层
          * 共用一份）；'/' 前缀在这里一处适配——清单存无前缀规范拼写，对齐
@@ -195,15 +166,20 @@ export namespace cg::msbuild
          * 规范拼写逐字保留、绝不静默重解释。
          */
         [[nodiscard]]
-        inline auto is_module_valued_switch(std::string_view token) -> bool
+        inline auto has_required_value(
+            const cg::util::msvcswitch::Option& option,
+            std::span<const std::string>        argv,
+            std::size_t                         i) -> bool
         {
+            namespace sw = cg::util::msvcswitch;
+            const std::string_view token = argv[i];
             if (token.size() < 2 || token.front() != '/')
             {
                 return false;
             }
-            const std::string_view spelling = token.substr(1);
-            return std::ranges::find(cg::util::msvcswitch::valued, spelling)
-                != std::end(cg::util::msvcswitch::valued);
+            return ((option.required() && token == option.name)
+                    || std::ranges::contains(sw::valued, token.substr(1)))
+                   && sw::required_value_follows(argv, i);
         }
 
         /**
@@ -285,19 +261,6 @@ export namespace cg::msbuild
         inline auto is_native_cl_ignore_include(std::string_view token) -> bool
         {
             return is_ignore_standard_include(token) || token == "-x";
-        }
-
-        /**
-         * @brief C/C++ 翻译单元扩展名的大小写不敏感后缀测试。
-         *
-         * @internal 判定收编至 util 的扩展分类单点（is_tu_input_file）。既往
-         * 本地表比 compile_db 侧少收 .mpp/.mxx/.c++m 三拼（对方注释自认"与
-         * msbuild 适配器同语义"，集合却漂移）——统一到全集合。
-         */
-        [[nodiscard]]
-        inline auto has_source_ext(std::string_view token) -> bool
-        {
-            return cg::util::is_tu_input_file(token);
         }
 
         /** @brief 取路径最后一段并小写化（路径可能是 Windows 分隔符拼写）。 */
@@ -426,7 +389,7 @@ export namespace cg::msbuild
         [[nodiscard]]
         inline auto read_rsp_text(const std::string& path) -> std::string
         {
-            const auto bytes = cg::util::read_text_file(path);
+            auto bytes = cg::util::read_text_file(path);
             if (!bytes.has_value())
             {
                 throw std::runtime_error(
@@ -660,6 +623,7 @@ export namespace cg::msbuild
         // 物化时与之重复的条目不再追加 -imsvc（见物化处的说明）。
         std::vector<std::string> i_dirs;
         bool                     original_ignores_include = false;
+        namespace sw = cg::util::msvcswitch;
         const std::size_t        n = argv.size();
         for (std::size_t i = 1; i < n; ++i)
         {
@@ -676,25 +640,36 @@ export namespace cg::msbuild
                 }
                 continue;
             }
-            if (detail::in_table(std::span{detail::sep_include}, a)
-                && i + 1 < n)
+            const auto option = sw::match(a);
+            const bool separate = a == option.name;
+            const bool paired = detail::has_required_value(option, argv, i);
+            if (option.include() && (!separate || paired))
             {
-                flags.push_back(a);
-                flags.push_back(detail::to_abs(argv[i + 1], cwd));
-                if (a == "/I")
+                const auto abs = detail::to_abs(
+                    separate ? argv[++i] : a.substr(option.name.size()),
+                    cwd);
+                if (separate)
                 {
-                    i_dirs.push_back(flags.back());
+                    flags.push_back(a);
+                    flags.push_back(abs);
                 }
-                ++i;
+                else
+                {
+                    flags.push_back(std::string{option.name} + abs);
+                }
+                if (option.kind == sw::Kind::Include)
+                {
+                    i_dirs.push_back(abs);
+                }
                 continue;
             }
-            if (detail::in_table(std::span{detail::sep_drop}, a))
+            if (option.output() || option.pch_header())
             {
-                // 分写值守卫：裸 `/Yu` 绝不能把下一条源文件当值吞掉
+                // 分写值守卫：裸 `/Yu`、`/Fo` 绝不能把下一条源文件当值吞掉
                 // （AdditionalOptions=/Yu 曾使 cdb 少一条 TU 且 rc=0 无告警）。
-                if (i + 1 < n && !argv[i + 1].starts_with('/')
-                    && !argv[i + 1].starts_with('-')
-                    && !detail::has_source_ext(argv[i + 1]))
+                // 产物与头名同用 Output 规则（cg.util.msvcswitch）。
+                if (separate
+                    && sw::value_follows(argv, i, sw::ValueRule::Output))
                 {
                     ++i;
                 }
@@ -707,67 +682,28 @@ export namespace cg::msbuild
             // /D 分写值拼为单 token（/DMACRO=VALUE）：与 /I 连写同款拼装
             // 风格；分离两 token 会破坏 clang 响应文件的按空白切词。末
             // token 的裸 "/D" 无值可拼，原样保留（与 /U 等分值族一致）。
-            if (a == "/D" && i + 1 < n)
+            if (option.kind == sw::Kind::Define && paired)
             {
-                flags.push_back("/D" + argv[i + 1]);
+                flags.push_back(a + argv[i + 1]);
                 ++i;
                 continue;
             }
-            if ((detail::in_table(std::span{detail::sep_value_kept}, a)
-                 || detail::is_module_valued_switch(a))
-                && i + 1 < n)
+            if (paired)
             {
-                // 分值族与模块带值开关同款行为：开关与值成对保留（值 token
-                // 逐字、绝不绝对化——capture 记录的已是绝对路径）。末 token
-                // 裸开关因 i+1<n 条件不误吞，与 /U 族一致；消费端剥离层的
-                // 分写值守卫（下一 token 以 '/' 或 '-' 开头即旗标、不当值吞）
-                // 保证剥除面与本面的吞值面互为镜像，引擎 argv 不变。
+                // 分值族与模块带值开关都成对保留，值沿用 capture 的原始拼写。
                 flags.push_back(a);
                 flags.push_back(argv[i + 1]);
                 ++i;
                 continue;
             }
-            bool matched = false;
-            for (const std::string_view p : detail::joined_include)
+            if (sw::is_option(a))
             {
-                if (a.starts_with(p) && a.size() > p.size())
-                {
-                    const std::string abs_val =
-                        detail::to_abs(a.substr(p.size()), cwd);
-                    flags.push_back(std::string{p} + abs_val);
-                    if (p == "/I")
-                    {
-                        i_dirs.push_back(abs_val);
-                    }
-                    matched = true;
-                    break;
-                }
+                flags.push_back(a);
             }
-            if (matched)
+            else if (cg::util::is_tu_input_file(a))
             {
-                continue;
+                sources.push_back(a);
             }
-            for (const std::string_view p : detail::joined_drop)
-            {
-                if (a.starts_with(p) && a.size() > p.size())
-                {
-                    matched = true;
-                    break;
-                }
-            }
-            if (matched)
-            {
-                continue;
-            }
-            if (a[0] != '/' && a[0] != '-')
-            {
-                if (detail::has_source_ext(a))
-                {
-                    sources.push_back(a);
-                }
-                continue;
-            }
-            flags.push_back(a);
         }
 
         // cl 的 `/X`（IgnoreStandardIncludePath）：原始命令自己就忽略了
@@ -879,6 +815,7 @@ export namespace cg::msbuild
     [[nodiscard]]
     inline auto classify_cl_pch(const ClInvocation& inv) -> PchClassification
     {
+        namespace sw = cg::util::msvcswitch;
         PchClassification out;
         if (inv.argv_utf8.empty())
         {
@@ -902,26 +839,32 @@ export namespace cg::msbuild
         for (std::size_t i = 1; i < n; ++i)
         {
             const std::string& a = out.argv[i];
-            if (a == "/Fp" || a == "/Yc" || a == "/Yu")
+            const auto         option = sw::match(a);
+            const bool         separate = a == option.name;
+            // Windows 的采集记录照旧只看 PCH 选项。POSIX 绝对路径也以
+            // '/' 开头，先跳过必填值，以免 /FI 的 .cpp 被误当成位置输入。
+            if (!cg::util::platform::is_windows
+                && detail::has_required_value(option, out.argv, i))
             {
-                std::string value;
-                bool        have = false;
-                if (i + 1 < n && !out.argv[i + 1].starts_with('/')
-                    && !out.argv[i + 1].starts_with('-')
-                    && !detail::has_source_ext(out.argv[i + 1]))
-                {
-                    value = out.argv[i + 1];
-                    have = true;
-                    ++i;
-                }
-                if (a == "/Fp")
+                ++i;
+                continue;
+            }
+            if (option.pch())
+            {
+                const bool have =
+                    !separate
+                    || sw::value_follows(out.argv, i, sw::ValueRule::Output);
+                const auto value = separate && have
+                                       ? out.argv[++i]
+                                       : a.substr(option.name.size());
+                if (option.kind == sw::Kind::PchFile)
                 {
                     if (have)
                     {
                         fp = detail::to_abs(value, cwd);
                     }
                 }
-                else if (a == "/Yc")
+                else if (option.kind == sw::Kind::CreatePch)
                 {
                     yc_set = true;
                     yc_header = value;
@@ -933,25 +876,7 @@ export namespace cg::msbuild
                 }
                 continue;
             }
-            if (a.starts_with("/Fp") && a.size() > 3)
-            {
-                fp = detail::to_abs(a.substr(3), cwd);
-                continue;
-            }
-            if (a.starts_with("/Yc") && a.size() > 3)
-            {
-                yc_set = true;
-                yc_header = a.substr(3);
-                continue;
-            }
-            if (a.starts_with("/Yu") && a.size() > 3)
-            {
-                yu_set = true;
-                yu_header = a.substr(3);
-                continue;
-            }
-            if (!a.empty() && a[0] != '/' && a[0] != '-'
-                && detail::has_source_ext(a))
+            if (cg::util::is_tu_input_file(a) && !sw::is_option(a))
             {
                 out.sources.push_back(a);
             }

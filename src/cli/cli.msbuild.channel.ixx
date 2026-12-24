@@ -8,11 +8,12 @@
  */
 export module cg.cli.msbuild.channel;
 
+#if defined(_WIN32)
 import std;
 import cg.util;
 import cg.util.cstd;
 import cg.msbuild;
-import cg.cli.parse;
+import cg.cli.parse.model;
 import cg.cli.msbuild.setup;
 
 namespace
@@ -41,9 +42,6 @@ export namespace cg::cli
     namespace detail
     {
         namespace fs = std::filesystem;
-
-#if defined(_WIN32)
-        // 两条通道与泄漏扫描用到只在 Windows 分支定义的名字。
 
         /**
          * @brief 通道产物：两条通道之一产出的编译器调用清单，连同求值计数、
@@ -140,11 +138,14 @@ export namespace cg::cli
                 {
                     std::string     candidates;
                     std::error_code list_ec;
-                    for (const fs::directory_entry& d : fs::directory_iterator(
-                             fs::path{vs_root} / "MSBuild" / "Microsoft" / "VC",
-                             list_ec))
+                    const fs::path vc_root =
+                        cg::util::platform::fs_path_from_utf8(vs_root)
+                        / "MSBuild" / "Microsoft" / "VC";
+                    for (const fs::directory_entry& d :
+                         fs::directory_iterator(vc_root, list_ec))
                     {
-                        const std::string name = d.path().filename().string();
+                        const std::string name = cg::util::platform::fs_path_to_utf8(
+                            d.path().filename());
                         if (name.size() < 2
                             || (name[0] != 'v' && name[0] != 'V'))
                         {
@@ -310,8 +311,8 @@ export namespace cg::cli
                     continue;
                 }
                 std::error_code src_ec;
-                const fs::path  src{
-                    cg::util::platform::widen_utf8(ci.argv_utf8.back())};
+                const fs::path src =
+                    cg::util::platform::fs_path_from_utf8(ci.argv_utf8.back());
                 if (!fs::is_regular_file(src, src_ec))
                 {
                     ++missing_sources;
@@ -741,8 +742,7 @@ export namespace cg::cli
             }
         }
 
-#endif // defined(_WIN32)
-
     } // namespace detail
 
 } // namespace cg::cli
+#endif // defined(_WIN32)

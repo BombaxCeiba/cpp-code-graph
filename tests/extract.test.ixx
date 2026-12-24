@@ -1114,11 +1114,13 @@ namespace
             "header record Counter extracted (not dropped)");
         if (counter)
         {
+            const std::string expected =
+                cg::util::norm_path(CCG_SAMPLE3_DIR) + "/inc/counter.hpp";
             cg::test::check(
                 r,
-                counter->file.ends_with("/inc/counter.hpp")
+                counter->file == expected
                     && counter->file.find("..") == std::string::npos,
-                "Counter file is the collapsed inc/ path");
+                "Counter keeps its absolute path after collapsing src/..");
         }
         const ex::SymbolRec* doubled =
             find_symbol_of_parent(m, "doubled", "Counter");
@@ -1146,7 +1148,8 @@ namespace
         const ex::EdgeRec* doubled_get = nullptr;
         for (const ex::EdgeRec& e : call_edges)
         {
-            if (e.src_key != doubled->unique_key || e.dst.is_key)
+            if (doubled == nullptr || e.src_key != doubled->unique_key
+                || e.dst.is_key)
             {
                 continue;
             }
@@ -2100,10 +2103,7 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main()
+extern "C++" int main()
 {
     if (cg::util::cstd::get_env("CCG_DUMP"))
     {

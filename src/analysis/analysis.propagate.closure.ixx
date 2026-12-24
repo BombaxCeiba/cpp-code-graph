@@ -11,7 +11,7 @@ export module cg.analysis.propagate.closure;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
 import cg.analysis.model;
 import cg.analysis.snapshot;
 import cg.analysis.propagate.model;
@@ -59,7 +59,7 @@ export namespace cg::analysis
 
             /** @brief 脏闭包搜索：槽不在闭包里就并进去并入队（已在闭包
              *        里则不动）。 */
-            void visit_slot(std::uint32_t d)
+            void visit_slot(std::size_t d)
             {
                 if (!slot_in_closure[d])
                 {

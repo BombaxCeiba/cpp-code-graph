@@ -8,7 +8,8 @@ export module cg.analysis.collect.shape;
 
 import std;
 import cg.util;
-import cg.clang;
+import cg.clang.capi.cursor;
+import cg.clang.capi.type;
 import cg.analysis.collect.common;
 import cg.analysis.collect.cursor;
 
@@ -125,8 +126,8 @@ export namespace cg::analysis
             /**
              * @brief 抽取方法 return 表达式的成员访问链（成员链比对的一侧）。
              *
-             * @internal 归一
-             * &F/F/*F（至多剥一层前缀取址/解引用）；MemberRefExpr
+             * @internal 将 `&F`、`F` 和 `*F` 归一为 `F`，至多去掉一层取址或
+             * 解引用前缀。MemberRefExpr
              * 逐段下推基表达式，段身份 = referenced 的 FieldDecl
              * USR（InvalidFile
              * 等垃圾游标记未解析段，不终止下推——同声明异实例要靠更深的段区

@@ -11,7 +11,10 @@ export module cg.analysis.propagate.sites;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.db.query.dumpkeys;
 import cg.analysis.model;
 import cg.analysis.propagate.model;
 import cg.analysis.propagate.slots;

@@ -9,7 +9,8 @@
 export module cg.graph.incrcapture;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
 
 export namespace cg::graph
 {

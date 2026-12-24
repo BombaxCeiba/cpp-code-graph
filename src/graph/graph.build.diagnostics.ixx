@@ -11,7 +11,12 @@ export module cg.graph.build.diagnostics;
 
 import std;
 import cg.util;
-import cg.clang;
+import cg.clang.capi.model;
+import cg.clang.driver;
+import cg.clang.compile_db.model;
+import cg.clang.tu.lex;
+import cg.clang.tu.imports;
+import cg.clang.bmi.build;
 import cg.graph.build.digest;
 
 export namespace cg::graph

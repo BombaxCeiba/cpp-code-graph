@@ -43,7 +43,7 @@ export namespace cg::clang
             }
             namespace fs = std::filesystem;
             const fs::path prefix =
-                fs::path{info.driver}.parent_path().parent_path();
+                detail::tool_directory(info.driver).parent_path();
             const fs::path  base = prefix / "lib" / "clang";
             std::error_code ec;
             for (const fs::directory_entry& version :
@@ -57,7 +57,8 @@ export namespace cg::clang
                         version.path() / "include" / "stddef.h",
                         ec))
                 {
-                    return cg::util::norm_path(version.path().generic_string());
+                    return cg::util::norm_path(
+                        cg::util::platform::fs_path_to_utf8(version.path()));
                 }
             }
             return std::string{};

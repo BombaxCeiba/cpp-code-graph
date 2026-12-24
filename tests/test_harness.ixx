@@ -1,7 +1,5 @@
 module;
-// 环境变量的读与写一律经 cg.util.cstd（读微软侧走 _dupenv_s 安全变体，
-// 写微软侧走 _putenv_s），本单元不再直接触碰 std::getenv、_putenv_s、
-// setenv，所以全局模块片段不需要 <cstdlib>。
+// 环境变量的读与写一律经 cg.util.cstd。
 // filesystem/fstream/system_error 一律经 import std 取用：此处绝不
 // 直接 include <filesystem>——项目的 C2801 垫片头会把经典定义与
 // std 模块的定义混进同一单元（_Path_iterator 私有成员冲突实测）。
@@ -9,6 +7,7 @@ module;
 // Debug CRT 的报告模式开关（仅 MSVC Debug 生效）：断言/abort 的默认
 // 目的地是桌面弹窗，无人值守的批量测试会被模态框卡死。
 #include <crtdbg.h>
+#include <stdlib.h> // _set_abort_behavior、_CALL_REPORTFAULT 不由 import std 提供
 #endif
 
 export module cg.test.harness;

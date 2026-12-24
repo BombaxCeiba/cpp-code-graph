@@ -2753,7 +2753,8 @@ namespace
               "{\"directory\":"
             + q(root) + ",\"file\":" + q(root + "/spec_gnu.cpp")
             + ",\"arguments\":[\"clang++\",\"-I\"," + q(root)
-            + ",\"-std=c++20\",\"-c\"," + q(root + "/spec_gnu.cpp") + "]}]";
+            + ",\"-std=c++20\",\"-fdeclspec\",\"-c\"," + q(root + "/spec_gnu.cpp")
+            + "]}]";
         scratch.put(base / "compile_commands.json", db_text);
         const std::string cdb = cg::util::norm_path(
             (base / "compile_commands.json").generic_string());
@@ -8535,10 +8536,7 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main()
+extern "C++" int main()
 {
     if (cg::util::cstd::get_env("CCG_DUMP"))
     {

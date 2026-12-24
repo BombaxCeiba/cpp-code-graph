@@ -19,7 +19,7 @@ export module cg.cli.layout;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.cli.parse;
+import cg.cli.parse.model;
 
 export namespace cg::cli
 {

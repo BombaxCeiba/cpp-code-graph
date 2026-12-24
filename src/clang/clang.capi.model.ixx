@@ -451,9 +451,11 @@ export namespace cg::clang
             // replay-degraded PCH 消费显式关闭预处理记录（否则非 DPR 用户
             // PCH 硬失败）；该模式下 include 边不完整，索引侧持续标记。
             const unsigned options = static_cast<unsigned>(
-                (detailed ? CXTranslationUnit_DetailedPreprocessingRecord : 0u)
+                (detailed ? CXTranslationUnit_DetailedPreprocessingRecord
+                          : CXTranslationUnit_None)
                 | CXTranslationUnit_KeepGoing
-                | (skip_instantiations ? CXTranslationUnit_Incomplete : 0u));
+                | (skip_instantiations ? CXTranslationUnit_Incomplete
+                                       : CXTranslationUnit_None));
             const CXErrorCode rc = detail::api().clang_parseTranslationUnit2(
                 idx_,
                 path.c_str(),

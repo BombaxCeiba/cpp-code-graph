@@ -9,12 +9,9 @@
  * 都能建于其上（分层最底层）。cg.util.json（yyjson 门面）、cg.util.platform（OS
  * 探针）、cg.util.handle（操作系统句柄的拥有型封装）、cg.util.ownedptr
  * （带删除器的拥有型指针）、cg.util.guard（硬件故障防护）、cg.util.pool
- * （通用工人池）、cg.util.xxhash（xxh3 门面）、cg.util.treesit
- * （tree-sitter 门面）、cg.util.cshost
- * （C# 对象宿主：Select-String 引擎面与 MSBuild 求值面）、
- * cg.util.msvcswitch（MSVC 模块开关规范拼写清单）与 cg.util.shellscan
- * （shell 查找意图提取层）在此再导出，令伞面 `import cg.util;` 的用法
- * 原样保持可用。
+ * （通用工人池）、cg.util.xxhash（xxh3 门面）、cg.util.msvcswitch 和
+ * cg.util.sourcefile（ASCII 折叠与源文件扩展分类）在此再导出。
+ * shellscan、treesit 和 cshost 由调用方直接导入，改动钩子不应重编索引器。
  */
 export module cg.util;
 
@@ -27,10 +24,8 @@ export import cg.util.ownedptr;
 export import cg.util.guard;
 export import cg.util.pool;
 export import cg.util.xxhash;
-export import cg.util.treesit;
-export import cg.util.cshost;
-export import cg.util.shellscan;
 export import cg.util.msvcswitch;
+export import cg.util.sourcefile;
 
 namespace cg::util
 {
@@ -375,33 +370,6 @@ export namespace cg::util
     }
 
     /**
-     * @brief ASCII 大小写折叠：'A'-'Z' 映射为小写，其余字节原样。
-     *
-     * 折叠口径跨环境确定（路径与扩展名比较的既定要求）：仓内无人调用
-     * setlocale，进程 locale 恒为 "C"，std::tolower 在该 locale 下恰好只
-     * 折叠 'A'-'Z'、其余字节原样。仓内 ASCII 折叠的唯一定义（替换昔日
-     * 路径折叠、方言 flag 折叠、db 文件路径匹配各自的手写版本）。
-     */
-    /** @brief ascii_lower 的单字符形态：逐字符比较处的折叠单点。 */
-    [[nodiscard]]
-    inline auto ascii_lower_char(char c) -> char
-    {
-        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-
-    [[nodiscard]]
-    inline auto ascii_lower(std::string_view text) -> std::string
-    {
-        std::string out;
-        out.reserve(text.size());
-        for (const char c : text)
-        {
-            out.push_back(ascii_lower_char(c));
-        }
-        return out;
-    }
-
-    /**
      * @brief ASCII 大小写不敏感的全串相等。
      *
      * 与 ascii_lower 同一折叠口径（仅 'A'-'Z'，locale 无关）。仓内 ASCII
@@ -607,106 +575,9 @@ export namespace cg::util
             }
         }
         const std::size_t      slash = lower.find_last_of("/\\");
-        const std::string_view base =
-            lower.substr(slash == std::string::npos ? 0 : slash + 1);
+        const std::string_view base = std::string_view{lower}.substr(
+            slash == std::string::npos ? 0 : slash + 1);
         return base == "cmakelists.txt";
-    }
-
-    /**
-     * @brief C/C++ 源文件扩展名的分类（单一事实源）。
-     *
-     * 既往五张分散的扩展名表（compile_db×2、translate、pipeline、钩子）
-     * 大小写语义不一，且钩子处大写 .CPP 静默漏判。本枚举把全仓用到的
-     * 源扩展名切成语义类，各消费点以"类的具名子集"表达自己的集合（见
-     * 下方 is_* 谓词），扩展名拼写与折叠规则只此一处。
-     *
-     * @internal 与 is_project_file 同先例：按 ASCII 折叠后缀判定（风险
-     * 不对称——漏判 .CPP 意味着整条管线对它失明，多收一个文件的代价由
-     * 各消费点自己的下游判定吸收）。
-     */
-    enum class SourceFileClass : std::uint8_t
-    {
-        None,          ///< 非源文件（配置/文档/脚本等）
-        CSource,       ///< .c——C 翻译单元
-        CppSource,     ///< .cpp/.cxx/.cc/.c++——C++ 翻译单元
-        ModuleUnit,    ///< .cppm/.cxxm/.ixx/.mpp/.mxx/.c++m——模块单元
-        Header,        ///< .h/.hh/.hpp/.hxx/.inl——常规头文件
-        ForcedInclude, ///< .inc——强制包含体（Unity 拼接块）
-        ComGenerated,  ///< .tlh/.tli——MSVC COM 类型库生成头
-    };
-
-    /**
-     * @brief 按折叠后缀把路径归类到源文件类；非源扩展给 None。
-     *
-     * 输入可以是完整路径或裸 token（PCH 旗标值等）：判定只看折叠后的
-     * 尾段。
-     */
-    [[nodiscard]]
-    inline auto classify_source_path(std::string_view path) -> SourceFileClass
-    {
-        const std::string lower = ascii_lower(path);
-        struct Entry
-        {
-            std::string_view ext;
-            SourceFileClass  cls;
-        };
-        static constexpr Entry TABLE[] = {
-            {".cpp", SourceFileClass::CppSource},
-            {".cxx", SourceFileClass::CppSource},
-            {".cc", SourceFileClass::CppSource},
-            {".c++", SourceFileClass::CppSource},
-            {".c", SourceFileClass::CSource},
-            {".cppm", SourceFileClass::ModuleUnit},
-            {".cxxm", SourceFileClass::ModuleUnit},
-            {".ixx", SourceFileClass::ModuleUnit},
-            {".mpp", SourceFileClass::ModuleUnit},
-            {".mxx", SourceFileClass::ModuleUnit},
-            {".c++m", SourceFileClass::ModuleUnit},
-            {".h", SourceFileClass::Header},
-            {".hh", SourceFileClass::Header},
-            {".hpp", SourceFileClass::Header},
-            {".hxx", SourceFileClass::Header},
-            {".inl", SourceFileClass::Header},
-            {".inc", SourceFileClass::ForcedInclude},
-            {".tlh", SourceFileClass::ComGenerated},
-            {".tli", SourceFileClass::ComGenerated},
-        };
-        for (const Entry& e : TABLE)
-        {
-            if (lower.size() >= e.ext.size()
-                && lower.compare(
-                       lower.size() - e.ext.size(),
-                       e.ext.size(),
-                       e.ext)
-                       == 0)
-            {
-                return e.cls;
-            }
-        }
-        return SourceFileClass::None;
-    }
-
-    /**
-     * @brief 翻译单元输入扩展（cl 分写旗标值的"源文件不是头名"判定）。
-     *
-     * 子集 = CSource ∪ CppSource ∪ ModuleUnit。消费点：compile_db 的
-     * PCH 旗标值判定、msbuild 适配器（translate）与 pch 重放剥离。既往
-     * translate 侧少收 .mpp/.mxx/.c++m 三拼（compile_db 注释自认"与
-     * msbuild 适配器同语义"，集合却漂移）——收编时统一到全集合。
-     */
-    [[nodiscard]]
-    inline auto is_tu_input_file(std::string_view path) -> bool
-    {
-        using C = SourceFileClass;
-        switch (classify_source_path(path))
-        {
-        case C::CSource:
-        case C::CppSource:
-        case C::ModuleUnit:
-            return true;
-        default:
-            return false;
-        }
     }
 
     /** @brief 模块单元扩展（compile_db 的 is_module_tu 判定面）。 */
@@ -909,6 +780,7 @@ export namespace cg::util
             return norm;
         }
         const std::string_view        nv{norm};
+        const bool                    rooted = nv.starts_with('/');
         std::vector<std::string_view> stack;
         std::size_t                   start = 0;
         while (start <= nv.size())
@@ -924,7 +796,7 @@ export namespace cg::util
                 {
                     stack.pop_back(); // "x/.." 相消
                 }
-                else
+                else if (!rooted)
                 {
                     stack.push_back(seg); // 前导爬出段存活
                 }
@@ -939,7 +811,8 @@ export namespace cg::util
             }
             start = end + 1;
         }
-        return join(stack, "/");
+        // 切分时会忽略空段，绝对路径的根须单独保留。
+        return rooted ? "/" + join(stack, "/") : join(stack, "/");
     }
 
     /**

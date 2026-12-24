@@ -575,7 +575,6 @@ export namespace cg::clang
             const DriverInfo&               info,
             SelfBuildResult& out) -> std::optional<SelfBuildEngine>
         {
-            namespace fs = std::filesystem;
             SelfBuildEngine engine;
             if (info.driver.empty())
             {
@@ -601,7 +600,8 @@ export namespace cg::clang
                 clang_version_token(engine.version);
             const std::string producer_token = compiler_version(
                 info.driver,
-                fs::path{info.driver}.parent_path().generic_string());
+                cg::util::platform::fs_path_to_utf8(
+                    tool_directory(info.driver)));
 
             if (engine.version.empty() || producer_token.empty()
                 || producer_token != engine_token)

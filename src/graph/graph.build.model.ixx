@@ -11,8 +11,9 @@ export module cg.graph.build.model;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.extract;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.extract.model;
 
 export namespace cg::graph
 {

@@ -28,7 +28,7 @@ export import cg.cli.hook;
 
 import std;
 import cg.util;
-import cg.msbuild;
+import cg.msbuild.wrap;
 
 export namespace cg::cli
 {

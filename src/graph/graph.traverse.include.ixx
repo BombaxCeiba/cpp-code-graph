@@ -7,8 +7,7 @@ export module cg.graph.traverse.include;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.graph.traverse.model;
+import cg.db.schema;
 
 export namespace cg::graph
 {

@@ -12,8 +12,11 @@ export module cg.graph.build.commitedges;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.db;
-import cg.extract;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.extract.model;
 import cg.graph.waveflush;
 import cg.graph.symledger;
 import cg.graph.build.model;
@@ -525,7 +528,6 @@ export namespace cg::graph
         void write_file_status_(
             CommitState&                              st,
             FileIdCtx&                                reg,
-            LeaseBeat&                                beat,
             const std::string&                        now,
             const std::unordered_set<cg::db::FileId>& missing_fids)
         {

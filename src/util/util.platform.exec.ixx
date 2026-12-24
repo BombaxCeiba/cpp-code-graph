@@ -5,19 +5,23 @@ module;
 #endif
 #include <windows.h>
 #else
-#include <dirent.h>
 #include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
+#include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
 #include <cerrno>
 #include <csignal>
-#include <cstdlib>
-#if defined(__APPLE__)
-#include <crt_extern.h>
-#include <mach-o/dyld.h>
+#if defined(__linux__)
+#include <dirent.h>
+#include <sys/syscall.h>
+#endif
+#if defined(__GLIBC_PREREQ) && defined(POSIX_SPAWN_SETSID)
+// 定义 CCG_EXEC_NO_POSIX_SPAWN 可以在新的 glibc 上走 fork 那条路，
+// 供测试两条路的差异。
+#if __GLIBC_PREREQ(2, 34) && !defined(CCG_EXEC_NO_POSIX_SPAWN)
+#define CCG_POSIX_SPAWN_CLOSEFROM
+#endif
 #endif
 #endif
 
@@ -30,11 +34,35 @@ module;
 export module cg.util.platform.exec;
 
 import std;
+import cg.util.cstd;
 import cg.util.handle;
 import cg.util.platform.environment;
 
 export namespace cg::util::platform
 {
+#if defined(_WIN32)
+    /** @brief 按 CRT 规则拼接程序名和 UTF-8 参数。MSBuild 的预转义尾串
+     *         已是命令行片段，必须原样追加。 */
+    [[nodiscard]]
+    inline auto windows_command_line(
+        std::wstring_view            exe,
+        std::span<const std::string> args,
+        std::wstring_view            raw_tail = {}) -> std::wstring
+    {
+        std::wstring command = quote_for_command_line(exe);
+        for (const auto& arg : args)
+        {
+            command += L' ';
+            command += quote_for_command_line(widen_utf8(arg));
+        }
+        if (!raw_tail.empty())
+        {
+            command += L' ';
+            command += raw_tail;
+        }
+        return command;
+    }
+#endif
 
     namespace detail
     {
@@ -106,22 +134,389 @@ export namespace cg::util::platform
 
 #else
 
-        /**
-         * @brief 建一对管道；有一端没建成，两端都为空。
-         *
-         * @internal 不抛、不分配堆内存：子进程派生的热路径专用。
-         */
+        // 父进程未必打开了 0/1/2。重定向源必须避开它们，否则前一个
+        // dup2 可能覆盖下一次的源，或因源和目标相同而保留 FD_CLOEXEC。
+        [[nodiscard]]
+        inline auto redirect_fd(int fd) noexcept -> handle::Owned
+        {
+            auto owned = handle::Owned::adopt(fd);
+            if (owned.valid() && fd <= STDERR_FILENO)
+            {
+                return handle::Owned::adopt(
+                    ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1));
+            }
+            return owned;
+        }
+
+        /// 写端不能泄漏给并发启动的子进程，否则读端要等无关进程退出才见 EOF。
         [[nodiscard]]
         inline auto make_pipe() noexcept -> PipePair
         {
-            int      raw[2] = {-1, -1};
-            PipePair pair;
-            if (::pipe(raw) == 0)
+            int raw[2];
+#if defined(__linux__)
+            if (::pipe2(raw, O_CLOEXEC) != 0)
+#else
+            if (::pipe(raw) != 0)
+#endif
             {
-                pair.read = handle::Owned::adopt(raw[0]);
-                pair.write = handle::Owned::adopt(raw[1]);
+                return {};
             }
+            PipePair pair{redirect_fd(raw[0]), redirect_fd(raw[1])};
+#if !defined(__linux__)
+            if (::fcntl(pair.read.get(), F_SETFD, FD_CLOEXEC) < 0
+                || ::fcntl(pair.write.get(), F_SETFD, FD_CLOEXEC) < 0)
+            {
+                return {};
+            }
+#endif
             return pair;
+        }
+
+        enum class SpawnMode
+        {
+            Capture,  // 继承 stdin 和 stderr，仅重定向 stdout
+            Detached, // 新会话，超时后继续运行
+            Driver,   // 独立进程组，超时后连同 clang -cc1 一起终止
+        };
+
+#if !defined(CCG_POSIX_SPAWN_CLOSEFROM)
+        /// 没有 spawn closefrom 的系统必须在 fork 后关闭多余描述符。
+        /// 上限取硬上限：软上限调低之前打开的描述符照常有效，按软上限
+        /// 截断会把它们漏给子进程。
+        [[nodiscard]]
+        inline auto descriptor_limit() noexcept -> int
+        {
+            rlimit limit{};
+            if (::getrlimit(RLIMIT_NOFILE, &limit) == 0
+                && limit.rlim_max != RLIM_INFINITY)
+            {
+                return static_cast<int>(std::min<rlim_t>(
+                    limit.rlim_max,
+                    std::numeric_limits<int>::max()));
+            }
+            const auto count = ::sysconf(_SC_OPEN_MAX);
+            return count > 0 && count <= std::numeric_limits<int>::max()
+                       ? static_cast<int>(count)
+                       : -1;
+        }
+
+#if defined(__linux__) && defined(SYS_getdents64)
+        /// 按 /proc/self/fd 关掉真实打开着的描述符。fork 后不能 opendir
+        /// （分配内存、加锁），这里只用 open 和 getdents64 两个系统调用，
+        /// 目录描述符交给拥有型对象关。读不了 /proc 或读到一半出错返回
+        /// false，由调用方退回逐个关闭。
+        inline auto close_listed_fds(int report) noexcept -> bool
+        {
+            handle::Owned dir = handle::Owned::adopt(
+                ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (!dir.valid())
+            {
+                return false;
+            }
+            alignas(::dirent64) char buffer[4096];
+            for (;;)
+            {
+                const auto got = ::syscall(
+                    SYS_getdents64,
+                    dir.get(),
+                    buffer,
+                    sizeof(buffer));
+                if (got == 0)
+                {
+                    return true;
+                }
+                if (got < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                for (long offset = 0; offset < got;)
+                {
+                    const auto* entry =
+                        reinterpret_cast<const ::dirent64*>(buffer + offset);
+                    if (entry->d_reclen == 0 || offset + entry->d_reclen > got)
+                    {
+                        return false; // 条目被截断，不该发生
+                    }
+                    offset += entry->d_reclen;
+                    int fd = 0;
+                    for (const char* digit = entry->d_name; *digit; ++digit)
+                    {
+                        if (*digit < '0' || *digit > '9')
+                        {
+                            fd = -1; // "." 和 ".."
+                            break;
+                        }
+                        fd = fd * 10 + (*digit - '0');
+                    }
+                    if (fd > STDERR_FILENO && fd != report && fd != dir.get())
+                    {
+                        handle::Owned::adopt(fd).reset();
+                    }
+                }
+            }
+        }
+#endif
+
+        /// 只保留 0/1/2 和带 FD_CLOEXEC 的错误管道写端。fork 后不能使用
+        /// 会分配内存或加锁的 opendir/readdir。有 close_range 用它，其次
+        /// 按 /proc/self/fd 关，都没有才按上限逐个关。
+        inline void close_inherited_fds(int report, int limit) noexcept
+        {
+#if defined(__linux__) && defined(SYS_close_range)
+            if ((report == 3
+                 || ::syscall(
+                        SYS_close_range,
+                        3u,
+                        static_cast<unsigned>(report - 1),
+                        0u)
+                        == 0)
+                && ::syscall(
+                       SYS_close_range,
+                       static_cast<unsigned>(report) + 1,
+                       ~0u,
+                       0u)
+                       == 0)
+            {
+                return;
+            }
+#endif
+#if defined(__linux__) && defined(SYS_getdents64)
+            if (close_listed_fds(report))
+            {
+                return;
+            }
+#endif
+            for (int fd = STDERR_FILENO + 1; fd < limit; ++fd)
+            {
+                if (fd != report)
+                {
+                    handle::Owned::adopt(fd).reset();
+                }
+            }
+        }
+
+        // 只有驱动器的裸名才搜索 PATH。预先构造候选，保留相对目录，
+        // 让子进程在 chdir 后解析。用 execve，不对 ENOEXEC 隐式启动 shell。
+        [[nodiscard]]
+        inline auto executable_candidates(
+            const std::string& exe,
+            SpawnMode          mode) -> std::vector<std::string>
+        {
+            if (mode != SpawnMode::Driver || exe.contains('/'))
+            {
+                return {exe};
+            }
+            // PATH 里的空段按当前目录算，和 posix_spawnp 一致。
+            const auto path = cstd::get_env("PATH").value_or("/bin:/usr/bin");
+            std::vector<std::string> paths;
+            for_each_path_entry(
+                path,
+                [&](std::string_view dir)
+                {
+                    paths.push_back(
+                        dir.empty() ? exe : std::string{dir} + '/' + exe);
+                    return false;
+                });
+            return paths;
+        }
+
+        [[noreturn]]
+        inline void report_spawn_failure(int fd, int error) noexcept
+        {
+            while (::write(fd, &error, sizeof(error)) < 0 && errno == EINTR)
+            {
+            }
+            ::_exit(127);
+        }
+
+#endif
+
+        /** @brief 三种派生共用参数、重定向和描述符继承规则。
+         *         返回 0 表示已进入目标程序，非零为启动失败的 errno。 */
+        [[nodiscard]]
+        inline auto spawn_posix(
+            pid_t&                       pid,
+            const std::string&           exe,
+            std::span<const std::string> args,
+            SpawnMode                    mode,
+            int                          out,
+            int                          err = -1,
+            const std::string&           cwd = {}) -> int
+        {
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 2);
+            argv.push_back(const_cast<char*>(exe.c_str()));
+            for (const auto& arg : args)
+            {
+                argv.push_back(const_cast<char*>(arg.c_str()));
+            }
+            argv.push_back(nullptr);
+            auto* const env = native_environment();
+            const bool  driver = mode == SpawnMode::Driver;
+            const bool  detached = mode == SpawnMode::Detached;
+#if defined(CCG_POSIX_SPAWN_CLOSEFROM)
+            posix_spawn_file_actions_t actions;
+            int rc = ::posix_spawn_file_actions_init(&actions);
+            if (rc != 0)
+            {
+                return rc;
+            }
+            posix_spawnattr_t attr;
+            rc = ::posix_spawnattr_init(&attr);
+            if (rc != 0)
+            {
+                ::posix_spawn_file_actions_destroy(&actions);
+                return rc;
+            }
+            if (driver)
+            {
+                rc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+                if (rc == 0)
+                {
+                    rc = ::posix_spawnattr_setpgroup(&attr, 0);
+                }
+            }
+            else if (detached)
+            {
+                rc = ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+            }
+            if (rc == 0 && !cwd.empty())
+            {
+                rc = ::posix_spawn_file_actions_addchdir_np(
+                    &actions,
+                    cwd.c_str());
+            }
+            if (rc == 0 && mode != SpawnMode::Capture)
+            {
+                rc = ::posix_spawn_file_actions_addopen(
+                    &actions,
+                    STDIN_FILENO,
+                    "/dev/null",
+                    O_RDONLY,
+                    0);
+            }
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_adddup2(
+                    &actions,
+                    out,
+                    STDOUT_FILENO);
+            }
+            if (rc == 0 && err >= 0)
+            {
+                rc = ::posix_spawn_file_actions_adddup2(
+                    &actions,
+                    err,
+                    STDERR_FILENO);
+            }
+            if (rc == 0)
+            {
+                rc = ::posix_spawn_file_actions_addclosefrom_np(
+                    &actions,
+                    STDERR_FILENO + 1);
+            }
+            // 此分支只在支持 closefrom 的新 glibc 上使用。无 #! 的文本
+            // 直接返回 ENOEXEC，与回退的 execve 一致，不经 shell 重试。
+            if (rc == 0)
+            {
+                const auto spawn = driver ? ::posix_spawnp : ::posix_spawn;
+                rc =
+                    spawn(&pid, exe.c_str(), &actions, &attr, argv.data(), env);
+            }
+            ::posix_spawnattr_destroy(&attr);
+            ::posix_spawn_file_actions_destroy(&actions);
+            return rc;
+#else
+            PipePair control = make_pipe();
+            if (!control.valid())
+            {
+                return errno;
+            }
+            const int limit = descriptor_limit();
+            if (limit < 0)
+            {
+                return EINVAL;
+            }
+            handle::Owned input;
+            if (mode != SpawnMode::Capture)
+            {
+                input = redirect_fd(::open("/dev/null", O_RDONLY | O_CLOEXEC));
+                if (!input.valid())
+                {
+                    return errno;
+                }
+            }
+            const auto               paths = executable_candidates(exe, mode);
+            std::vector<const char*> candidates;
+            candidates.reserve(paths.size() + 1);
+            for (const auto& path : paths)
+            {
+                candidates.push_back(path.c_str());
+            }
+            candidates.push_back(nullptr);
+            auto*             next = candidates.data();
+            auto* const       arguments = argv.data();
+            const char* const dir = cwd.empty() ? nullptr : cwd.c_str();
+            const int         in = input.get();
+            const int         report = control.write.get();
+            pid = ::fork();
+            if (pid < 0)
+            {
+                return errno;
+            }
+            if (pid == 0)
+            {
+                if ((driver && ::setpgid(0, 0) < 0)
+                    || (detached && ::setsid() < 0) || (dir && ::chdir(dir) < 0)
+                    || (in >= 0 && ::dup2(in, STDIN_FILENO) < 0)
+                    || ::dup2(out, STDOUT_FILENO) < 0
+                    || (err >= 0 && ::dup2(err, STDERR_FILENO) < 0))
+                {
+                    report_spawn_failure(report, errno);
+                }
+                close_inherited_fds(report, limit);
+                int error = ENOENT;
+                while (*next)
+                {
+                    ::execve(*next++, arguments, env);
+                    if (errno == EACCES)
+                    {
+                        error = EACCES;
+                    }
+                    else if (errno != ENOENT && errno != ENOTDIR)
+                    {
+                        report_spawn_failure(report, errno);
+                    }
+                }
+                report_spawn_failure(report, error);
+            }
+            // exec 成功时 CLOEXEC 关闭最后一个写端。只有启动失败才有
+            // errno，不能误判目标程序本身返回的 127。
+            control.write.reset();
+            int     error = 0;
+            ssize_t got;
+            do
+            {
+                got = ::read(control.read.get(), &error, sizeof(error));
+            } while (got < 0 && errno == EINTR);
+            if (got == 0)
+            {
+                return 0;
+            }
+            if (got != static_cast<ssize_t>(sizeof(error)))
+            {
+                error = got < 0 ? errno : EIO;
+                ::kill(pid, SIGKILL);
+            }
+            while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR)
+            {
+            }
+            return error;
+#endif
         }
 
 #endif
@@ -147,7 +542,7 @@ export namespace cg::util::platform
      *         状态（平台无法表达时 exit_code 为 -1）。
      *
      * @internal
-     * 参数不得内嵌引号或 NUL（调用方早在到达这里之前就会拒绝）。Windows
+     * 参数不得内嵌 NUL。Windows
      * 分支逐参数做 UTF-8 → UTF-16 转换（hook 载荷以 UTF-8 JSON 到达）。
      * 两个分支里管道端一取到就交给拥有型对象：派生之后我方的写端显式
      * 复位（否则读端永远等不到文件尾），其余各端随作用域关闭。
@@ -158,12 +553,7 @@ export namespace cg::util::platform
         const std::vector<std::string>& args) -> std::optional<CaptureExecOut>
     {
 #if defined(_WIN32)
-        std::wstring cmdline = quote_for_command_line(exe.wstring());
-        for (const std::string& arg : args)
-        {
-            cmdline += L" ";
-            cmdline += quote_for_command_line(widen_utf8(arg));
-        }
+        std::wstring        cmdline = windows_command_line(exe.native(), args);
         SECURITY_ATTRIBUTES inheritable{
             sizeof(SECURITY_ATTRIBUTES),
             nullptr,
@@ -247,46 +637,39 @@ export namespace cg::util::platform
         {
             return std::nullopt;
         }
-        const std::string        exe_native = exe.native();
-        std::vector<std::string> storage;
-        storage.reserve(args.size() + 1);
-        storage.push_back(exe_native);
-        for (const std::string& arg : args)
-        {
-            storage.push_back(arg);
-        }
-        const pid_t pid = ::fork();
-        if (pid == 0)
-        {
-            // 子进程：我方的读端不要；写端挪到标准输出之后关闭，随即
-            // 执行新程序。
-            pipe.read.reset();
-            ::dup2(pipe.write.get(), STDOUT_FILENO);
-            pipe.write.reset();
-            std::vector<char*> argv;
-            argv.reserve(storage.size() + 1);
-            for (const std::string& arg : storage)
-            {
-                argv.push_back(const_cast<char*>(arg.c_str()));
-            }
-            argv.push_back(nullptr);
-            ::execv(exe_native.c_str(), argv.data());
-            ::_exit(127); // exec 失败：子进程内没有可为之事
-        }
-        if (pid < 0)
+        pid_t pid = -1;
+        if (detail::spawn_posix(
+                pid,
+                exe.native(),
+                args,
+                detail::SpawnMode::Capture,
+                pipe.write.get())
+            != 0)
         {
             return std::nullopt;
         }
         // 父进程只留读端：留着写端，读端永远等不到文件尾。
         pipe.write.reset();
         char    buffer[4096];
-        ssize_t got = 0;
-        while ((got = ::read(pipe.read.get(), buffer, sizeof(buffer))) > 0)
+        for (;;)
         {
-            captured.out.append(buffer, static_cast<std::size_t>(got));
+            const auto got = ::read(pipe.read.get(), buffer, sizeof(buffer));
+            if (got > 0)
+            {
+                captured.out.append(buffer, static_cast<std::size_t>(got));
+            }
+            else if (got == 0 || errno != EINTR)
+            {
+                break;
+            }
         }
         int status = 0;
-        if (::waitpid(pid, &status, 0) == pid && WIFEXITED(status))
+        pid_t waited;
+        do
+        {
+            waited = ::waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited == pid && WIFEXITED(status))
         {
             captured.exit_code = WEXITSTATUS(status);
         }
@@ -602,13 +985,16 @@ export namespace cg::util::platform
                     static_cast<long long>(::getpid()),
                     attempt);
                 handle::Owned fd = handle::Owned::adopt(
-                    ::open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
+                    ::open(
+                        name.c_str(),
+                        O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                        0600));
                 if (fd.valid())
                 {
                     // 先 unlink：父进程超时/退出都不会留下可被他人看到的
                     // 文件；描述符仍可读写，空间随最后一个引用关闭而释放。
                     ::unlink(name.c_str());
-                    return fd;
+                    return redirect_fd(fd.release());
                 }
                 if (errno != EEXIST)
                 {
@@ -637,6 +1023,29 @@ export namespace cg::util::platform
             return out;
         }
 
+        inline void reap_when_done(pid_t pid) noexcept
+        {
+            try
+            {
+                std::jthread waiter{
+                    [pid]
+                    {
+                        while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR)
+                        {
+                        }
+                    }};
+                waiter.detach();
+            }
+            catch (...)
+            {
+                // 资源耗尽无法启动线程时也不能阻塞或终止子进程。
+                // 若子进程已退出，尽可能在返回前回收。
+                while (::waitpid(pid, nullptr, WNOHANG) < 0 && errno == EINTR)
+                {
+                }
+            }
+        }
+
         /// capture_exec_timed 的 POSIX 分支：会话脱离与 fd 收窄的机制
         /// 说明随 capture_exec_timed 的文档块。
         [[nodiscard]]
@@ -656,125 +1065,21 @@ export namespace cg::util::platform
                 return result;
             }
 
-            // exec 失败哨兵：写端带 FD_CLOEXEC，exec 成功即在子进程里关闭，
-            // 父进程读端看到 EOF；失败时子进程先把 errno 写进来。没有它，
-            // fork 成功而 execv 失败会以 exit 127/空输出伪装成"已启动"。
-            PipePair   exec_ctl = make_pipe();
-            const bool have_exec_ctl = exec_ctl.valid();
-            if (have_exec_ctl)
-            {
-                (void)::fcntl(exec_ctl.read.get(), F_SETFD, FD_CLOEXEC);
-                (void)::fcntl(exec_ctl.write.get(), F_SETFD, FD_CLOEXEC);
-            }
-
-            const std::string        exe_native = exe.native();
-            std::vector<std::string> storage;
-            storage.reserve(args.size() + 1);
-            storage.push_back(exe_native);
-            for (const std::string& arg : args)
-            {
-                storage.push_back(arg);
-            }
-            const pid_t pid = ::fork();
-            if (pid == 0)
-            {
-                if (have_exec_ctl)
-                {
-                    exec_ctl.read.reset();
-                }
-                // 新会话：脱离父进程的进程组与控制终端，父进程退出后继续运行。
-                (void)::setsid();
-                handle::Owned dev_null =
-                    handle::Owned::adopt(::open("/dev/null", O_RDONLY));
-                if (dev_null.valid())
-                {
-                    ::dup2(dev_null.get(), STDIN_FILENO);
-                    if (dev_null.get() > STDERR_FILENO)
-                    {
-                        dev_null.reset();
-                    }
-                }
-                ::dup2(out_fd.get(), STDOUT_FILENO);
-                ::dup2(err_fd.get(), STDERR_FILENO);
-                if (out_fd.get() > STDERR_FILENO)
-                {
-                    out_fd.reset();
-                }
-                if (err_fd.get() > STDERR_FILENO)
-                {
-                    err_fd.reset();
-                }
-                // 关闭 3 号以上全部 fd：detached 子进程不得继承宿主的管道/套接
-                // 字写端，否则宿主读端要等后台 update 退出才见到 EOF。stdin/
-                // stdout/stderr 已换成 /dev/null 与临时文件。Linux 用
-                // /proc/self/fd 精确枚举；其它 POSIX 扫描 RLIMIT_NOFILE。
-                // 继承来的描述符不是这里取用的资源，逐个交给拥有型对象再
-                // 立即复位，是为了让关闭调用只出现在拥有者那里。
-#if defined(__linux__)
-                if (handle::OwnedPtr<DIR, handle::DirDeleter> fds =
-                        handle::OwnedPtr<DIR, handle::DirDeleter>::adopt(
-                            ::opendir("/proc/self/fd")))
-                {
-                    const int scan = ::dirfd(fds.get());
-                    while (const dirent* entry = ::readdir(fds.get()))
-                    {
-                        const int fd = std::atoi(entry->d_name);
-                        if (fd > STDERR_FILENO && fd != scan
-                            && (!have_exec_ctl || fd != exec_ctl.write.get()))
-                        {
-                            handle::Owned::adopt(fd).reset();
-                        }
-                    }
-                }
-                else
-#endif
-                {
-                    long limit = ::sysconf(_SC_OPEN_MAX);
-                    if (limit < 0 || limit > 65536)
-                    {
-                        limit = 65536;
-                    }
-                    for (int fd = STDERR_FILENO + 1;
-                         fd < static_cast<int>(limit);
-                         ++fd)
-                    {
-                        if (have_exec_ctl && fd == exec_ctl.write.get())
-                        {
-                            continue; // 哨兵写端：exec 成功时由 FD_CLOEXEC 关闭
-                        }
-                        handle::Owned::adopt(fd).reset();
-                    }
-                }
-                std::vector<char*> argv;
-                argv.reserve(storage.size() + 1);
-                for (const std::string& arg : storage)
-                {
-                    argv.push_back(const_cast<char*>(arg.c_str()));
-                }
-                argv.push_back(nullptr);
-                ::execv(exe_native.c_str(), argv.data());
-                if (have_exec_ctl)
-                {
-                    const int exec_errno = errno;
-                    (void)::write(
-                        exec_ctl.write.get(),
-                        &exec_errno,
-                        sizeof(exec_errno));
-                }
-                ::_exit(127);
-            }
-            if (have_exec_ctl)
-            {
-                // 父进程只留读端：自己攥着写端，读端就永远等不到文件尾。
-                exec_ctl.write.reset();
-            }
-            if (pid < 0)
+            pid_t pid = -1;
+            if (spawn_posix(
+                    pid,
+                    exe.native(),
+                    args,
+                    SpawnMode::Detached,
+                    out_fd.get(),
+                    err_fd.get())
+                != 0)
             {
                 return result;
             }
             result.started = true;
             result.child_pid = static_cast<std::int64_t>(pid);
-            // exec 前的关闭循环保证子进程只拿到 0/1/2。
+            // spawn_posix 保证新程序只拿到 0/1/2。
             result.restricted_handles = true;
 
             const auto start = std::chrono::steady_clock::now();
@@ -790,29 +1095,15 @@ export namespace cg::util::platform
                 }
                 if (waited < 0 && errno != EINTR)
                 {
-                    break; // 无法再观察（ECHILD 等）：按已分离处理
+                    // ECHILD 等情况下已不能等待，不能再按旧 PID 启动回收线程。
+                    result.timed_out = true;
+                    return result;
                 }
                 if (std::chrono::steady_clock::now() - start >= timeout)
                 {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds{5});
-            }
-            // 哨兵判定：4 字节 errno = execv 失败（子进程从未变成目标程序）；
-            // EOF（0 字节）或 EAGAIN（超时前还没轮到它 exec）都按已启动处理。
-            bool exec_failed = false;
-            if (have_exec_ctl)
-            {
-                int     exec_errno = 0;
-                ssize_t got = -1;
-                do
-                {
-                    got = ::read(
-                        exec_ctl.read.get(),
-                        &exec_errno,
-                        sizeof(exec_errno));
-                } while (got < 0 && errno == EINTR);
-                exec_failed = got == static_cast<ssize_t>(sizeof(exec_errno));
             }
             if (reaped)
             {
@@ -825,20 +1116,10 @@ export namespace cg::util::platform
             }
             else
             {
-                result.timed_out = true; // 不 kill、不 wait：让它跑完
-            }
-            if (exec_failed
-                || (!have_exec_ctl && reaped && result.exit_code == 127
-                    && result.out.empty() && result.err.empty()))
-            {
-                // 没有可观察的输出、且退出码正是 execv 失败约定值：保守地
-                // 报"未启动"，绝不向 hook 谎报"已入库"。
-                result.started = false;
-                result.timed_out = false;
-                result.exit_code = -1;
-                result.child_pid = 0;
-                result.out.clear();
-                result.err.clear();
+                // 只等待这个 PID。不能装全局 SIGCHLD 处理器，也不能
+                // 用 waitpid(-1) 抢走其他调用方要读取的退出状态。
+                result.timed_out = true;
+                reap_when_done(pid);
             }
             return result;
         }
@@ -875,7 +1156,8 @@ export namespace cg::util::platform
      * 存活的前提；job 不允许 breakaway 时回退到 CREATE_NO_WINDOW。
      * POSIX 分支：子进程在 exec 前 setsid()，脱离父进程的会话与控制
      * 终端，并关闭 3 号以上全部 fd（宿主的管道写端不得被后台子进程持
-     * 有）；父进程用 waitpid(WNOHANG) 轮询，不 kill、超时后不再 wait。
+     * 有）；父进程用 waitpid(WNOHANG) 轮询，不 kill。到点放弃等待后，一个只等
+     * 这个 pid 的线程负责回收，子进程退出后不留僵尸。
      */
     [[nodiscard]]
     inline auto capture_exec_timed(
@@ -884,12 +1166,7 @@ export namespace cg::util::platform
         std::chrono::milliseconds       timeout) -> TimedExecResult
     {
 #if defined(_WIN32)
-        std::wstring cmdline = quote_for_command_line(exe.wstring());
-        for (const std::string& arg : args)
-        {
-            cmdline += L" ";
-            cmdline += quote_for_command_line(widen_utf8(arg));
-        }
+        std::wstring cmdline = windows_command_line(exe.native(), args);
         return detail::capture_exec_timed_windows(cmdline, timeout);
 #else
         return detail::capture_exec_timed_posix(exe, args, timeout);

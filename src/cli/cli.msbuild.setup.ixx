@@ -4,19 +4,24 @@
  * @brief `ccg msbuild` 的准备段：输入与列表、配置清单的解析，
  *        逐配置的工作区路径与工具链发现。
  *
- * @internal Windows 专属的部分（解决方案成员查找、路径、工具链）包在
- *           条件编译里；列表、输入解析与配置清单保持平台中立。
+ * @internal 逐配置工作区与工具链发现仅在 Windows 编译。
+ *           列表、输入解析、成员查找与配置清单保持平台中立。
  */
 export module cg.cli.msbuild.setup;
 
 import std;
 import cg.util;
+import cg.msbuild.pipeline.configs;
+import cg.msbuild.pipeline.registry;
+import cg.msbuild.pipeline.hostfind;
+import cg.cli.parse.model;
+import cg.cli.parse.usage;
+#if defined(_WIN32)
 import cg.util.cstd;
-import cg.db;
-import cg.clang;
-import cg.msbuild;
-import cg.cli.parse;
+import cg.clang.compile_db.model;
+import cg.msbuild.pipeline.extract;
 import cg.cli.layout;
+#endif
 
 export namespace cg::cli
 {
@@ -85,8 +90,6 @@ export namespace cg::cli
             return 0;
         }
 
-#if defined(_WIN32)
-        // 参数类型 cg::msbuild::SlnProject 只在 Windows 分支定义。
         /** @brief 按工程名在解决方案成员清单里查找成员，找不到返回空指针。 */
         [[nodiscard]]
         auto find_sln_member(
@@ -99,7 +102,6 @@ export namespace cg::cli
                 &cg::msbuild::SlnProject::name);
             return member == members.end() ? nullptr : &*member;
         }
-#endif // defined(_WIN32)
 
         /** @brief 路径的扩展名（转小写后）是否等于给定的扩展名。 */
         [[nodiscard]]

@@ -11,10 +11,13 @@ export module cg.cli.config;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.cli.parse;
-import cg.cli.runners;
+import cg.db.schema;
+import cg.db.store;
+import cg.clang.loader;
+import cg.clang.capi.api;
+import cg.cli.parse.model;
+import cg.cli.parse.usage;
+import cg.cli.runners.engine;
 import cg.cli.layout;
 
 export namespace cg::cli
@@ -300,7 +303,7 @@ export namespace cg::cli
         ConfigReport::ConfigReport(const Invocation& inv)
             : store(open_store_read(inv))
         {
-            configured = store.meta("llvm_path");
+            configured = configured_llvm_path(store);
             recorded_path = store.meta("llvm_engine_path");
             recorded_version = store.meta("llvm_version");
         }
@@ -638,6 +641,8 @@ export namespace cg::cli
         auto ConfigWrite::set_llvm_path() -> int
         {
             std::error_code ec;
+            // value 与旧库中的 llvm_path 均是系统窄字符。先按原生路径解码，
+            // 再规范化 UTF-8，避免把双字节字符中的 0x5c 当成反斜杠。
             const fs::path  abs = fs::absolute(fs::path{value}, ec);
             if (ec || !fs::exists(abs, ec))
             {
@@ -645,12 +650,11 @@ export namespace cg::cli
                     std::format(
                         "llvm-path '{}' does not exist (expected an LLVM prefix "
                         "or the libclang library file)",
-                        value));
+                        cg::util::platform::native_to_utf8(value)));
             }
-            const std::string norm =
-                cg::util::norm_path(abs.lexically_normal().generic_string());
+            const std::string norm = cg::clang::engine::detail::normalized(abs);
             cg::db::GraphStore store = open_store_create(inv);
-            if (const auto old = store.meta("llvm_path");
+            if (const auto old = configured_llvm_path(store);
                 old.has_value() && *old == norm)
             {
                 std::println(
@@ -659,7 +663,9 @@ export namespace cg::cli
                     norm);
                 return 0;
             }
-            store.set_meta("llvm_path", norm);
+            store.set_meta(
+                "llvm_path",
+                cg::util::platform::fs_path_from_utf8(norm).string());
             std::println(std::cerr, "{}", llvm_path_set_advisory(norm));
             if (inv.json)
             {

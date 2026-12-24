@@ -1,31 +1,62 @@
-# cg_core：持有全部 src 模块单元的单一 OBJECT 库——自
-# 废除模块实现单元拆分以来，它们全部是
-# .ixx 接口（该拆分当年用来躲避的 C2801 修复已由
-# cmake/CcgC2801Workaround.cmake 接管）。
-# PUBLIC 的 CXX_MODULES 文件集：消费者（ccg、测试可执行文件）继承 BMI——
-# 与消费 sqlpp23 自家模块目标的形态一致（探针验证过）。
-# 唯一的经典源文件是下面两个 TU：yyjson 类型在 MSVC 上绝不能
-# 进入模块单元（util.json.bridge.cpp），
-# db.sqlpp.anchor.cpp 则锚定 sqlpp23 的内联静态量：非模板类的
-# 静态数据成员与命名空间级内联变量。
-# SEH 崩溃守卫重新以模块单元编译（util.guard.ixx）——它在
-# gnu-ABI 的 clang 工具链上书写 __try 所需的 -fms-extensions
-# 语言选项由 cmake/CcgUtils.cmake 全构建范围注入，因此整棵树的
-# 每个 pcm（含 CMake 合成的 std 模块）都携带同一种
-# LangOpts 形态。
-add_library(cg_core OBJECT
-    util/util.json.bridge.cpp
-    # 把 sqlpp23 的内联静态量（非模板类的静态数据成员与
-    # 命名空间级内联变量）锚进 cg_core 的经典 TU：MSVC 对模块
-    # 单元中仅供导入的内联变量只发出 UNDEF 引用，而 sqlpp23 的
-    # 模块目标文件永远到不了 ccg 的链接行
-    # （见 db.sqlpp.anchor.cpp 的头部注释）。
-    db/db.sqlpp.anchor.cpp
-    # SymBits 批量位运算内核，每档一个经典 TU：MSVC 没有
-    # 按函数的 target 属性，因此向量档只能
-    # 整个 TU 一起启用（下方按源文件施加架构旗标）。标量
-    # 档保持全构建基线，作为两个向量档的等价判定基准；
-    # 签名在 symbits.kernels.h。
+# 每层的 modules.cmake 声明相对本层目录的 .ixx 接口文件，PUBLIC
+# CXX_MODULES 文件集把编译好的模块传给消费者。原先分离实现单元所
+# 规避的 MSVC C2801 现由 cmake/CcgC2801Workaround.cmake 处理。
+# 非 Windows 按层创建静态库，测试可以只构建它需要的层。例如工具层
+# 测试不需要先编译数据库和索引器。Windows 所有层仍追加到 cg_core。
+function(ccg_layer _ccg_target layer)
+    if(WIN32)
+        set(_ccg_target cg_core)
+    else()
+        add_library(${_ccg_target} STATIC)
+        ccg_module_target(${_ccg_target})
+        target_link_libraries(${_ccg_target} PUBLIC ${ARGN})
+    endif()
+    include("${CMAKE_CURRENT_SOURCE_DIR}/${layer}/modules.cmake")
+endfunction()
+
+if(WIN32)
+    # MSVC 的模块单元不能直接引入 yyjson 的类型，故以普通 C++ 源文件
+    # 提供桥接。sqlpp23 的内联静态量在 MSVC 模块中只产生未定义引用，
+    # 而 sqlpp23 模块对象不随传递依赖进入最终链接。因此用 OBJECT 库
+    # 直接带上 db.sqlpp.anchor.cpp，确保这些静态量的定义在链接行中。
+    # Windows 的 GNU ABI Clang 还要求 util.guard 的 __try 与所有 PCM
+    # （包括合成的 std）使用相同语言选项，-fms-extensions 由 CcgUtils
+    # 在目录级统一设置，不能只对 util.guard 设置。
+    add_library(cg_core OBJECT util/util.json.bridge.cpp db/db.sqlpp.anchor.cpp)
+    ccg_module_target(cg_core)
+    target_link_libraries(cg_core PUBLIC cg::sqlite3 cg::libclang
+        cg::treesitter cg::treesitter_bash cg::pcre2 cg::xxhash
+        sqlpp23::sqlite3_module cpp_yyjson::cpp_yyjson)
+else()
+    find_package(Threads REQUIRED)
+endif()
+
+# tree-sitter 运行时与 Bash 语法库配对，后者提供 tree_sitter_bash。
+# PCRE2 为钩子提供正则引擎，xxHash 提供 XXH3。模块的全局片段需要
+# 从这些目标继承头文件目录和静态链接宏。POSIX 子进程和装载器还需要
+# 线程支持和动态库接口。
+ccg_layer(cg_util util cg::treesitter cg::treesitter_bash cg::pcre2 cg::xxhash
+          Threads::Threads ${CMAKE_DL_LIBS})
+# sqlpp23 的两个模块都是 OBJECT 库，必须直接链接才能带上 GCC 模块初始化函数。
+ccg_layer(cg_db db cg_util cg::sqlite3 sqlpp23::core_module sqlpp23::sqlite3_module)
+ccg_layer(cg_clang clang cg_util cg::libclang)
+ccg_layer(cg_extract extract cg_clang)
+ccg_layer(cg_analysis analysis cg_db cg_clang)
+ccg_layer(cg_graph graph cg_analysis cg_extract)
+ccg_layer(cg_msbuild msbuild cg_db)
+ccg_layer(cg_core cli cg_graph cg_msbuild)
+
+if(WIN32)
+    set(_kernel_target cg_core)
+else()
+    target_sources(cg_util PRIVATE util/util.json.bridge.cpp)
+    target_link_libraries(cg_util PRIVATE cpp_yyjson::cpp_yyjson)
+    set(_kernel_target cg_analysis)
+endif()
+# SymBits 的标量、AVX2、AVX-512 内核各用一个普通翻译单元。MSVC
+# 不支持逐函数指定 target，必须按文件启用指令集。标量实现保持基线
+# 指令集，既供不支持向量指令的处理器使用，也用来核对向量实现。
+target_sources(${_kernel_target} PRIVATE
     analysis/symbits.kernels.cpp
     analysis/symbits.kernels.avx2.cpp
     analysis/symbits.kernels.avx512.cpp)
@@ -43,30 +74,6 @@ else()
         analysis/symbits.kernels.avx512.cpp PROPERTIES
         COMPILE_OPTIONS "-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq")
 endif()
-ccg_module_target(cg_core)
-# 模块单元的清单分散在各层自己的子目录里：每个子目录的 modules.cmake
-# 把本层的单元追加进 cg_core，文件名相对该子目录，文件集的基准目录
-# 是 src。本文件只负责把清单包含进来；包含次序决定单元进入目标的
-# 次序。
-foreach(_ccg_layer IN ITEMS util db clang extract analysis graph msbuild cli)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/${_ccg_layer}/modules.cmake")
-endforeach()
-target_link_libraries(cg_core PUBLIC
-    cg::sqlite3
-    cg::libclang
-    # tree-sitter 运行时与官方 Bash 语法成对消费（cg.util.treesit
-    # 的 bash_language 链接期解析语法库符号 tree_sitter_bash）。
-    cg::treesitter
-    cg::treesitter_bash
-    # 钩子受限正则路径的匹配引擎：再导出单元在全局模块片段包含
-    # 引擎头文件，头文件路径与静态链接宏经目标公开。
-    cg::pcre2
-    # 查表哈希 xxh3 的来源：门面 cg.util.xxhash 在全局模块片段包含
-    # 库头文件，头文件路径经目标公开；库的源码文件由第三方接线编成
-    # 这个静态库。
-    cg::xxhash
-    sqlpp23::sqlite3_module
-    cpp_yyjson::cpp_yyjson)
 if(MSVC)
     # 存储层单元家族（src/db/db.store.*.ixx 一带）的模板实例化
     # （sqlpp23 表模型 + 全部 upsert 体型）在无优化的 Debug 配置下
@@ -190,8 +197,10 @@ target_link_libraries(ccg PRIVATE cg_core)
 # PATH 上。闭包从解析出的 LLVM 前缀推导（缺失
 # 条目以一行 STATUS 跳过——闭包因工具集/版本
 # 而异）。
-ccg_toolchain_dlls(_ccg_dlls)
-ccg_copy_dlls_after_build(ccg ${_ccg_dlls})
+if(WIN32)
+    ccg_toolchain_dlls(_ccg_dlls)
+    ccg_copy_dlls_after_build(ccg ${_ccg_dlls})
+endif()
 
 # 开发树摆齐：把两份 cshost 垫片 dll 拷到 ccg.exe 旁，与发布
 # 布局同形态——cg.util.cshost 的同目录直载因此对开发构建树同样

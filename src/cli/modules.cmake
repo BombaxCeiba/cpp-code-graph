@@ -1,5 +1,5 @@
 # 命令行层（cg.cli）的模块单元
-ccg_add_dir_modules(cg_core "${CMAKE_CURRENT_LIST_DIR}"
+ccg_add_dir_modules(${_ccg_target} "${CMAKE_CURRENT_LIST_DIR}"
     cli.parse.model.ixx
     cli.parse.usage.ixx
     cli.parse.opts.ixx

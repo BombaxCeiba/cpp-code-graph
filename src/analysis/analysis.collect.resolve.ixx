@@ -8,7 +8,10 @@
 export module cg.analysis.collect.resolve;
 
 import std;
-import cg.clang;
+import cg.clang.capi.model;
+import cg.clang.capi.cursor;
+import cg.clang.capi.type;
+import cg.clang.capi.instwalk;
 import cg.analysis.model;
 import cg.analysis.collect.common;
 import cg.analysis.collect.shape;

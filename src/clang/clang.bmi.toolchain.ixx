@@ -10,6 +10,7 @@ export module cg.clang.bmi.toolchain;
 import std;
 import cg.util;
 import cg.util.cstd;
+import cg.clang.loader;
 import cg.clang.driver;
 import cg.clang.bmi.model;
 
@@ -58,13 +59,12 @@ export namespace cg::clang
         [[nodiscard]]
         inline auto driver_prefix_of(const std::string& driver) -> std::string
         {
-            namespace fs = std::filesystem;
-            fs::path dir = fs::path{driver}.parent_path();
-            if (dir.filename() == "bin")
+            auto dir = tool_directory(cg::util::to_forward_slashes(driver));
+            if (dir.filename() == engine::driver_subdir)
             {
                 dir = dir.parent_path();
             }
-            return cg::util::norm_path(dir.lexically_normal().generic_string());
+            return engine::detail::normalized(dir);
         }
 
         [[nodiscard]]
@@ -160,8 +160,15 @@ export namespace cg::clang
         }
 
         /**
-         * @brief 以窄字符串参数运行工具（驱动器分区的进程运行器是宽字符串
-         * 引擎，此处每个探针都经它）。
+         * @brief 以 UTF-8 文本运行工具（BMI 工具链的每个探针都经它）。
+         *
+         * @internal 程序名、参数和工作目录三处是同一种编码：驱动器路径、
+         * include 根和编译数据库里的 directory 都是仓内的 UTF-8 拼写，原样
+         * 转交驱动器分区的 run_process。Windows 上任何一处改按系统
+         * 代码页解码，含中文的工作目录就会进错目录。
+         *
+         * cwd 由 CreateProcess 的 lpCurrentDirectory 逐子进程传递。调用方
+         * 绝不能以 chdir 模拟（线程池共享进程 cwd）。
          */
         [[nodiscard]]
         auto run_tool(
@@ -169,18 +176,7 @@ export namespace cg::clang
             const std::vector<std::string>& args,
             const std::string&              cwd = std::string{}) -> ProcResult
         {
-            std::vector<std::wstring> wide;
-            wide.reserve(args.size());
-            for (const std::string& a : args)
-            {
-                wide.push_back(to_wide(a));
-            }
-            // cwd 由 CreateProcess 的 lpCurrentDirectory 逐子进程传递；调用方
-            // 绝不能以 chdir 模拟（线程池共享进程 cwd）。
-            return run_process(
-                to_wide(exe),
-                wide,
-                cwd.empty() ? std::wstring{} : to_wide(cwd));
+            return run_process(exe, args, cwd);
         }
 
         /**
@@ -216,33 +212,14 @@ export namespace cg::clang
         }
 
         /**
-         * @brief 在 PATH 文本中扫 g++.exe（libstdc++ json 通道：clang 自己的
+         * @brief 在 PATH 文本中查找 g++（libstdc++ json 通道：clang 自己的
          * -print-file-name 在 MSYS2 上失败，g++ 为其安装作答）。
          */
         [[nodiscard]]
         auto gxx_on_path_from(const std::string& path_env) -> std::string
         {
-            namespace fs = std::filesystem;
-            if (path_env.empty())
-            {
-                return {};
-            }
-            std::error_code   ec;
-            std::string       entry;
-            std::stringstream env{path_env};
-            while (std::getline(env, entry, ';'))
-            {
-                if (entry.empty())
-                {
-                    continue;
-                }
-                const fs::path candidate = fs::path{entry} / "g++.exe";
-                if (fs::is_regular_file(candidate, ec))
-                {
-                    return candidate.lexically_normal().generic_string();
-                }
-            }
-            return {};
+            constexpr auto tool = cg::util::platform::executable_name("g++");
+            return engine::detail::tool_on_path(path_env, tool.data());
         }
 
         /**
@@ -670,7 +647,9 @@ export namespace cg::clang
                 .generic_string());
         for (const std::string& dir : cxx_include_dirs)
         {
-            if (dir == cxx_root)
+            // Clang 报告的搜索目录可能包含 ../ 或指向同一目录的符号链接。
+            std::error_code ec;
+            if (dir == cxx_root || fs::equivalent(dir, cxx_root, ec))
             {
                 StdModuleSource src;
                 src.stdlib_impl = "libstdc++";
@@ -770,21 +749,20 @@ export namespace cg::clang
             return *src;
         }
         std::string gxx;
-        if (const auto env = cg::util::cstd::get_env("CCG_GXX"))
+        if (const auto env = engine::path_environment("CCG_GXX"); !env.empty())
         {
-            gxx = cg::util::norm_path(*env);
+            gxx = cg::util::norm_path(env);
             std::error_code ec;
-            if (!fs::is_regular_file(fs::path{gxx}, ec))
+            if (!fs::is_regular_file(
+                    cg::util::platform::fs_path_from_utf8(gxx),
+                    ec))
             {
                 gxx.clear();
             }
         }
         if (gxx.empty())
         {
-            if (const auto env = cg::util::cstd::get_env("PATH"))
-            {
-                gxx = detail::gxx_on_path_from(*env);
-            }
+            gxx = detail::gxx_on_path_from(engine::path_environment("PATH"));
         }
         if (!gxx.empty())
         {

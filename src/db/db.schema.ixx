@@ -579,7 +579,7 @@ export namespace cg::db
     {
         CoordEvent       event = CoordEvent::Steal;
         std::string_view actor_holder;
-        std::string_view other_holder;
+        std::string_view other_holder{};
         std::int64_t     actor_pid = 0;
         std::int64_t     other_pid = 0;
         std::string_view reason;
@@ -1581,10 +1581,10 @@ export namespace cg::db
         std::span<const std::string> type_keys;
         int                          source = 0;
         int                          confidence = 3;
-        std::string_view             fallback_reason;
+        std::string_view             fallback_reason{};
         int                          param_index = -1;
-        std::string_view             related_var;
-        std::string_view             related_key;
+        std::string_view             related_var{};
+        std::string_view             related_key{};
     };
 
     /** @brief call_sites 写载荷（插入时未解析；resolution 由分析回填）。 */
@@ -1592,37 +1592,37 @@ export namespace cg::db
     {
         SymId                       caller_id = 0;
         std::optional<SymId>        callee_id = std::nullopt;
-        std::string_view            callee_key;
+        std::string_view            callee_key{};
         std::string_view            callee_name;
-        std::string_view            callee_ns;
-        std::string_view            callee_parent;
+        std::string_view            callee_ns{};
+        std::string_view            callee_parent{};
         std::optional<std::int64_t> callee_sig = std::nullopt;
         bool                        callee_const = false;
         std::optional<SymId>        method_id = std::nullopt;
-        std::string_view            method_key;
+        std::string_view            method_key{};
         bool                        is_virtual = false;
         bool                        qualified = false;
         bool                        indirect = false;
-        std::string_view            receiver_name;
+        std::string_view            receiver_name{};
         bool                        receiver_is_this = false;
-        std::string_view            receiver_owner_key;
+        std::string_view            receiver_owner_key{};
         std::optional<SymId>        static_type_id = std::nullopt;
         FileId                      file_id = 0;
         int                         line = 0;
         int                         col = 0;
-        std::string_view            arg_types;
-        std::string_view            arg_vars;
-        std::string_view            arg_call_keys;
-        std::string_view            arg_targets;
-        std::string_view            receiver_types;
-        std::string_view            receiver_static;
+        std::string_view            arg_types{};
+        std::string_view            arg_vars{};
+        std::string_view            arg_call_keys{};
+        std::string_view            arg_targets{};
+        std::string_view            receiver_types{};
+        std::string_view            receiver_static{};
         bool                        callee_resolved = false;
         bool                        resolved = false;
         int                         confidence = 3;
-        std::string_view            candidates;
-        std::string_view            fallback_reason;
-        std::string_view            callee_usr;
-        std::string_view            callee_expr;
+        std::string_view            candidates{};
+        std::string_view            fallback_reason{};
+        std::string_view            callee_usr{};
+        std::string_view            callee_expr{};
         int                         callee_param = -1;
         /** @brief 被调函数的声明在项目根之外（采集时写定；撞上既有行时后写
          *        覆盖先写）。 */

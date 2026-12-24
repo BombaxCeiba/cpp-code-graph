@@ -11,8 +11,7 @@ export module cg.cli.parse.parse.flags;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.graph;
+import cg.graph.traverse.model;
 import cg.cli.parse.model;
 import cg.cli.parse.usage;
 import cg.cli.parse.opts;
@@ -615,7 +614,8 @@ export namespace cg::cli::detail
             {
                 reject_for_command();
             }
-            inv.llvm_root = take_value();
+            // 仅转换这个来自窄 argv 的路径。档案中的 llvm_root 已是 UTF-8。
+            inv.llvm_root = cg::util::platform::native_to_utf8(take_value());
         }
         else if (name == "--clang-compile-flags")
         {

@@ -6,6 +6,7 @@ export module cg.test.util;
 import std;
 import cg.util;
 import cg.util.cpplex;
+import cg.util.treesit;
 import cg.util.cstd;
 import cg.test.harness;
 
@@ -886,6 +887,12 @@ namespace
         using cg::util::collapse_dot_segments;
         cg::test::check(
             r,
+            collapse_dot_segments("/proj/src/../inc/a.hpp") == "/proj/inc/a.hpp"
+                && collapse_dot_segments("/dir/../..") == "/"
+                && collapse_dot_segments("/../x.hpp") == "/x.hpp",
+            "absolute POSIX paths retain their root and cannot climb above it");
+        cg::test::check(
+            r,
             collapse_dot_segments("x:/ccg-fake/proj/src/../inc/animals.hpp")
                 == "x:/ccg-fake/proj/inc/animals.hpp",
             "absolute path: src/.. cancels");
@@ -1065,9 +1072,8 @@ namespace
             slow.out.empty() && slow.err.empty(),
             "the timeout path returns no half-read output");
 
-        // POSIX 上 fork 先成功、execv 后失败；exec 时关闭的哨兵
-        // 必须把它变成 started=false，而非幻影的
-        // "子进程跑过并以 127 退出"。Windows 上 CreateProcess 此处直接失败。
+        // 包括 POSIX 回退分支里 fork 成功、exec 失败的情况，启动失败都要
+        // 报 started=false，不能当作目标程序正常启动后以 127 退出。
         const platform::TimedExecResult missing = platform::capture_exec_timed(
             std::filesystem::path{"ccg-no-such-executable-for-tests"},
             {"arg"},
@@ -1093,9 +1099,8 @@ namespace
     }
 #endif
 
-    // 配置化子进程捕获原语 run_child 的行为测试。合一前的四份
-    // 骨架（驱动器讯问、vswhere 讯问、被包装 Rebuild、wrap 透传）全部
-    // 刻意差异参数化进了这一个原语；本套件按四种配置逐路钉行为——
+    // 普通参数表与 Windows 原始命令行的行为测试。覆盖驱动器讯问、
+    // vswhere 讯问、被包装 Rebuild 与 wrap 透传四种配置：
     // 捕获内容/派生失败/超时终止/环境块/透传，外加并发排水的死锁回归
     // （先灌 128 KiB stderr 再写唯一一行 stdout，顺序排水在此挂死）。
     void run_child_cases(R& r)
@@ -1111,11 +1116,11 @@ namespace
 
         // 捕获形态（vswhere 讯问配置）：两路捕获、空 stdin、无限等待。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline =
                 std::format(L"\"{}\" --ccg-test-sleep 5", exe.wstring());
             spec.stdin_mode = platform::ChildStdin::NullHandle;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.pipes_ok && run.started && !run.timed_out,
@@ -1134,11 +1139,11 @@ namespace
         // 派生失败路径：不存在的可执行必须报 started=false 且携带 OS
         // 错误码（wrap/被包装 Rebuild 的调用方把它编进各自的错误报告）。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.application =
                 std::wstring{L"ccg-no-such-run-child-target.exe"};
             spec.cmdline = L"\"ccg-no-such-run-child-target.exe\" --probe";
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.pipes_ok && !run.started && run.spawn_error != 0,
@@ -1150,9 +1155,10 @@ namespace
         // 到点终止，终止码是 TerminateProcess 的约定值 WAIT_TIMEOUT(258)。
         {
             platform::ChildRunSpec spec;
-            spec.cmdline =
-                std::format(L"\"{}\" --ccg-test-sleep 8000", exe.wstring());
-            spec.stdin_mode = platform::ChildStdin::EofPipe;
+            spec.argv = {
+                platform::fs_path_to_utf8(exe),
+                "--ccg-test-sleep",
+                "8000"};
             spec.kill_after = std::chrono::milliseconds{250};
             const auto begin = std::chrono::steady_clock::now();
             const platform::ChildRunResult run = platform::run_child(spec);
@@ -1179,8 +1185,7 @@ namespace
         // 挂到超时，两路各一条排水线程则完整收下两路。
         {
             platform::ChildRunSpec spec;
-            spec.cmdline =
-                std::format(L"\"{}\" --ccg-test-flood", exe.wstring());
+            spec.argv = {platform::fs_path_to_utf8(exe), "--ccg-test-flood"};
             const platform::ChildRunResult run = platform::run_child(spec);
             cg::test::check(
                 r,
@@ -1204,14 +1209,14 @@ namespace
             block += L"CCG_RUN_CHILD_PROBE=delivered-by-block";
             block.push_back(L'\0');
             block.push_back(L'\0'); // 双 NUL 结尾的 UNICODE 环境块
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline = std::format(
                 L"\"{}\" --ccg-test-echo-env CCG_RUN_CHILD_PROBE",
                 exe.wstring());
             spec.env_block = std::move(block);
             spec.stdin_mode = platform::ChildStdin::ParentHandle;
             spec.create_no_window = false;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.started && run.exit_code == 0
@@ -1222,12 +1227,12 @@ namespace
         // 透传形态（wrap 配置）：不建管道、不设 STARTF_USESTDHANDLES，
         // 退出码原样传播、两路输出零捕获。
         {
-            platform::ChildRunSpec spec;
+            platform::WindowsChildCommand spec;
             spec.cmdline =
                 std::format(L"\"{}\" --ccg-test-sleep 5", exe.wstring());
             spec.inherit_parent_stdio = true;
             spec.create_no_window = false;
-            const platform::ChildRunResult run = platform::run_child(spec);
+            const auto run = platform::run_windows_command(std::move(spec));
             cg::test::check(
                 r,
                 run.started && run.exit_code == 7,
@@ -1239,7 +1244,7 @@ namespace
                 "the passthrough shape captures nothing");
         }
 #else
-        cg::test::check(r, true, "run_child is Windows-only (skip)");
+        cg::test::check(r, true, "raw command line and stdio passthrough are Windows-only (skip)");
 #endif
     }
 
@@ -1262,21 +1267,26 @@ namespace
         const fs::path  marker = fs::path{"ccg-handle-isolation-marker.txt"};
         std::error_code ec;
         fs::remove(marker, ec);
-        const auto start = std::chrono::steady_clock::now();
         const auto ran = platform::capture_exec(
             exe,
             {"--ccg-test-spawn-sleeper", "1500", marker.generic_string()});
+        // 只量宿主交出结果到管道 EOF 的时间。Windows 首次加载测试程序及
+        // 其运行库可能已经超过 500 ms，不能把启动成本误算成管道泄漏。
+        const auto                     eof = std::chrono::steady_clock::now();
+        std::istringstream             reply{ran ? ran->out : std::string{}};
+        std::string                    status;
+        std::chrono::steady_clock::rep sent = 0;
+        const bool ready = (reply >> status >> sent) && status == "host-ok";
         const auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start);
+            eof.time_since_epoch() - std::chrono::steady_clock::duration{sent};
         cg::test::check(
             r,
-            ran.has_value() && ran->exit_code == 0
-                && ran->out.find("host-ok") != std::string::npos,
+            ran.has_value() && ran->exit_code == 0 && ready,
             "the host helper runs to completion");
         cg::test::check(
             r,
-            elapsed < std::chrono::milliseconds{500},
+            ready && elapsed >= std::chrono::milliseconds::zero()
+                && elapsed < std::chrono::milliseconds{500},
             "the host pipe reaches EOF well before the detached "
             "child finishes");
         cg::test::check(
@@ -2134,12 +2144,7 @@ namespace
             {
                 weight[i] = static_cast<int>((n - i) % 5); // 权重交错，非下标序
             }
-            std::vector<std::size_t> take_order;
-            std::mutex               order_mx;
-            pool::PoolRun            spec;
-            spec.count = n;
-            spec.requested = 3;
-            spec.before = [&](std::size_t a, std::size_t b)
+            const auto before = [&](std::size_t a, std::size_t b)
             {
                 // 全序谓词：权重降序，平局按下标升序。
                 if (weight[a] != weight[b])
@@ -2148,24 +2153,38 @@ namespace
                 }
                 return a < b;
             };
-            spec.task = [&](std::size_t i, int)
+            // 工人领取作业后才调用 task。多个工人争抢另一把记录锁的
+            // 顺序并不等于领取顺序。单工人验证全序，多工人各验自己的
+            // 子序列。两种情况下都检查每项作业恰好被领取一次。
+            for (const int workers : {1, 3})
             {
-                const std::scoped_lock lock{order_mx};
-                take_order.push_back(i);
-            };
-            pool::run(std::move(spec));
-            bool ordered = take_order.size() == n;
-            for (std::size_t k = 1; ordered && k < n; ++k)
-            {
-                const std::size_t prev = take_order[k - 1];
-                const std::size_t cur = take_order[k];
-                ordered = weight[prev] > weight[cur]
-                          || (weight[prev] == weight[cur] && prev < cur);
+                std::vector<std::vector<std::size_t>> orders(
+                    static_cast<std::size_t>(workers));
+                pool::PoolRun spec;
+                spec.count = n;
+                spec.requested = workers;
+                spec.before = before;
+                spec.task = [&](std::size_t i, int wid)
+                { orders.at(static_cast<std::size_t>(wid - 1)).push_back(i); };
+                pool::run(std::move(spec));
+                std::array<int, n> seen{};
+                for (const auto& order : orders)
+                {
+                    cg::test::check(
+                        r,
+                        std::ranges::is_sorted(order, before),
+                        "the before predicate drives each worker's pickup order");
+                    for (const auto i : order)
+                    {
+                        ++seen.at(i);
+                    }
+                }
+                cg::test::check(
+                    r,
+                    std::ranges::count(seen, 1)
+                        == static_cast<std::ptrdiff_t>(n),
+                    "the sorted queue delivers every job exactly once");
             }
-            cg::test::check(
-                r,
-                ordered,
-                "the before predicate drives the pickup order");
         }
 
         // 异常纪律（契约=任务体不抛、池不捕获）：任务体把异常面收编为
@@ -2645,10 +2664,7 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main(int argc, char* const* argv)
+extern "C++" int main(int argc, char* const* argv)
 {
     if (argc >= 3 && std::string_view{argv[1]} == "--ccg-test-sleep")
     {
@@ -2676,12 +2692,14 @@ export int main(int argc, char* const* argv)
                 cg::util::platform::executable_path(),
                 {"--ccg-test-sleep", ms, marker},
                 std::chrono::milliseconds{50});
-        if (!spawned.started)
+        if (!spawned.started || !spawned.timed_out)
         {
-            std::println(std::cerr, "host-spawn-failed");
+            std::println(std::cerr, "host-detach-failed");
             return 1;
         }
-        std::println("host-ok");
+        std::println(
+            "host-ok {}",
+            std::chrono::steady_clock::now().time_since_epoch().count());
         return 0;
     }
     if (argc >= 2 && std::string_view{argv[1]} == "--ccg-test-flood")

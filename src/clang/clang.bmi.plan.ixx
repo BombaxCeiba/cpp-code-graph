@@ -213,7 +213,7 @@ export namespace cg::clang
                     fs::create_directories(shim.parent_path(), ec);
                     std::error_code copy_ec;
                     fs::copy_file(
-                        fs::path{info.driver},
+                        cg::util::platform::fs_path_from_utf8(info.driver),
                         shim,
                         fs::copy_options::overwrite_existing,
                         copy_ec);

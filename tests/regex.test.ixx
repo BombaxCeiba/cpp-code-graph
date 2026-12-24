@@ -752,7 +752,9 @@ namespace
             second->full_match("run_update") == rx::Outcome::Hit
                 && second->full_match("zzz") == rx::Outcome::Miss,
             "move: move assignment replaces the old pattern");
-        *second = std::move(*second);
+        // 经别名触发自移动，验证两端指向同一对象时仍保留匹配器。
+        auto& alias = *second;
+        *second = std::move(alias);
         cg::test::check(
             r,
             second->full_match("run_update") == rx::Outcome::Hit,
@@ -819,7 +821,4 @@ namespace
 
 } // namespace
 
-// 用 module-unit main 是有意为之：项目每个源文件都是具名模块单元；普通
-// TU 的 main 会破坏这项全模块政策。
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module)
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

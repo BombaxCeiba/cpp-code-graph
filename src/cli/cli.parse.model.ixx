@@ -7,10 +7,8 @@
 export module cg.cli.parse.model;
 
 import std;
-import cg.util;
-import cg.util.cstd;
-import cg.db;
-import cg.graph;
+import cg.db.schema;
+import cg.graph.traverse.model;
 
 export namespace cg::cli
 {
@@ -74,7 +72,7 @@ export namespace cg::cli
         std::string db_path;     // 解析后的库文件（<folder>/<config>/ccg.db）
         std::string layout_root; // 解析后的产出文件夹（hook 子进程转发用）
         std::string compile_db;  // index：显式 --compile-commands
-        std::string llvm_root;   // index：显式 --llvm-root 前缀
+        std::string llvm_root;   // index/update：--llvm-root 前缀，内部用 UTF-8
         std::string from_file;   // changes：--from-file 清单路径
         /**
          * index/update/msbuild：--clang-compile-flags（可重复）累计的注入

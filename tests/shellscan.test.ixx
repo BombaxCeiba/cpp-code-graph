@@ -31,6 +31,8 @@ export module cg.test.shellscan;
 
 import std;
 import cg.util;
+import cg.util.cshost;
+import cg.util.shellscan;
 import cg.util.json;
 import cg.test.harness;
 
@@ -198,12 +200,22 @@ namespace
     {
         if (!engine_ready())
         {
+#if defined(_WIN32)
             // 环境断言：本仓支持的 Windows 环境必有 5.1 主路径；完全无引擎
             // 时记录一条可见说明而非静默通过。
             cg::test::check(
                 r,
                 false,
                 std::format("降级链诊断: {}", host::last_detail()));
+#else
+            for (const mx::MatrixCase& c : mx::ps_cases)
+            {
+                const auto out = scan::extract_ps_queries(c.cmd);
+                cg::test::check(r, out.requests.empty() && out.skip.empty()
+                                       && out.skip_all.empty(),
+                                "无 PowerShell 引擎时不生成搜索请求或诊断");
+            }
+#endif
             return;
         }
         for (const mx::MatrixCase& c : mx::ps_cases)
@@ -437,12 +449,15 @@ namespace
                 r,
                 host::last_route() == host::Route::None,
                 "全禁后路由为 None");
+#if defined(_WIN32)
             cg::test::check(
                 r,
                 std::string_view{host::last_detail()}.find("none")
                     != std::string_view::npos,
                 std::format("诊断含 none: {}", host::last_detail()));
+#endif
         }
+#if defined(_WIN32)
         // 解除注入并复位：本机环境应恢复出可用路由（5.1 主路径兜底）。
         {
             host::reset_for_tests();
@@ -470,6 +485,12 @@ namespace
                     "禁 hostfxr 后路由=5.1: 诊断 {}",
                     host::last_detail()));
         }
+#else
+        host::reset_for_tests();
+        cg::test::check(r, !host::parse_via_engine("sls foo").has_value()
+                               && host::last_route() == host::Route::None,
+                        "非 Windows 平台复位后仍无 CLR 路由");
+#endif
         // 复原（不污染进程内后续使用；矩阵组已在前面跑完）。
         host::reset_for_tests();
         static_cast<void>(
@@ -493,6 +514,7 @@ namespace
         &bash_prescreen_cases};
     void store_refresh_cases(R& r)
     {
+        (void)r;
 #if defined(_WIN32)
         // 商店版复制缓存的时间戳自刷新（任务书钉死的行为）：篡改缓存中
         // pwsh.exe 的 LastWriteTime 后，下一次引擎使用必须整目录重摆
@@ -594,6 +616,7 @@ namespace
     // cshost 对象协议（垫片在场时跑）：双侧生命周期与协议错误面。
     // ------------------------------------------------------------------
 
+#if defined(_WIN32)
     /// 命名实参表的便捷构造（ObjCall 的 "script" 实参）。
     [[nodiscard]]
     auto script_argv(std::string_view script) -> std::vector<host::ObjArg>
@@ -661,6 +684,7 @@ namespace
         host::Face   face_;
         std::int32_t token_;
     };
+#endif
 
     /**
      * 生命周期与引用计数：往返三件、计数归零才真析构、孤儿释放
@@ -669,6 +693,7 @@ namespace
      */
     void csobj_lifecycle_cases(R& r)
     {
+        (void)r;
 #if defined(_WIN32)
         if (!engine_ready())
         {
@@ -866,6 +891,7 @@ namespace
      */
     void csobj_line7_cases(R& r)
     {
+        (void)r;
 #if defined(_WIN32)
         if (!engine_ready())
         {
@@ -920,6 +946,7 @@ namespace
      */
     void csobj_concurrent_cases(R& r)
     {
+        (void)r;
 #if defined(_WIN32)
         if (!engine_ready())
         {
@@ -988,7 +1015,4 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named_module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

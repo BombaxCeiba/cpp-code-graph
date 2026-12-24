@@ -29,7 +29,7 @@
 #
 # 一个文件的两副面孔（llvm-e2e.cmake 模式）：
 #   从 tests/CMakeLists.txt INCLUDE 进来 -> 注册 ccg_bmi_e2e ctest
-#   经 cmake -P bmi-e2e.cmake <ccg.exe> <work-dir> 运行。
+#   经 cmake -P bmi-e2e.cmake <ccg> <work-dir> 运行。
 
 if(NOT CMAKE_SCRIPT_MODE_FILE)
     add_test(NAME ccg_bmi_e2e
@@ -47,7 +47,7 @@ endif()
 
 if(NOT DEFINED CMAKE_ARGV4)
     message(FATAL_ERROR
-        "bmi-e2e.cmake: expected <ccg.exe> <work-dir>")
+        "bmi-e2e.cmake: expected <ccg> <work-dir>")
 endif()
 set(exe  "${CMAKE_ARGV3}")
 set(work "${CMAKE_ARGV4}")
@@ -449,6 +449,24 @@ message(STATUS "bmi-e2e: M8c parallel vs serial byte-identical artifacts")
 set(m8c "${work}/m8c")
 gen_mixed("${m8c}")
 set(m8cdb "${m8c}/compile_commands.json")
+# Linux 上 Clang 23 重编 libstdc++ 16 的 std.cc，即使串行也可能生成
+# 不同的 PCM 字节。只在这组对照中固定两个模块的源码，保留 std.compat
+# 对 std 的依赖，清单和全部七个 PCM 仍按原始字节比较。
+if(NOT WIN32)
+    set(_saved_std "$ENV{CCG_STD_SOURCE}")
+    set(_saved_compat "$ENV{CCG_STD_COMPAT_SOURCE}")
+    file(WRITE "${work}/std.cppm" [[
+export module std;
+export namespace std { using size_t = decltype(sizeof(0)); }
+]])
+    file(WRITE "${work}/std.compat.cppm" [[
+export module std.compat;
+export import std;
+export using std::size_t;
+]])
+    set(ENV{CCG_STD_SOURCE} "${work}/std.cppm")
+    set(ENV{CCG_STD_COMPAT_SOURCE} "${work}/std.compat.cppm")
+endif()
 # 串行门控轮（CCG_BMI_SERIAL=1）：同一任务体、主线程逐个执行。
 execute_process(COMMAND ${CMAKE_COMMAND} -E env CCG_BMI_SERIAL=1
                         "${exe}" index "${m8c}" --compile-commands "${m8cdb}"
@@ -469,6 +487,12 @@ if(NOT _m8c_mn EQUAL 1)
 endif()
 file(READ "${_m8c_manifest}" _m8c_manifest_serial)
 file(GLOB _m8c_pcms "${work}/m8c/bmi-self-*/*/*/*.pcm")
+if(NOT WIN32)
+    list(LENGTH _m8c_pcms _m8c_count)
+    if(NOT _m8c_count EQUAL 7 OR NOT _m8c_serial_built EQUAL 7)
+        message(FATAL_ERROR "bmi-e2e [M8c]: expected five interfaces plus std and std.compat, built ${_m8c_serial_built}, found ${_m8c_count}")
+    endif()
+endif()
 list(SORT _m8c_pcms)
 set(_m8c_serial_blobs "")
 foreach(_p ${_m8c_pcms})
@@ -513,6 +537,10 @@ ccg_run(index "${m8c}" --compile-commands "${m8cdb}"
 expect_rc(0 "M8c third no-flag run exit")
 expect_out("skipped: all" "M8c parallel-produced cache is fully reused")
 expect_err("0 built," "M8c BMI note confirms full reuse")
+if(NOT WIN32)
+    set(ENV{CCG_STD_SOURCE} "${_saved_std}")
+    set(ENV{CCG_STD_COMPAT_SOURCE} "${_saved_compat}")
+endif()
 
 # ------------------------------------------------------------- M8h --
 message(STATUS "bmi-e2e: M8h unified concurrency limit end to end")

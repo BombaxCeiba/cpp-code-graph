@@ -12,7 +12,7 @@ export module cg.analysis.propagate.slots;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
 import cg.analysis.model;
 import cg.analysis.snapshot;
 import cg.analysis.propagate.model;

@@ -12,7 +12,8 @@
 export module cg.analysis.propagate.model;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.typeset;
 import cg.analysis.model;
 import cg.analysis.snapshot;
 

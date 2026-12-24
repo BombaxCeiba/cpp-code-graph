@@ -1,18 +1,6 @@
 module;
 // std::system（vcvars 手工复核块需要）经全局模块片段包含。
 #include <cstdlib>
-// 引擎切换用例要按模块名取副本引擎的句柄（GetModuleHandleExW/
-// GetModuleHandleW）。两个防御宏挡掉 min/max 宏与冗余声明；
-// rpcndr.h 随 windows.h 进入并会把 interface 定义为宏，本单元
-// 有以 interface 为名的形参与成员访问，紧随包含之后撤销该宏。
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#undef interface
 
 export module cg.test.clang;
 
@@ -26,7 +14,7 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.clang;
-import cg.graph;
+import cg.graph.build.diagnostics;
 import cg.test.harness;
 
 namespace
@@ -486,6 +474,10 @@ namespace
             cc::clang_version_token("clang version 22.1.3\nTarget: ...")
                 == "22.1.3",
             "token ends at the newline");
+        cg::test::check(
+            r,
+            cc::clang_version_token("Debian clang version 19.1.7") == "19.1.7",
+            "a distribution prefix preserves the clang version token");
         cg::test::check(
             r,
             cc::clang_version_token("clang version ").empty(),
@@ -2545,12 +2537,14 @@ namespace
             "byte-identical");
     }
 
-    /// token 是否以大小写不敏感的 .exe 结尾（引擎可执行路径的形状）。
+    /// 同时识别 .exe 路径和不带扩展名的 Clang 驱动器。
     [[nodiscard]]
     auto exe_shaped_token(const std::string& a) -> bool
     {
-        return a.size() >= 4
-               && cg::util::ascii_iequals(a.substr(a.size() - 4), ".exe");
+        const auto name = cg::util::path_basename(a);
+        return name == "clang" || name == "clang++" || name == "clang-cl"
+               || (name.size() >= 4
+                   && cg::util::ascii_iequals(name.substr(name.size() - 4), ".exe"));
     }
 
     /// 参数向量里是否没有任何引擎可执行路径 token。
@@ -2907,6 +2901,28 @@ namespace
 #else
         cg::test::check(r, true, "flood stub absent on this platform (skip)");
 #endif
+    }
+
+    // 子进程只能通过传入的相对文件名读到这个目录里的标记。
+    // 参数或工作目录只要有一个按错误的代码页解码，读取都会失败。
+    void driver_run_tool_utf8(R& r)
+    {
+        namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
+        const cg::test::ScratchDir dir{
+            fs::temp_directory_path()
+            / plat::fs_path_from_utf8(
+                "ccg-工作目录-" + std::to_string(plat::make_nonce()))};
+        const std::string arg = "中文 参数.cpp";
+        dir.put(dir.base / plat::fs_path_from_utf8(arg), "probe");
+        const auto result = cc::detail::run_tool(
+            plat::fs_path_to_utf8(plat::executable_path()),
+            {"--check-relative-file", arg},
+            plat::fs_path_to_utf8(dir.base));
+        cg::test::check(
+            r,
+            result.started && result.exit_code == 0,
+            "run_tool preserves UTF-8 arguments and working directory");
     }
 
     void driver_discovery(R& r)
@@ -3670,7 +3686,8 @@ namespace
         cg::test::check(
             r,
             out.good(),
-            std::string{"fake engine entry created: "} + p.generic_string());
+            std::string{"fake engine entry created: "}
+                + cg::util::platform::fs_path_to_utf8(p));
     }
 
     /// 建出假驱动条目文件（含父目录）并断言创建成功。
@@ -3763,22 +3780,6 @@ namespace
         fs::create_directories(fs::path{root_empty}, ec);
 
         const std::string& path_c = dir_c;
-        const auto         throws_with = [&](const std::string& configured,
-                                             const std::string& env,
-                                             const std::string& paths,
-                                             std::string_view   needle)
-        {
-            try
-            {
-                (void)cc::engine::resolve_library_from(configured, env, paths);
-            }
-            catch (const std::runtime_error& e)
-            {
-                return std::string_view{e.what()}.find(needle)
-                       != std::string_view::npos;
-            }
-            return false;
-        };
 
         // r1：配置成文件者胜过环境变量与发现。
         cg::test::check(
@@ -3857,6 +3858,56 @@ namespace
             r,
             resolve_throws_with("", "", dir_d, "driver"),
             "driver without a library fails naming the driver");
+
+        // 先只有 lib64，再逐个补齐更优先的目录。PATH 发现从驱动旁开始，
+        // 不能因为前缀根也有库就改变选择。
+        namespace plat = cg::util::platform;
+        const fs::path prefix = proj.base / plat::fs_path_from_utf8("工具 链");
+        const std::string root =
+            cg::util::norm_path(plat::fs_path_to_utf8(prefix));
+        const std::string bin = root + "/bin";
+        const std::string lib64 = root + "/lib64/" + lib;
+        touch_fake_entry(r, prefix / "bin" / driver);
+        touch_fake_entry(r, prefix / "lib64" / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, root_b, path_c) == lib64
+                && cc::engine::resolve_library_from("", root, path_c) == lib64
+                && cc::engine::resolve_library_from("", "", bin + "/.")
+                       == lib64,
+            "configured, environment and PATH roots find the UTF-8 lib64 layout");
+        cg::test::check(
+            r,
+            driver_chain_of("", lib64, root_a, path_c) == bin + "/" + driver,
+            "a lib64 engine selects its bin driver before environment and PATH");
+        constexpr auto scanner = plat::executable_name("clang-scan-deps");
+        touch_fake_entry(r, prefix / "bin" / scanner.data());
+        const std::string driver_path = bin + "/" + driver;
+        cg::test::check(
+            r,
+            cc::detail::driver_prefix_of(driver_path) == root
+                && cc::detail::find_scan_deps(driver_path)
+                       == bin + "/" + scanner.data(),
+            "the UTF-8 driver path also locates its prefix and dependency scanner");
+        touch_fake_entry(r, prefix / "lib" / lib);
+        const std::string in_lib = root + "/lib/" + lib;
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == in_lib
+                && cc::engine::resolve_library_from("", "", bin) == in_lib,
+            "lib retains priority over lib64");
+        touch_fake_entry(r, prefix / "bin" / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == bin + "/" + lib,
+            "bin retains priority over both library directories");
+        touch_fake_entry(r, prefix / lib);
+        cg::test::check(
+            r,
+            cc::engine::resolve_library_from(root, "", "") == root + "/" + lib
+                && cc::engine::resolve_library_from("", "", bin)
+                       == bin + "/" + lib,
+            "explicit roots and PATH drivers each prefer their adjacent library");
     }
 
     void engine_load_identity(R& r)
@@ -3871,13 +3922,16 @@ namespace
         std::error_code   ec;
         cg::test::check(
             r,
-            !loaded.empty() && fs::is_regular_file(loaded, ec),
+            !loaded.empty()
+                && fs::is_regular_file(
+                    cg::util::platform::fs_path_from_utf8(loaded),
+                    ec),
             "loaded engine path is recorded and exists");
         const std::string version = cc::libclang_version();
         cg::test::check(
             r,
-            version.starts_with("clang version"),
-            "engine version string captured at load");
+            !cc::clang_version_token(version).empty(),
+            "engine version captured at load has a clang version token");
 
         // 拼写成已加载文件的配置根解析到它自身。
         cg::test::check(
@@ -3913,7 +3967,7 @@ namespace
         bool refused = false;
         try
         {
-            cc::load_clang_library(other.generic_string());
+            cc::load_clang_library(cg::util::platform::fs_path_to_utf8(other));
         }
         catch (const std::runtime_error&)
         {
@@ -4032,12 +4086,14 @@ namespace
     // 同一进程的两个索引尾巴之间静默切换（按库世界观，
     // 例如 `ccg msbuild --all`）；为前一引擎建的驱动缓存
     // 必须丢弃，否则新引擎用旧补充解析。
-    // 切换时加载真实库的副本，旁边放一个驱动形状的
+    // 切换时从临时路径加载真实库，旁边放一个驱动形状的
     // 标记文件：代码相同、安装锚点不同，重定键
     // 因此只能经解析出的驱动路径观察到。
     void driver_cache_rekeys_on_engine_switch(R& r)
     {
         namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
+#if defined(_WIN32)
         // 启动清扫：%TEMP% 下历史轮残留的 ccg-rekey-* 目录在此
         // 尽力删除（remove_all、失败静默）。残留多数是 OS 装载器
         // 句柄散尽延迟留下的空壳，正常可删；仍处删除挂起的删不
@@ -4052,8 +4108,8 @@ namespace
             {
                 std::error_code kind_ec;
                 if (!entry.is_directory(kind_ec)
-                    || entry.path().filename().string().rfind("ccg-rekey-", 0)
-                           != 0)
+                    || !plat::fs_path_to_utf8(entry.path().filename())
+                            .starts_with("ccg-rekey-"))
                 {
                     continue;
                 }
@@ -4071,6 +4127,7 @@ namespace
                 swept,
                 unlinked);
         }
+#endif
         // 引擎由之前跑过的任一测试加载（某个 Index，或
         // 此处的显式加载——对已加载路径幂等）。
         cc::load_clang_library(cc::engine::resolve_library(""));
@@ -4097,11 +4154,20 @@ namespace
                 cc::engine::discovery_driver_names[0]};
             const fs::path lib_copy =
                 proj.base / std::string{cc::engine::library_file_name};
+            const std::string copy_path = plat::fs_path_to_utf8(lib_copy);
+            const fs::path    original_file = plat::fs_path_from_utf8(original);
+#if defined(_WIN32)
             fs::copy_file(
-                fs::path{original},
+                original_file,
                 lib_copy,
                 fs::copy_options::overwrite_existing,
                 ec);
+#else
+            // 这里只验证引擎路径改变后驱动缓存是否更新。符号链接让安装
+            // 目录不同，仍可复用同一份 libclang，不要求两份引擎同时加载。
+            fs::create_symlink(fs::absolute(original_file), lib_copy, ec);
+#endif
+            cg::test::check(r, !ec, "temporary engine path created");
             // 副本旁的驱动形状标记：选择只探测
             // 存在性，所以副本的安装解析到它。
             {
@@ -4112,7 +4178,7 @@ namespace
             bool switched = true;
             try
             {
-                cc::load_clang_library(lib_copy.generic_string());
+                cc::load_clang_library(copy_path);
             }
             catch (const std::exception&)
             {
@@ -4125,8 +4191,17 @@ namespace
                     r,
                     cg::util::norm_path(d2)
                         == cg::util::norm_path(
-                            (proj.base / driver_name).generic_string()),
+                            plat::fs_path_to_utf8(proj.base / driver_name)),
                     "driver cache re-keys onto the switched engine");
+#if defined(_WIN32)
+                // 只记下引擎已持有的那次加载，切回成功后才能接管它。
+                void* copy_handle = nullptr;
+                {
+                    auto&                  state = cc::detail::engine_state();
+                    const std::scoped_lock lock{state.mutex};
+                    copy_handle = state.library;
+                }
+#endif
                 // 回到真实安装：缓存再次重定键，进程留在真实
                 // 驱动上供后续测试使用。切回必须先于副本卸载——
                 // 进程级引擎状态（当前引擎路径与无锁分发表）在
@@ -4137,39 +4212,34 @@ namespace
                     r,
                     cc::driver_info().driver == d1,
                     "switching back restores the original driver");
+#if defined(_WIN32)
                 // 卸载副本引擎模块，解除 Windows 对副本文件的
                 // 加载锁，TempProj 析构才删得掉目录。安全前提：
                 // 副本生存期内只有引擎加载路径触达过它——版本
                 // 查询与崩溃恢复开关，从未创建 Index 或翻译单元
                 // （引擎切换本身要求 Index 计数归零才放行），副
                 // 本内无存活 clang-c 对象；进程引擎此刻已锚回真
-                // 实安装。副本恰被引擎加载一次，取句柄不增引用，
-                // 拥有者析构时卸载一次即解除映射。
+                // 实安装。副本恰被引擎加载一次，拥有者析构时卸载一次即解除映射。
                 {
-                    // 模块句柄直接由拥有者接住：作用域结束时卸载副本。
-                    cc::dylib::Library copy_owner;
+                    const auto copy_owner =
+                        cc::dylib::Library::adopt(copy_handle);
                     cg::test::check(
                         r,
-                        GetModuleHandleExW(
-                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            fs::path{lib_copy.generic_string()}
-                                .wstring()
-                                .c_str(),
-                            reinterpret_cast<HMODULE*>(
-                                copy_owner.release_and_get_address_of()))
-                                != 0
-                            && copy_owner.get() != nullptr,
+                        copy_owner.get() != nullptr
+                            && cc::dylib::is_mapped(copy_path),
                         "the copy engine module stays mapped before unload");
                 }
                 cg::test::check(
                     r,
-                    GetModuleHandleW(
-                        fs::path{lib_copy.generic_string()}.wstring().c_str())
-                        == nullptr,
+                    !cc::dylib::is_mapped(copy_path),
                     "the copy engine module is unloaded");
+#endif
             }
             else
             {
+#if !defined(_WIN32)
+                cg::test::check(r, false, "the engine symlink must load");
+#endif
                 cg::test::check(
                     r,
                     cc::driver_info().driver == d1,
@@ -4204,7 +4274,7 @@ namespace
                 "has live entries after unload (delete-pending entries "
                 "and empty/delete-pending dirs are tolerated; waited {} "
                 "retries)",
-                temp_base.string(),
+                plat::fs_path_to_utf8(temp_base),
                 gone_retries));
         // 断言已判文件级干净，这里再尽力把空壳/挂起目录本身删
         // 掉：句柄此刻若已散尽，%TEMP% 当轮即全净；仍挂起则留给
@@ -4243,59 +4313,27 @@ namespace
         return true;
     }
 
-    /** @brief 按模块名判断一个库此刻是否映射在本进程里。 */
-    [[nodiscard]]
-    auto module_is_mapped(const std::wstring& module_name) -> bool
-    {
-        return GetModuleHandleW(module_name.c_str()) != nullptr;
-    }
-
     /**
      * @brief 动态库句柄拥有者的生命周期：装得进但没有引擎导出的库，符号
      *        解析抛出之后必须已经卸载；移动之后只有目标持有库；交出所有
      *        权之后拥有者不再卸载。
      *
      * @internal
-     * 输入取系统目录里平时不会被本进程加载的小型系统库，位置从系统根的
-     * 环境变量推导（不写机器绝对路径）。用按模块名取句柄的调用判断库是
-     * 否映射在进程里：解析失败之后它必须已经不在。候选库本来就被映射着
-     * 时观察不到卸载，换下一个候选；都不合适时整组跳过。交出去的句柄重
-     * 新交给拥有者收尾，测试里不写卸载调用。
+     * 测试库只导出 ccg_dylib_probe，按构建提供的绝对路径装载和查询。
+     * 交出去的句柄重新交给拥有者收尾，测试里不写卸载调用。
      */
     void library_owner_lifecycle(R& r)
     {
-#if defined(_WIN32)
-        const auto system_root = cg::util::cstd::get_env("SystemRoot");
-        if (!system_root.has_value())
+        if constexpr (!cc::dylib::can_query_mapping)
         {
-            std::println("library_owner_lifecycle: skip, SystemRoot is unset");
+            std::println("library_owner_lifecycle: skip, no mapping query");
             return;
         }
-        const std::filesystem::path system_dir =
-            std::filesystem::path{*system_root} / "System32";
-        std::filesystem::path candidate;
-        for (const wchar_t* name :
-             {L"version.dll", L"winmm.dll", L"msimg32.dll"})
-        {
-            const std::filesystem::path file = system_dir / name;
-            std::error_code             ec;
-            if (std::filesystem::is_regular_file(file, ec)
-                && !module_is_mapped(name))
-            {
-                candidate = file;
-                break;
-            }
-        }
-        if (candidate.empty())
-        {
-            std::println(
-                "library_owner_lifecycle: skip, no system library candidate "
-                "is unloaded right now");
-            return;
-        }
-        const std::wstring name = candidate.filename().wstring();
-        const std::string  path = candidate.string();
-        std::println("library_owner_lifecycle: candidate {}", path);
+        const std::string path = CCG_DYLIB_STUB;
+        cg::test::check(
+            r,
+            !cc::dylib::is_mapped(path),
+            "the test library is not linked into the test executable");
 
         // 装得进、解析不出引擎符号的库：抛出之后由拥有者卸载。
         bool rejected = false;
@@ -4304,14 +4342,16 @@ namespace
             const cc::dylib::Library library = cc::dylib::open(path);
             cg::test::check(
                 r,
-                module_is_mapped(name),
-                "opening maps the library");
+                cc::dylib::is_mapped(path)
+                    && cc::dylib::symbol(library, "ccg_dylib_probe") != nullptr,
+                "opening maps the test library and exposes its probe");
             cc::detail::Api api{};
             cc::detail::resolve_api_into(api, library);
         }
-        catch (const std::exception&)
+        catch (const std::runtime_error& error)
         {
-            rejected = true;
+            rejected =
+                std::string_view{error.what()}.contains("exports no 'clang_");
         }
         cg::test::check(
             r,
@@ -4319,7 +4359,7 @@ namespace
             "resolving engine symbols from a library without them throws");
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the failed library is unloaded by its owner");
 
         // 移动构造：源对象为空，库在目标手里一直映射到目标析构。
@@ -4334,12 +4374,12 @@ namespace
                 "move hands the library to the target and empties the source");
             cg::test::check(
                 r,
-                module_is_mapped(name),
+                cc::dylib::is_mapped(path),
                 "the library stays mapped while the target owns it");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the moved-to owner unloads the library");
 
         // 移动赋值：先卸载目标原有的引用再接管来源的；两个引用都放手后
@@ -4356,12 +4396,12 @@ namespace
                 "move assignment takes over the source and empties it");
             cg::test::check(
                 r,
-                module_is_mapped(name),
+                cc::dylib::is_mapped(path),
                 "one reference keeps the library mapped after move assignment");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the move-assigned owner unloads the last reference");
         {
             cc::dylib::Library  self = cc::dylib::open(path);
@@ -4369,12 +4409,12 @@ namespace
             self = std::move(alias);
             cg::test::check(
                 r,
-                self.get() != nullptr && module_is_mapped(name),
+                self.get() != nullptr && cc::dylib::is_mapped(path),
                 "self move assignment keeps the library");
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "the self-assigned owner still unloads the library");
 
         // 交出所有权：拥有者变空、不再卸载，库留在进程里；重新接管之后才
@@ -4385,7 +4425,7 @@ namespace
             cg::test::check(
                 r,
                 raw != nullptr && handed.get() == nullptr
-                    && module_is_mapped(name),
+                    && cc::dylib::is_mapped(path),
                 "release hands out the library and the emptied owner unloads "
                 "nothing");
             [[maybe_unused]]
@@ -4393,11 +4433,41 @@ namespace
         }
         cg::test::check(
             r,
-            !module_is_mapped(name),
+            !cc::dylib::is_mapped(path),
             "a re-adopted library is unloaded with its owner");
-#else
-        std::println("library_owner_lifecycle: skip, Windows only");
-#endif
+
+        // 即使构建目录全是 ASCII，也用非 ASCII 目录下的副本验证打开、
+        // 查询与卸载观察的是同一个路径，且查询不增加常驻引用。
+        namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
+        const cg::test::ScratchDir scratch{
+            fs::temp_directory_path()
+            / plat::fs_path_from_utf8(
+                "ccg-动态库 ü-" + std::to_string(plat::make_nonce()))};
+        const fs::path  source = plat::fs_path_from_utf8(path);
+        const fs::path  copy = scratch.base / source.filename();
+        std::error_code ec;
+        if (!fs::copy_file(source, copy, ec))
+        {
+            cg::test::check(
+                r,
+                false,
+                std::format("copy to UTF-8 directory failed: {}", ec.value()));
+            return;
+        }
+        const std::string copy_path = plat::fs_path_to_utf8(copy);
+        {
+            const auto library = cc::dylib::open(copy_path);
+            cg::test::check(
+                r,
+                cc::dylib::is_mapped(copy_path)
+                    && cc::dylib::symbol(library, "ccg_dylib_probe") != nullptr,
+                "open and mapping query agree on the UTF-8 library path");
+        }
+        cg::test::check(
+            r,
+            !cc::dylib::is_mapped(copy_path),
+            "querying the UTF-8 path did not keep the library mapped");
     }
 
     // PCH 加载器规范化：`-Xclang` 原子对、`-include-pch` /
@@ -4409,6 +4479,50 @@ namespace
         TempProj proj{"ccg-pch-load-"};
         proj.put(proj.base / "pch.h", "#pragma once\n#define PCH_TOKEN 7\n");
         proj.put(proj.base / "pch.cxx", "#include \"pch.h\"\n");
+        // 两个输出都不存在，只有第一个的父目录已经创建。
+        const std::vector<std::string> outputs{
+            "/Fp", proj.root + "/out.pch", "/FI", proj.root + "/generated/next.h"};
+        cg::test::check(
+            r,
+            cc::detail::cl_value_follows(outputs, 0)
+                && cc::detail::cl_value_follows(outputs, 2),
+            "absolute cl values do not depend on generated directories");
+        for (const auto* option :
+             {"/I/usr/include",
+              "/Irelative/inc",
+              "/FI/tmp/pch.h",
+              "/Fp/tmp/out.pch",
+              "/DROOT=/tmp",
+              "/reference:m=/tmp/m.ifc",
+              "/U",
+              "/UOLD_MACRO",
+              "/Foobj/app.obj",
+              "/c",
+              "-X"})
+        {
+            const std::vector<std::string> adjacent{"/Yu", option};
+            cg::test::check(
+                r,
+                !cc::detail::cl_value_follows(adjacent, 0),
+                std::format("bare /Yu does not consume {}", option));
+        }
+        if constexpr (!cg::util::platform::is_windows)
+        {
+            const std::vector<std::string> paths{
+                "/FI",
+                "/Forms/x.h",
+                "/I",
+                "/Users/include",
+                "/Yu",
+                "/Forms/main.cpp"};
+            cg::test::check(
+                r,
+                cc::detail::cl_value_follows(paths, 0)
+                    && cc::detail::cl_value_follows(paths, 2)
+                    && cc::detail::cl_value_follows(paths, 4)
+                    && !cc::detail::cl_header_value_follows(paths, 4),
+                "POSIX directory names starting with /Fo and /U are not switches");
+        }
         proj.put(
             proj.base / "main.cpp",
             "#include \"pch.h\"\nint main(){return 0;}\n");
@@ -4420,20 +4534,25 @@ namespace
             "{{\"directory\":{0},\"file\":{3},\"arguments\":[\"clang++\","
             "\"-include-pch\",\"pch.pch\",\"-include\",\"pch.h\",\"-c\",{3}]}},"
             "{{\"directory\":{0},\"file\":{4},\"arguments\":[\"clang-cl\","
-            "\"--driver-mode=cl\",\"/Yu\",{4}]}},"
+            "\"--driver-mode=cl\",\"/I\",{0},\"/FI\",{5},\"/Fp\",{6},\"/Yu\",{4}]}},"
             "{{\"directory\":{0},\"file\":{3},\"arguments\":[\"clang++\","
-            "\"-I\",\".\",\"-c\",{3}]}}]",
+            "\"-I\",\".\",\"-c\",{3}]}},"
+            // 裸 /Fo、/Fp 后面紧跟源文件：不是值，源文件原样保留。
+            "{{\"directory\":{0},\"file\":{4},\"arguments\":[\"clang-cl\","
+            "\"--driver-mode=cl\",\"/Fo\",\"/c\",\"/Fp\",{4}]}}]",
             q(proj.root),
             q(proj.root + "/pch.cxx"),
             q(proj.root + "/pch.pch"),
             q(proj.root + "/main.cpp"),
-            q(proj.root + "/bare.cpp"));
+            q(proj.root + "/bare.cpp"),
+            q(proj.root + "/pch.h"),
+            q(proj.root + "/generated/next.pch"));
         proj.put(proj.base / "compile_commands.json", db_text);
         const std::string db_path = cg::util::norm_path(
             (proj.base / "compile_commands.json").generic_string());
         const auto db = cc::load(db_path, {});
-        cg::test::check(r, db.size() == 4, "PCH fixture loads four entries");
-        if (db.size() == 4)
+        cg::test::check(r, db.size() == 5, "PCH fixture loads five entries");
+        if (db.size() == 5)
         {
             cg::test::check(
                 r,
@@ -4463,17 +4582,33 @@ namespace
                 "rewritten to the forwarded absolute form");
             cg::test::check(
                 r,
-                db[2].pch_use && db[2].file == proj.root + "/bare.cpp",
-                "bare /Yu does not swallow the source file");
-            const bool yu_gone =
-                std::ranges::find(db[2].argv, "/Yu") == db[2].argv.end();
-            cg::test::check(r, yu_gone, "bare /Yu is stripped for replay");
+                db[2].pch_use && db[2].pch_header.empty()
+                    && db[2].pch_path == proj.root + "/generated/next.pch"
+                    && db[2].file == proj.root + "/bare.cpp",
+                "cl preserves the planned /Fp path and bare /Yu leaves the source intact");
+            cg::test::check(
+                r,
+                db[2].argv == std::vector<std::string>{
+                    "--driver-mode=cl", "/I", proj.root, "/FI", proj.root + "/pch.h"}
+                    && db[2].forced_includes
+                           == std::vector<std::string>{proj.root + "/pch.h"},
+                "cl keeps absolute /I and /FI values but removes /Yu and the input");
             cg::test::check(
                 r,
                 !db[3].pch_involved && db[3].argv.size() == 2
                     && db[3].argv[0] == "-I"
                     && db[3].argv[1].starts_with(proj.root),
                 "non-PCH entry keeps the legacy normalized argv");
+            const bool bare_output_kept =
+                db[4].file == proj.root + "/bare.cpp" && db[4].pch_path.empty()
+                && db[4].pch_output.empty()
+                && std::ranges::find(db[4].argv, "/Fo") == db[4].argv.end()
+                && std::ranges::find(db[4].argv, "/Fp") == db[4].argv.end();
+            cg::test::check(
+                r,
+                bare_output_kept,
+                "bare /Fo does not take /c and bare /Fp does not take the "
+                "entry input as value");
         }
     }
 
@@ -5858,11 +5993,14 @@ namespace
             "__declspec(selectany) int A<int>::v;\n"
             "__declspec(selectany) int A<long>::v = 3;\n"
             "int main() { return 0; }\n");
+        // Linux 的 GNU 驱动默认拒绝 __declspec，会盖过要检查的模板诊断。
+        // 只启用该属性语法，仍按 GNU 方言解析。
         const std::string gnu_item =
             "{\"directory\":" + q(proj.root)
             + ",\"file\":" + q(proj.root + "/spec_gnu.cpp")
             + ",\"arguments\":[\"clang++\",\"-I\"," + q(proj.root)
-            + ",\"-std=c++20\",\"-c\"," + q(proj.root + "/spec_gnu.cpp") + "]}";
+            + ",\"-std=c++20\",\"-fdeclspec\",\"-c\","
+            + q(proj.root + "/spec_gnu.cpp") + "]}";
         proj.put(
             proj.base / "compile_commands.json",
             "[" + cl_cdb_item(proj.root, proj.root + "/spec_main.cpp") + ","
@@ -7444,6 +7582,9 @@ namespace
     const cg::test::Registrar reg_drain{
         "clang.driver_concurrent_drain",
         &driver_concurrent_drain};
+    const cg::test::Registrar reg_run_tool_utf8{
+        "clang.driver_run_tool_utf8",
+        &driver_run_tool_utf8};
     const cg::test::Registrar reg_baseline{
         "clang.parse_and_walk",
         &parse_and_walk_baseline};
@@ -9005,7 +9146,20 @@ namespace
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main(int argc, char* const* argv)
+{
+    if (argc > 1 && std::string_view{argv[1]} == "--check-relative-file")
+    {
+        namespace plat = cg::util::platform;
+        const auto args = plat::process_args_wide();
+        if (args.size() != 3)
+        {
+            return 1;
+        }
+        std::ifstream input{
+            plat::fs_path_from_utf8(plat::narrow_utf8(args[2]))};
+        std::string marker;
+        return (input >> marker) && marker == "probe" ? 0 : 1;
+    }
+    return cg::test::run_all();
+}

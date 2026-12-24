@@ -8,9 +8,11 @@ export module cg.cli.update.refresh;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.msbuild;
-import cg.cli.parse;
+import cg.db.schema;
+import cg.db.store;
+import cg.msbuild.pipeline.registry;
+import cg.msbuild.eval;
+import cg.cli.parse.model;
 
 export namespace cg::cli
 {
@@ -18,6 +20,15 @@ export namespace cg::cli
     namespace detail
     {
         namespace fs = std::filesystem;
+
+        // Clang64 23.1.8 在下面的函数体内首次实例化这个格式串时，
+        // 会在 libc++ 的 basic_format_string::__handles_ 中崩溃。
+        // 在命名空间作用域检查实际使用的格式串，无需启动时预热。
+        inline constexpr std::format_string<std::size_t, const char*>
+            refresh_unchanged_message =
+                "ccg update: project refresh skipped - "
+                "evaluation inputs unchanged since the last capture "
+                "({} file{} watched)";
 
         /**
          * @brief 项目文件行重采集联动的参数面。
@@ -252,9 +263,7 @@ export namespace cg::cli
                 {
                     std::println(
                         std::cerr,
-                        "ccg update: project refresh skipped - "
-                        "evaluation inputs unchanged since the last capture "
-                        "({} file{} watched)",
+                        refresh_unchanged_message,
                         snapshot->files.size(),
                         snapshot->files.size() == 1 ? "" : "s");
                 }

@@ -1,18 +1,7 @@
-module;
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 /**
  * @module cg.msbuild.pipeline.outputs
  *
- * @brief 声明产物域（_WIN32）：各工具角色的输出旗标表、capture
+ * @brief 声明产物域：各工具角色的输出旗标表、capture
  * 日志的声明产物提取与树外泄漏扫描。
  */
 export module cg.msbuild.pipeline.outputs;
@@ -29,7 +18,6 @@ import cg.msbuild.pipeline.treestate;
 export namespace cg::msbuild
 {
     namespace json = cg::util::json;
-#if defined(_WIN32)
 
     namespace detail
     {
@@ -46,16 +34,30 @@ export namespace cg::msbuild
             std::span<const std::string_view> joined;
             std::span<const std::string_view> separate;
             bool                              strip_resource_id = false;
+            bool                              use_cl_options = false;
+
+            [[nodiscard]]
+            auto match(std::string_view token) const -> std::string_view
+            {
+                if (use_cl_options)
+                {
+                    const auto option = cg::util::msvcswitch::match(token);
+                    return option.output() ? option.name : std::string_view{};
+                }
+                for (const auto prefix : joined)
+                {
+                    if (token.starts_with(prefix)
+                        && token.size() > prefix.size())
+                    {
+                        return prefix;
+                    }
+                }
+                return std::ranges::contains(separate, token)
+                           ? token
+                           : std::string_view{};
+            }
         };
 
-        inline constexpr std::string_view cl_out_joined[] = {
-            "/Fo",
-            "/Fp",
-            "/Fd"};
-        inline constexpr std::string_view cl_out_separate[] = {
-            "/Fo",
-            "/Fp",
-            "/Fd"};
         inline constexpr std::string_view link_out_joined[] =
             {"/OUT:", "/PDB:", "/IMPLIB:", "/MAP:"};
         inline constexpr std::string_view link_out_separate[] =
@@ -81,9 +83,7 @@ export namespace cg::msbuild
             switch (role)
             {
             case StubRole::cl:
-                return OutputFlags{
-                    std::span{cl_out_joined},
-                    std::span{cl_out_separate}};
+                return OutputFlags{{}, {}, false, true};
             case StubRole::link:
                 return OutputFlags{
                     std::span{link_out_joined},
@@ -124,43 +124,36 @@ export namespace cg::msbuild
          * 形）。
          *
          * 与适配器同一立场：非规范拼写不重解释，同名 flag 出现几次收几条
-         *（金丝雀只看路径不挑最后一条）；分写形式的值 token 以 '/'、'-' 开头
-         * 时视为旗标而非值；值首尾引号由 to_abs 的清洗剥去。
+         *（金丝雀只看路径不挑最后一条）。分写值可能是 POSIX 绝对路径，
+         * 与装载层共用开关判定。值首尾引号由 to_abs 的清洗剥去。
          */
         [[nodiscard]]
         inline auto output_flag_values(
-            const std::vector<std::string>&   argv,
-            std::span<const std::string_view> joined,
-            std::span<const std::string_view> separate)
-            -> std::vector<std::string>
+            const std::vector<std::string>& argv,
+            const OutputFlags&              flags) -> std::vector<std::string>
         {
             std::vector<std::string> out;
             const std::size_t        n = argv.size();
             for (std::size_t i = 1; i < n; ++i)
             {
                 const std::string& a = argv[i];
-                bool               matched = false;
-                for (const std::string_view p : joined)
+                const auto         prefix = flags.match(a);
+                if (prefix.empty())
                 {
-                    if (a.starts_with(p) && a.size() > p.size())
-                    {
-                        out.push_back(a.substr(p.size()));
-                        matched = true;
-                        break;
-                    }
+                    continue;
                 }
-                if (!matched)
+                if (a.size() > prefix.size())
                 {
-                    for (const std::string_view p : separate)
-                    {
-                        if (a == p && i + 1 < n && !argv[i + 1].empty()
-                            && argv[i + 1][0] != '/' && argv[i + 1][0] != '-')
-                        {
-                            out.push_back(argv[i + 1]);
-                            ++i;
-                            break;
-                        }
-                    }
+                    out.push_back(a.substr(prefix.size()));
+                }
+                else if (
+                    cg::util::msvcswitch::value_follows(
+                        argv,
+                        i,
+                        cg::util::msvcswitch::ValueRule::Output)
+                    && !argv[i + 1].empty())
+                {
+                    out.push_back(argv[++i]);
                 }
             }
             return out;
@@ -191,18 +184,15 @@ export namespace cg::msbuild
             {
                 continue;
             }
-            const std::optional<detail::OutputFlags> flags =
-                detail::output_flags_of(
-                    detail::stub_role_of_basename(
-                        detail::path_basename_lower(inv.argv_utf8[0])));
+            const auto role = detail::stub_role_of_basename(
+                detail::path_basename_lower(inv.argv_utf8[0]));
+            const auto flags = detail::output_flags_of(role);
             if (!flags)
             {
                 continue;
             }
-            for (std::string v : detail::output_flag_values(
-                     inv.argv_utf8,
-                     flags->joined,
-                     flags->separate))
+            for (std::string v :
+                 detail::output_flag_values(inv.argv_utf8, *flags))
             {
                 if (flags->strip_resource_id)
                 {
@@ -340,5 +330,4 @@ export namespace cg::msbuild
         return leaks;
     }
 
-#endif // defined(_WIN32)
 } // namespace cg::msbuild

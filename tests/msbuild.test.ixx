@@ -1320,7 +1320,7 @@ namespace
             dir / "main.cpp",
             "#include \"pch.h\"\nint main(){MsbPch p{1};return p.v;}\n");
 
-        // --- 捕获形状（wrap log 的 invocations[] 元素）---
+        // 与真实捕获记录一样，生产者和消费者均传绝对源路径。
         mb::ClInvocation prod;
         prod.cwd = root;
         prod.argv_utf8 = {
@@ -1349,12 +1349,19 @@ namespace
         const mb::PchClassification ccls = mb::classify_cl_pch(cons);
         cg::test::check(
             r,
-            pcls.is_producer && !pcls.sources.empty() && !pcls.pch_key.empty(),
+            pcls.is_producer && pcls.pch_key == root + "/app.pch"
+                && pcls.sources == std::vector<std::string>{root + "/pch.cpp"},
             "captured /Yc invocation classifies as a producer");
         cg::test::check(
             r,
-            ccls.pch_use && ccls.pch_key == pcls.pch_key,
+            ccls.pch_use && ccls.pch_key == pcls.pch_key
+                && ccls.sources == std::vector<std::string>{root + "/main.cpp"},
             "captured /Yu invocation classifies as a consumer");
+        if (pcls.sources.empty())
+        {
+            fs::remove_all(dir, ec);
+            return;
+        }
 
         std::vector<mb::CdbEntry>          entries;
         std::vector<mb::PchProducerRecord> producers;
@@ -2039,6 +2046,127 @@ still nothing
             r,
             ccls.pch_key == "E:/proj/build/app.pch",
             "consumer /Fp resolves absolute");
+
+        // Windows 记录层保留真实命令中必填值的原始配对，重放层则保护下一开关。
+        const std::vector<std::string> required{"/D", "-X"};
+        cg::test::check(
+            r,
+            cg::util::msvcswitch::required_value_follows(required, 0)
+                    == cg::util::platform::is_windows
+                && !cg::util::msvcswitch::cl_value_follows(required, 0),
+            "only Windows capture preserves switch-shaped required values");
+
+        // 产物和头名不能吞掉源文件。/FI 的值本身则可以是 .cpp。
+        {
+            namespace sw = cg::util::msvcswitch;
+            const std::vector<std::string> output{
+                "cl.exe",
+                "/Fo",
+                "/c",
+                "/Fd",
+                "main.cpp",
+                "/Fp",
+                "build\\app.pch",
+                "/Yu",
+                "pch.h",
+                "/Yc"};
+            cg::test::check(
+                r,
+                !sw::value_follows(output, 1, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 3, sw::ValueRule::Output)
+                    && sw::value_follows(output, 5, sw::ValueRule::Output)
+                    && sw::value_follows(output, 7, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 9, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 10, sw::ValueRule::Output),
+                "output and header switches take neither switches, source "
+                "files nor missing successors as values");
+            const std::vector<std::string> forced{"/FI", "generated.cpp"};
+            cg::test::check(
+                r,
+                sw::required_value_follows(forced, 0)
+                    && sw::cl_value_follows(forced, 0),
+                "a forced include may itself have a source extension");
+            if constexpr (!cg::util::platform::is_windows)
+            {
+                const std::vector<std::string> posix{
+                    "cl.exe",
+                    "/Fo",
+                    "/tmp/obj/",
+                    "/Fd",
+                    "/tmp/x.pdb",
+                    "/Fp"};
+                cg::test::check(
+                    r,
+                    sw::value_follows(posix, 1, sw::ValueRule::Output)
+                        && sw::value_follows(posix, 3, sw::ValueRule::Output)
+                        && !sw::value_follows(posix, 5, sw::ValueRule::Output),
+                    "POSIX absolute output paths are values, a trailing bare "
+                    "/Fp is not");
+            }
+        }
+
+        if constexpr (!cg::util::platform::is_windows)
+        {
+            mb::ClInvocation posix;
+            posix.cwd = "/work";
+            posix.argv_utf8 = {
+                "clang-cl", "/c", "/Yu", "/Fp/work/generated/app.pch",
+                "/I/work/include", "/FI", "/work/generated/forced.cpp",
+                "/DROOT=/work", "/work/src/main.cpp"};
+            const auto joined = mb::classify_cl_pch(posix);
+            const auto entries = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                joined.pch_use && joined.pch_header.empty()
+                    && joined.pch_key == "/work/generated/app.pch"
+                    && joined.sources == std::vector<std::string>{"/work/src/main.cpp"},
+                "bare /Yu leaves joined /Fp intact and /FI is not a second TU");
+            cg::test::check(
+                r,
+                entries.size() == 1 && entries[0].file == "/work/src/main.cpp"
+                    && contains(entries[0].arguments, "/I/work/include")
+                    && contains(entries[0].arguments, "/work/generated/forced.cpp")
+                    && contains(entries[0].arguments, "/DROOT=/work"),
+                "absolute input and joined cl switches keep distinct roles");
+
+            posix.argv_utf8 = {
+                "clang-cl", "/Yc", "/work/generated/pch.h", "/Fp",
+                "/work/generated/app.pch", "/work/src/pch.cpp"};
+            const auto split = mb::classify_cl_pch(posix);
+            const auto adapted = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                split.is_producer && split.pch_header == "/work/generated/pch.h"
+                    && split.pch_key == "/work/generated/app.pch"
+                    && adapted.size() == 1 && adapted[0].file == "/work/src/pch.cpp"
+                    && !contains(adapted[0].arguments, split.pch_header)
+                    && !contains(adapted[0].arguments, split.pch_key),
+                "absolute /Yc and /Fp values are classified but not replayed");
+
+            posix.argv_utf8 = {
+                "cl.exe",
+                "/FI",
+                "/Forms/x.h",
+                "/Yu",
+                "/U",
+                "OLD",
+                "/Fo",
+                "/tmp/obj/main.obj",
+                "/Forms/main.cpp"};
+            const auto forms = mb::classify_cl_pch(posix);
+            const auto commands = mb::adapt_cl(posix);
+            cg::test::check(
+                r,
+                forms.pch_use && forms.pch_header.empty()
+                    && forms.sources
+                           == std::vector<std::string>{"/Forms/main.cpp"}
+                    && commands.size() == 1
+                    && commands[0].file == "/Forms/main.cpp"
+                    && contains(commands[0].arguments, "/Forms/x.h")
+                    && contains(commands[0].arguments, "/U")
+                    && contains(commands[0].arguments, "OLD"),
+                "a path under /Forms is not /Fo and bare /Yu leaves /U intact");
+        }
     }
 
     // 与记录 /I 重复的 INCLUDE 目录不得物化为 -imsvc：同一目录 user（/I）
@@ -2478,6 +2606,26 @@ still nothing
     void record_declared_outputs(R& r)
     {
         const std::string cwd = "E:/proj";
+        if constexpr (!cg::util::platform::is_windows)
+        {
+            const auto declared = declared_outputs_of(
+                "/work",
+                {"cl.exe",
+                 "/Fo",
+                 "/tmp/new/main.obj",
+                 "/Fd",
+                 "/UOLD",
+                 "/FI",
+                 "/Forms/x.h",
+                 "/Fp/tmp/new/p.pch",
+                 "/Forms/main.cpp"});
+            cg::test::check(
+                r,
+                declared
+                    == std::vector<
+                        std::string>{"/tmp/new/main.obj", "/tmp/new/p.pch"},
+                "capture recognizes POSIX output paths and ignores input and option tokens");
+        }
         {
             // 零写盘语义：替身不再推导任何缺省名（逐源 .obj、vc`<ver>`.pdb、
             // .ilk 全部退役），只收 argv 里字面写出的输出旗标值——分写 /Fo
@@ -3599,7 +3747,13 @@ still nothing
                 .dir = "E:/src/DemoSln/projB",
                 .active_cfg = "Debug|Win32",
                 .in_build = false},
-            mb::ProjectClEntry{.project = "projC", .cl = "", .resolution = ""},
+            mb::ProjectClEntry{
+                .project = "projC",
+                .cl = "",
+                .resolution = "",
+                .dir = "",
+                .active_cfg = "",
+                .in_build = std::nullopt},
         };
         reg.entries = {e};
 
@@ -3915,6 +4069,9 @@ still nothing
     // 打说明行跳过（宁漏方向——CI 环境不含 VS 时不红）。
     // ------------------------------------------------------------------
 
+    using cg::util::platform::fs_path_to_utf8;
+
+#if defined(_WIN32)
     /** 求值会话的环境闸：本机有 MSBuild（发现链锚）。 */
     [[nodiscard]]
     auto eval_env_ready() -> std::string
@@ -3928,14 +4085,6 @@ still nothing
     {
         std::ranges::replace(s, '\\', '/');
         return cg::util::ascii_lower(s);
-    }
-
-    /** fs::path 的 utf-8 文本形态（路径经 find/msbuild/求值三处流转时
-     *  保持同一编码口径）。 */
-    [[nodiscard]]
-    auto path_utf8(const std::filesystem::path& p) -> std::string
-    {
-        return cg::util::platform::narrow_utf8(p.wstring());
     }
 
     /** 对 DemoSln 的一个成员工程做关键字段深度断言（工具集/标准/
@@ -4015,6 +4164,7 @@ still nothing
                 && p.raw_json.find("import_closure") != std::string::npos,
             std::format("{} 原始载荷含 37 字段面与 import 闭包", p.name));
     }
+#endif
 
     /** 发现链推导的纯文本规则（跨平台）。 */
     void eval_discovery_text_cases(R& r)
@@ -4094,19 +4244,19 @@ still nothing
         namespace fs = std::filesystem;
         const cg::test::ScratchDir scratch{
             fs::temp_directory_path() / "ccg-eval-snapshot"};
-        const std::string sln = path_utf8(scratch.base / "demo.sln");
-        const std::string va = path_utf8(scratch.base / "a/a.vcxproj");
-        const std::string vb = path_utf8(scratch.base / "b/b.vcxproj");
-        const std::string shared = path_utf8(scratch.base / "shared.props");
-        const std::string gone = path_utf8(scratch.base / "gone.props");
+        const std::string sln = fs_path_to_utf8(scratch.base / "demo.sln");
+        const std::string va = fs_path_to_utf8(scratch.base / "a/a.vcxproj");
+        const std::string vb = fs_path_to_utf8(scratch.base / "b/b.vcxproj");
+        const std::string shared = fs_path_to_utf8(scratch.base / "shared.props");
+        const std::string gone = fs_path_to_utf8(scratch.base / "gone.props");
         scratch.put(scratch.base / "demo.sln", "sln-bytes");
         scratch.put(scratch.base / "a/a.vcxproj", "a-bytes");
         scratch.put(scratch.base / "b/b.vcxproj", "b-bytes");
         scratch.put(scratch.base / "shared.props", "shared-bytes");
         // 注册表身份面占位（门只校验"路径在盘上"，不执行）。
         const std::string fake_msbuild =
-            path_utf8(scratch.base / "MSBuild.exe");
-        const std::string fake_cl = path_utf8(scratch.base / "cl.exe");
+            fs_path_to_utf8(scratch.base / "MSBuild.exe");
+        const std::string fake_cl = fs_path_to_utf8(scratch.base / "cl.exe");
         scratch.put(scratch.base / "MSBuild.exe", "msbuild-bytes");
         scratch.put(scratch.base / "cl.exe", "cl-bytes");
 
@@ -4199,7 +4349,7 @@ still nothing
 
         // 路径单点与存取往返。
         const std::string snapshot_path =
-            ev::refresh_snapshot_path(path_utf8(scratch.base), "Debug-x64");
+            ev::refresh_snapshot_path(fs_path_to_utf8(scratch.base), "Debug-x64");
         cg::test::check(
             r,
             snapshot_path.find("/.ccg/msbuild/Debug-x64/snapshot.json")
@@ -4278,7 +4428,7 @@ still nothing
             r,
             !ev::refresh_snapshot_unchanged(
                  snap,
-                 path_utf8(scratch.base / "vanished-MSBuild.exe"),
+                 fs_path_to_utf8(scratch.base / "vanished-MSBuild.exe"),
                  fake_cl,
                  req.vc_targets)
                  .empty(),
@@ -4288,7 +4438,7 @@ still nothing
             !ev::refresh_snapshot_unchanged(
                  snap,
                  fake_msbuild,
-                 path_utf8(scratch.base / "vanished-cl.exe"),
+                 fs_path_to_utf8(scratch.base / "vanished-cl.exe"),
                  req.vc_targets)
                  .empty(),
             "注册表 cl 路径缺盘 -> 判变");
@@ -4316,10 +4466,10 @@ still nothing
             "坏快照行 -> nullopt（读侧按无快照处理）");
     }
 
+#if defined(_WIN32)
     /** DemoSln 定向验证：两工程求值过桥，TU 清单与关键字段逐项断言。 */
     void eval_demosln_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4432,15 +4582,11 @@ still nothing
             !out.projects[0].degraded_missing_imports
                 && !out.projects[1].degraded_missing_imports,
             "两工程都走完整 import 求值（无降级腿）");
-#else
-        (void)r;
-#endif
     }
 
     /** 夹具解决方案广度验证：msbdemo / modmsb / pchp 三条会话轻断言。 */
     void eval_matrix_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4534,23 +4680,20 @@ still nothing
                         files.size()));
             }
         }
-#else
-        (void)r;
-#endif
     }
+#endif
 
     /** Build.0 参与位与 ActiveCfg 映射的成员清单口径（手造 sln 文本）。 */
     void eval_build_flag_cases(R& r)
     {
-#if defined(_WIN32)
-        const std::string msbuild = eval_env_ready();
-        if (msbuild.empty())
-        {
-            std::println("eval_build_flags: skip, no MSBuild on machine");
-            return;
-        }
         const cg::test::ScratchDir scratch{
             std::filesystem::temp_directory_path() / "ccg-eval-b0"};
+        // 组装请求只读取 VS 目录布局和解决方案，不需要启动 MSBuild。
+        const auto tools = scratch.base / "18/Community/MSBuild";
+        const auto targets = tools / "Microsoft/VC/v145";
+        scratch.put(targets / "Microsoft.Cpp.Default.props", "");
+        scratch.put(targets / "Microsoft.Cpp.Common.props", "");
+        const std::string msbuild = fs_path_to_utf8(tools / "Current/Bin/MSBuild.exe");
         const std::string text = read_file(fixture("DemoSln.sln"));
 
         // 形态一：删全部 Build.0 行——成员在场、参与位 false。
@@ -4570,7 +4713,7 @@ still nothing
         }
         scratch.put(scratch.base / "DemoNoBuild.sln", no_build);
         const std::string written =
-            read_file(path_utf8(scratch.base / "DemoNoBuild.sln"));
+            read_file(fs_path_to_utf8(scratch.base / "DemoNoBuild.sln"));
         cg::test::check(
             r,
             written.find("Project(\"") != std::string::npos
@@ -4578,7 +4721,7 @@ still nothing
             std::format("回读手造 sln 完整（{} 字节）", written.size()));
         const auto req_no_build = ev::build_evaluate_request(
             msbuild,
-            path_utf8(scratch.base / "DemoNoBuild.sln"),
+            fs_path_to_utf8(scratch.base / "DemoNoBuild.sln"),
             "Debug",
             "x64");
         cg::test::check(
@@ -4588,7 +4731,7 @@ still nothing
                 "无 Build.0 行时成员仍在清单（has={} n={} 路径={}）",
                 req_no_build.has_value(),
                 req_no_build.has_value() ? req_no_build->projects.size() : 0,
-                path_utf8(scratch.base / "DemoNoBuild.sln")));
+                fs_path_to_utf8(scratch.base / "DemoNoBuild.sln")));
         if (req_no_build.has_value() && req_no_build->projects.size() == 2)
         {
             cg::test::check(
@@ -4607,7 +4750,7 @@ still nothing
             while (std::getline(lines, line))
             {
                 cg::util::strip_cr(line);
-                if (line.find("AA12B7C3-4D55-4E86-9A17-987654321000")
+                if (line.find("AA12B7C3-4D55-4E86-9A17-987654321000}.")
                     == std::string::npos)
                 {
                     no_map += line;
@@ -4618,7 +4761,7 @@ still nothing
         scratch.put(scratch.base / "DemoNoMap.sln", no_map);
         const auto req_no_map = ev::build_evaluate_request(
             msbuild,
-            path_utf8(scratch.base / "DemoNoMap.sln"),
+            fs_path_to_utf8(scratch.base / "DemoNoMap.sln"),
             "Debug",
             "x64");
         cg::test::check(
@@ -4626,15 +4769,12 @@ still nothing
             req_no_map.has_value() && req_no_map->projects.size() == 1
                 && req_no_map->projects[0].name == "msbdemo",
             "无 ActiveCfg 映射的成员被跳过");
-#else
-        (void)r;
-#endif
     }
 
+#if defined(_WIN32)
     /** 看门狗：1 毫秒预算下会话超时放弃（timed_out 形态、不完成）。 */
     void eval_watchdog_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -4665,26 +4805,54 @@ still nothing
             r,
             out.error.find("timed out") != std::string::npos,
             std::format("超时诊断文本在场: {}", out.error));
-#else
-        (void)r;
-#endif
     }
 
-    const cg::test::Registrar reg_eval_discovery{
-        "msbuild.eval_discovery_text",
-        &eval_discovery_text_cases};
     const cg::test::Registrar reg_eval_demosln{
         "msbuild.eval_demosln",
         &eval_demosln_cases};
     const cg::test::Registrar reg_eval_matrix{
         "msbuild.eval_matrix",
         &eval_matrix_cases};
-    const cg::test::Registrar reg_eval_build_flags{
-        "msbuild.eval_build_flags",
-        &eval_build_flag_cases};
     const cg::test::Registrar reg_eval_watchdog{
         "msbuild.eval_watchdog",
         &eval_watchdog_cases};
+#else
+    void msbuild_unavailable(R& r)
+    {
+        const ev::EvalOutcome out = ev::evaluate({});
+        cg::test::check(
+            r,
+            !out.completed && !out.timed_out && out.error.contains("Windows"),
+            "evaluation requires the Windows CLR host");
+        cg::cli::Invocation inv;
+        inv.cmd = cg::cli::Invocation::Cmd::Msbuild;
+        inv.positional = {fixture("DemoSln.sln")};
+        inv.msbuild_all = true;
+        std::string error;
+        try
+        {
+            cg::cli::detail::run_msbuild(inv);
+        }
+        catch (const std::runtime_error& e)
+        {
+            error = e.what();
+        }
+        cg::test::check(
+            r,
+            error.contains("Windows-only") && error.contains("--list"),
+            "extraction reports the platform limit and suggests --list");
+    }
+    const cg::test::Registrar reg_unavailable{
+        "msbuild.unavailable",
+        &msbuild_unavailable};
+#endif
+
+    const cg::test::Registrar reg_eval_discovery{
+        "msbuild.eval_discovery_text",
+        &eval_discovery_text_cases};
+    const cg::test::Registrar reg_eval_build_flags{
+        "msbuild.eval_build_flags",
+        &eval_build_flag_cases};
     const cg::test::Registrar reg_eval_snapshot{
         "msbuild.eval_snapshot",
         &eval_snapshot_cases};
@@ -4914,7 +5082,9 @@ still nothing
                 .project = "synthetic",
                 .dir = "X:/fake",
                 .cl = "X:/fake/cl.exe",
-                .resolution = "override"});
+                .resolution = "override",
+                .active_cfg = "",
+                .in_build = std::nullopt});
 
         cp::ComposeDiary   diary;
         cp::ComposeOptions opts;
@@ -5192,7 +5362,9 @@ still nothing
                 .project = "synthetic",
                 .dir = "X:/fake",
                 .cl = "X:/fake/cl.exe",
-                .resolution = "override"});
+                .resolution = "override",
+                .active_cfg = "",
+                .in_build = std::nullopt});
 
         // TU 级 diff 覆盖 itemdef 基线（求值 diff 存储的回放）。
         {
@@ -5394,6 +5566,7 @@ still nothing
             "tu_fields 登记表 37 项且首尾键无漂移");
     }
 
+#if defined(_WIN32)
     /**
      * 对照投影：把 record 臂（wrap 捕获真值）与 evaluate 臂（组装器
      * 产物）的 argv 投到同一可比面。差异面显式声明（与设计稿六维
@@ -5677,7 +5850,6 @@ still nothing
      */
     void compose_crosscheck_cases(R& r)
     {
-#if defined(_WIN32)
         const std::string msbuild = eval_env_ready();
         if (msbuild.empty())
         {
@@ -5812,24 +5984,19 @@ still nothing
                 matched > 0,
                 std::format("{} 至少匹配一个 TU 的 golden", row.fixture));
         }
-#else
-        (void)r;
-#endif
     }
 
+    const cg::test::Registrar reg_compose_crosscheck{
+        "msbuild.compose_crosscheck",
+        &compose_crosscheck_cases};
+#endif
     const cg::test::Registrar reg_compose_fields{
         "msbuild.compose_fields",
         &compose_field_cases};
     const cg::test::Registrar reg_compose_filter{
         "msbuild.compose_filter_and_override",
         &compose_filter_and_override_cases};
-    const cg::test::Registrar reg_compose_crosscheck{
-        "msbuild.compose_crosscheck",
-        &compose_crosscheck_cases};
 
 } // namespace
 
-// NOLINTNEXTLINE(clang-diagnostic-main-attached-to-named-module) 用 module-unit
-// main 是有意为之：项目每个源文件都是具名模块单元；普通 TU
-// 的 main 会破坏这项全模块政策
-export int main() { return cg::test::run_all(); }
+extern "C++" int main() { return cg::test::run_all(); }

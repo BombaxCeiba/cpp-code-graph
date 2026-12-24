@@ -14,13 +14,6 @@
  */
 export module cg.cli.render;
 
-import std;
-import cg.util;
-import cg.db;
-import cg.graph;
-import cg.analysis.model;
-import cg.cli.parse;
-
 export import cg.cli.render.base;
 export import cg.cli.render.symbol;
 export import cg.cli.render.context;

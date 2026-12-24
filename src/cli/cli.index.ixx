@@ -16,10 +16,12 @@ export module cg.cli.index;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
-import cg.cli.parse;
-import cg.cli.render;
+import cg.db.store;
+import cg.clang.compile_db.model;
+import cg.clang.compile_db.load;
+import cg.clang.bmi.manifest;
+import cg.cli.parse.model;
+import cg.cli.parse.usage;
 import cg.cli.runners;
 import cg.cli.layout;
 
@@ -452,7 +454,7 @@ export namespace cg::cli
             // 推导，命令路由期 （resolve_*）就得定。
             const std::vector<cg::clang::CompileCommand> loaded =
                 cg::clang::load(db_file, roots);
-            const ConfigSplit split = split_by_build_config(loaded);
+            ConfigSplit split = split_by_build_config(loaded);
             if (!split.split)
             {
                 if (!split.unsplit_signatures.empty())

@@ -12,8 +12,15 @@ export module cg.graph.build.indirect;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.analysis;
+import cg.db.schema;
+import cg.db.schema.side;
+import cg.db.store;
+import cg.db.query.lookup;
+import cg.db.query.stats;
+import cg.db.query.dumpkeys;
+import cg.analysis.model;
+import cg.analysis.propagate.model;
+import cg.analysis.propagate.symbollookup;
 import cg.graph.build.model;
 import cg.graph.build.files;
 import cg.graph.build.keepalive;

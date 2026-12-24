@@ -9,7 +9,8 @@ export module cg.clang.bmi.manifest;
 
 import std;
 import cg.util;
-import cg.util.cstd;
+import cg.clang.driver;
+import cg.clang.loader;
 import cg.clang.compile_db;
 import cg.clang.bmi.model;
 
@@ -199,32 +200,17 @@ export namespace cg::clang
         auto find_scan_deps(const std::string& driver) -> std::string
         {
             namespace fs = std::filesystem;
+            constexpr auto tool = cg::util::platform::executable_name("clang-scan-deps");
+            const auto* name = tool.data();
             std::error_code ec;
-            const fs::path  beside =
-                fs::path{driver}.parent_path() / "clang-scan-deps.exe";
+            const fs::path beside = tool_directory(driver) / name;
             if (fs::is_regular_file(beside, ec))
             {
-                return beside.lexically_normal().generic_string();
+                return engine::detail::normalized(beside);
             }
-            if (const auto env = cg::util::cstd::get_env("PATH"))
-            {
-                std::stringstream env_stream{*env};
-                std::string       entry;
-                while (std::getline(env_stream, entry, ';'))
-                {
-                    if (entry.empty())
-                    {
-                        continue;
-                    }
-                    const fs::path candidate =
-                        fs::path{entry} / "clang-scan-deps.exe";
-                    if (fs::is_regular_file(candidate, ec))
-                    {
-                        return candidate.lexically_normal().generic_string();
-                    }
-                }
-            }
-            return {};
+            return engine::detail::tool_on_path(
+                engine::path_environment("PATH"),
+                name);
         }
 
         [[nodiscard]]
@@ -386,10 +372,10 @@ export namespace cg::clang
 
         /** @brief 产物字节数；缺失/空/读不到均为 0（长路径感知）。 */
         [[nodiscard]]
-        auto artifact_size(const std::string& path) -> std::int64_t
+        auto artifact_size(const std::filesystem::path& path) -> std::int64_t
         {
             const cg::util::platform::FileMeta meta{
-                cg::util::platform::file_meta(std::filesystem::path{path})};
+                cg::util::platform::file_meta(path)};
             return meta.ok ? meta.size_bytes : 0;
         }
 
@@ -429,7 +415,7 @@ export namespace cg::clang
                 cg::util::platform::remove_file(tmp);
                 return false;
             }
-            if (artifact_size(tmp.generic_string()) != donor_size
+            if (artifact_size(tmp) != donor_size
                 || !pcm_header_ok(tmp.generic_string()))
             {
                 cg::util::platform::remove_file(tmp);

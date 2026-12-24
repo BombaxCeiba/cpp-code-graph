@@ -252,21 +252,21 @@ export namespace cg::clang
                 {
                     continue;
                 }
-                if (a == "/Fi" || a == "/Fa" || a == "/Fe" || a == "/Fm")
+                namespace sw = cg::util::msvcswitch;
+                const auto option = sw::match(a);
+                if (option.kind == sw::Kind::Dump || option.output())
                 {
-                    // 分写值只有在下一 token 不是旗标时才是输出路径（cl
-                    // 型守卫）。
-                    if (cg::clang::detail::cl_value_follows(p.argv, i))
+                    // 产物与清单开关的值可缺：下一个 token 是开关或源文件
+                    // 时不吞，与装载层、采集金丝雀同一条规则。
+                    if (a == option.name
+                        && sw::value_follows(p.argv, i, sw::ValueRule::Output))
                     {
                         ++i;
                     }
                     continue;
                 }
-                // /Fi* /FA* /Fa* /Fe* /Fm*：/FA 可无值（/FA、/FAs、/FAcs）。
-                if ((a.starts_with("/Fi") || a.starts_with("/FA")
-                     || a.starts_with("/Fa") || a.starts_with("/Fe")
-                     || a.starts_with("/Fm"))
-                    && a.size() > 3)
+                // /FA 可无值（/FA、/FAs、/FAcs）。
+                if (a.starts_with("/FA") && a.size() > 3)
                 {
                     continue;
                 }
@@ -305,31 +305,10 @@ export namespace cg::clang
                     mod.kind == cg::clang::detail::MsvcModuleSwitchKind::valued)
                 {
                     if (!mod.joined
-                        && cg::clang::detail::cl_header_value_follows(
-                            p.argv,
-                            i))
+                        && sw::value_follows(p.argv, i, sw::ValueRule::Output))
                     {
                         ++i; // 紧随其后的输出文件/路径值
                     }
-                    continue;
-                }
-                if (a == "/Fo" || a == "/Fd")
-                {
-                    ++i;
-                    continue;
-                }
-                if ((a.starts_with("/Fo") || a.starts_with("/Fd"))
-                    && a.size() > 3)
-                {
-                    continue;
-                }
-                if (a == "/Fp")
-                {
-                    ++i;
-                    continue;
-                }
-                if (a.starts_with("/Fp") && a.size() > 3)
-                {
                     continue;
                 }
                 argv.push_back(a);
@@ -361,12 +340,16 @@ export namespace cg::clang
                 argv.emplace_back("/WX-");
             }
             // 记录 argv 已含输入（MSBuild sidecar 的逐字 argv）时不再追加；
-            // GNU cdb 的 loader 丢弃了位置输入，这里补回。
+            // cdb 的 loader 丢弃了位置输入，这里补回。POSIX 绝对路径以 '/'
+            // 开头，要按规范化路径比较，否则 clang-cl 会收到两份输入。
             bool              has_input = false;
             const std::string want = cg::util::norm_path(p.input);
             for (const std::string& a : argv)
             {
-                if (!a.empty() && a[0] != '-' && a[0] != '/'
+                if (!a.empty()
+                    && !(
+                        p.cl_mode ? cg::util::msvcswitch::is_option(a)
+                                  : cg::clang::detail::is_gnu_flag_token(a))
                     && cg::util::norm_path(
                            (std::filesystem::path{p.directory} / a)
                                .lexically_normal()

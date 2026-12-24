@@ -11,14 +11,25 @@ export module cg.cli.msbuild.run;
 
 import std;
 import cg.util;
-import cg.clang;
-import cg.graph;
-import cg.msbuild;
-import cg.cli.parse;
-import cg.cli.runners;
-import cg.cli.layout;
+import cg.msbuild.pipeline.configs;
+import cg.cli.parse.model;
 import cg.cli.msbuild.setup;
+#if defined(_WIN32)
+import cg.clang.compile_db.model;
+import cg.clang.compile_db.load;
+import cg.clang.pch.model;
+import cg.clang.pch.plan;
+import cg.graph.build.model;
+import cg.msbuild.translate;
+import cg.msbuild.pipeline.registry;
+import cg.msbuild.pipeline.wraplog;
+import cg.msbuild.pipeline.extractargs;
+import cg.msbuild.eval;
+import cg.cli.runners.engine;
+import cg.cli.runners.tail;
+import cg.cli.layout;
 import cg.cli.msbuild.channel;
+#endif
 
 export namespace cg::cli
 {

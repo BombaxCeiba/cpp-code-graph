@@ -12,9 +12,10 @@
 export module cg.analysis.dispatch.statics;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.query.stats;
 import cg.analysis.model;
-import cg.analysis.propagate;
+import cg.analysis.propagate.model;
 import cg.analysis.dispatch.graph;
 import cg.analysis.dispatch.context;
 

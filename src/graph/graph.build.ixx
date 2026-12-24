@@ -50,7 +50,7 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.db;
-import cg.clang;
+import cg.clang.compile_db.model;
 export import cg.graph.waveflush;
 export import cg.graph.symledger;
 export import cg.graph.headdomain;
@@ -376,7 +376,7 @@ export namespace cg::graph
                 graph.path_of;
             std::unordered_map<cg::db::FileId, std::vector<cg::db::FileId>>&
                 rev = graph.rev;
-            build_import_reverse_graph_(commands, fid_of, path_of, rev);
+            build_import_reverse_graph_(commands, fid_of, rev);
 
             ContentScan content_scan = scan_content_dirty_(snap, graph);
             std::unordered_set<cg::db::FileId>& content_dirty =
@@ -659,7 +659,7 @@ export namespace cg::graph
                 const auto t_a1 = std::chrono::steady_clock::now();
 
                 vote_symbol_faces_(st, views, phase_a, reg, beat);
-                purge_failed_and_ghost_args_(st, views, phase_a, beat);
+                purge_failed_and_ghost_args_(st, views, phase_a);
 
                 emit_batch_analysis_(st, views, phase_a, reg, beat);
                 if (fb_.fb_active_)
@@ -681,7 +681,7 @@ export namespace cg::graph
                 feed_edge_slots_(st, views, phase_a, reg, beat, feed);
                 insert_edges_and_includes_(st, views, phase_a, reg, beat, feed);
 
-                write_file_status_(st, reg, beat, now, missing_fids);
+                write_file_status_(st, reg, now, missing_fids);
                 const auto t_b1 = std::chrono::steady_clock::now();
 
                 settle_fingerprints_(st, views, reg, beat);
@@ -772,9 +772,12 @@ export namespace cg::graph
      * 兜底路径）：dispatch 边的 caller/target 键与站点文件路径都来自
      * 库内已提交行。空库（无 call_sites）时与普通批一样自然产出空结果并
      * 清掉 stale 标注。dispatch=false 的库不适用（编辑批也不会延迟）。
+     *
+     * GCC 16.2.1 Debug 下若声明为 inline，导入方 cli.update 会引用局部
+     * 类型 BulkRestore 的析构函数却找不到定义。让本模块提供函数体和析构函数。
      */
     [[nodiscard]]
-    inline auto converge_dispatch(
+    auto converge_dispatch(
         cg::db::GraphStore& store,
         const IndexOptions& opt) -> IndexSummary
     {

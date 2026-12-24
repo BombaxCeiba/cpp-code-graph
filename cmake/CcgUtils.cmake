@@ -228,15 +228,17 @@ function(ccg_module_target target)
     ccg_asan_target(${target})
 endfunction()
 
-# 登记一个纯模块的测试可执行文件：链接 cg_core、编译
-# 测试骨架接口，并在测试期把工具集 bin 目录前插进 PATH，
-# 使运行期 DLL（libc++.dll、libclang.dll 闭包）在 ctest 下可解析。
-function(ccg_add_test name)
+# 测试只构建所需的层，测试骨架在各测试程序之间共用。
+function(ccg_add_test name layer)
     add_executable(${name})
     ccg_module_target(${name})
-    ccg_add_modules(${name} "${CMAKE_CURRENT_SOURCE_DIR}"
-        ${ARGN} test_harness.ixx)
-    target_link_libraries(${name} PRIVATE cg_core)
+    if(WIN32)
+        ccg_add_modules(${name} "${CMAKE_CURRENT_SOURCE_DIR}" ${ARGN} test_harness.ixx)
+        target_link_libraries(${name} PRIVATE cg_core)
+    else()
+        ccg_add_modules(${name} "${CMAKE_CURRENT_SOURCE_DIR}" ${ARGN})
+        target_link_libraries(${name} PRIVATE ${layer} cg_test_harness)
+    endif()
     add_test(NAME ${name} COMMAND ${name})
     ccg_test_path_mods(_path_mods)
     set_tests_properties(${name} PROPERTIES ENVIRONMENT_MODIFICATION

@@ -11,7 +11,9 @@
 export module cg.analysis.propagate.types;
 
 import std;
-import cg.db;
+import cg.db.schema;
+import cg.db.typeset;
+import cg.db.store;
 import cg.analysis.model;
 import cg.analysis.snapshot;
 import cg.analysis.propagate.slots;
@@ -198,14 +200,14 @@ export namespace cg::analysis
              *           先后分配，此后稳定）。
              */
             [[nodiscard]]
-            cg::db::TypeId register_type_text(std::string_view text)
+            cg::db::TypeId register_type_text(std::string_view type_text)
             {
-                if (const auto found = type_table.id_of(text))
+                if (const auto found = type_table.id_of(type_text))
                 {
                     return *found;
                 }
-                const cg::db::TypeId id = store.type_id_of(text);
-                type_table.add(id, text);
+                const cg::db::TypeId id = store.type_id_of(type_text);
+                type_table.add(id, type_text);
                 return id;
             }
 
@@ -216,9 +218,9 @@ export namespace cg::analysis
             {
                 std::vector<cg::db::TypeId> ids;
                 ids.reserve(texts.size());
-                for (const std::string& text : texts)
+                for (const std::string& type_text : texts)
                 {
-                    ids.push_back(register_type_text(text));
+                    ids.push_back(register_type_text(type_text));
                 }
                 std::ranges::sort(ids);
                 ids.erase(std::unique(ids.begin(), ids.end()), ids.end());

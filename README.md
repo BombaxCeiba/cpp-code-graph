@@ -203,13 +203,23 @@ flowchart TB
 
 ### 第一步：构建与安装
 
-ccg 从源码构建交付（自身支持 clang 与 MSVC 双工具链，均使用 Ninja Multi-Config 生成器；MSVC 路线要求 CMake ≥ 4.4，且需在 x64 Native Tools Command Prompt 里配置）：
+ccg 使用 C++23 具名模块和 Ninja Multi-Config。Windows 可选 Clang 或 MSVC（后者需在 x64 Native Tools Command Prompt 中配置），Linux 可选 Clang 或 GCC。预设要求 CMake ≥ 4.4。
 
 ```bash
-cmake --preset clang-dev            # 或 msvc-dev
+cmake --preset clang-dev
 cmake --build build/clang-dev --config Release
 cmake --install build/clang-dev --config Release --prefix <发布目录>
 ```
+
+使用其他工具链时，将上面三处 `clang-dev` 换成 `msvc-dev` 或 `gcc-dev`。Linux 开发构建可直接运行以下命令，使用 Clang 时把预设改为 `clang-dev`：
+
+```bash
+cmake --preset gcc-dev
+cmake --build --preset gcc-dev
+ctest --preset gcc-dev
+```
+
+Linux 已验证的 Debug 组合是 CMake 4.5.1、Clang 23 或 GCC 16、提供 `import std` 的 libstdc++ 16。使用 GCC 构建仍需安装 clang-c 头文件、libclang、`clang++` 和 `clang-scan-deps`。libclang 无法直接读取 GCC 生成的 GCM 模块文件，若要用构建产物索引 ccg 自身，请使用 Clang 构建树。
 
 产物是一个**扁平发布目录**：`ccg`（或 `ccg.exe`）二进制、`.ccg/`（编辑器钩子材料）、`docs/`（全部手册随包分发）、`ccg-install.cmd` 与 `ccg-install.sh`（PATH 安装器）。三者必须保持同级——钩子安装与文档解析都依赖这个相对位置。
 
@@ -318,9 +328,9 @@ MSVC 方言的翻译层有完整的失败类别分诊：逐 TU 记录失败类�
 | MSBuild 解决方案采集 | 原生支持 | `--list` 可用，其余子命令干净失败（明确报错不装死） |
 | 解析引擎形态 | libclang.dll（运行时加载） | libclang.so（运行时加载） |
 | PATH 安装器 | ccg-install.cmd（cmd/PowerShell） | ccg-install.sh（bash，Git Bash 亦可） |
-| 构建 ccg 自身 | MSVC 或 clang 双工具链 | clang 工具链 |
+| 构建 ccg 自身 | MSVC 或 Clang | Linux 支持 Clang 和 GCC |
 
-工具链有两层含义：构建 ccg 自身支持 MSVC 与 clang 双 preset（C++23 具名模块，Ninja Multi-Config 生成器）；被索引的目标工程同样支持 MSVC 与 clang 双方言——cl 拼写的编译数据库经翻译层对齐进入索引，MSBuild 路线产出的条目则自动完成这层对齐。MSBuild 求值通道对未声明编码的条目还按系统 ANSI 代码页注入 `-finput-charset`（GBK 等本地编码源码可解析，带 BOM 文件不受影响）。
+构建 ccg 的编译器与解析目标工程的引擎相互独立。各预设都用 libclang 解析源码。翻译层将 cl 风格的编译命令转换为引擎可用的参数，MSBuild 采集的条目也会自动转换。MSBuild 求值通道对未声明编码的条目还按系统 ANSI 代码页注入 `-finput-charset`（GBK 等本地编码源码可解析，带 BOM 文件不受影响）。
 
 ## 性能与规模要点
 

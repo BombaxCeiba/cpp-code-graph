@@ -802,7 +802,9 @@ export namespace cg::cli
                 if (cg::util::cstd::get_env("CCG_TEST_CRASH_AFTER_DIGEST_CLAIM")
                         .has_value())
                 {
-                    std::abort();
+                    // 不展开栈、不刷新输出。MSVC Debug 的 abort 可能等待
+                    // 交互式报告，导致测试等不到认领者退出。
+                    std::_Exit(3);
                 }
 
                 std::size_t omitted =

@@ -804,7 +804,10 @@ file(SHA256 "${_link_cdb}" _cdb_before)
 # （失败保旧同步保快照——快照只在成功后写）。
 set(_link_snapshot "${work}/link/.ccg/msbuild/Debug-x64/snapshot.json")
 file(SHA256 "${_link_snapshot}" _snap_before)
-file(READ "${work}/link/mathlib/mathlib/mathlib.vcxproj" _mathlib_vcx)
+# 快照比较原始字节。Windows 的 file(WRITE) 会把 LF 改成 CRLF，
+# 通过文本变量恢复会让内容未改的工程也触发重采。
+file(COPY_FILE "${work}/link/mathlib/mathlib/mathlib.vcxproj"
+               "${work}/mathlib.vcxproj.saved")
 file(WRITE "${work}/link/msbdemo/msbdemo.vcxproj" "<Project>\n<Broken")
 file(WRITE "${work}/link/mathlib/mathlib/mathlib.vcxproj" "<Project>\n<Broken")
 execute_process(
@@ -832,7 +835,8 @@ expect_rc(0 "工程文件联动·失败保旧 database keeps the previous corpus
 # 事件被 skipped-unchanged 吸收：行出队、无派生子进程、语料不动
 # （语料本就与复原后的输入一致——失败轮没动过它）。
 file(WRITE "${work}/link/msbdemo/msbdemo.vcxproj" "${_link_vcx_patched}")
-file(WRITE "${work}/link/mathlib/mathlib/mathlib.vcxproj" "${_mathlib_vcx}")
+file(COPY_FILE "${work}/mathlib.vcxproj.saved"
+               "${work}/link/mathlib/mathlib/mathlib.vcxproj")
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env "INCLUDE=${_captured_include}"
             -- "${exe}" update "${work}/link/msbdemo/msbdemo.vcxproj"

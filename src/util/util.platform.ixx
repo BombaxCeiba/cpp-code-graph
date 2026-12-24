@@ -15,7 +15,7 @@
  * 函数按职责分域在点分子模块实现：cg.util.platform.process（进程探针）、
  * cg.util.platform.file（文件系统操作）、cg.util.platform.environment（进程环境
  * 与文本转换）、cg.util.platform.exec（子进程捕获）、cg.util.platform.childrun
- * （仅 Windows 的配置化捕获原语）、cg.util.platform.cpu（处理器能力探测）。本单
+ * （配置化子进程捕获）、cg.util.platform.cpu（处理器能力探测）。本单
  * 元聚合再导出，消费者经 import cg.util.platform 取得全部名字，可达面不变。
  */
 export module cg.util.platform;

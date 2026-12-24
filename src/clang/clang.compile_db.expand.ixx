@@ -162,29 +162,6 @@ export namespace cg::clang
             return tokens[k];
         }
 
-        /** @brief cl 旗标是否为分写值形态（值经守卫单点跟随）。 */
-        [[nodiscard]]
-        constexpr auto is_cl_separate_value_flag(std::string_view t) -> bool
-        {
-            return t == "/Fp" || t == "/Fo" || t == "/Fd" || t == "/I"
-                   || t == "/external:I" || t == "/FI" || t == "/D" || t == "/U"
-                   || t == "/FU" || t == "/AI" || t == "/arch"
-                   || t == "/source-charset" || t == "/execution-charset"
-                   || t == "/validate-charset";
-        }
-
-        /** @brief token 以 cl 旗标前缀连写时剥出非空值段；不匹配时无值。 */
-        [[nodiscard]]
-        inline auto cl_joined_value(std::string_view t, std::string_view prefix)
-            -> std::optional<std::string>
-        {
-            if (!t.starts_with(prefix) || t.size() <= prefix.size())
-            {
-                return std::nullopt;
-            }
-            return std::string{t.substr(prefix.size())};
-        }
-
         /**
          * @brief 响应文件 token 的模块旗标与路径解析。
          *

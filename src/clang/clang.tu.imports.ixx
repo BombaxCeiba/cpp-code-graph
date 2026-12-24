@@ -319,7 +319,7 @@ export namespace cg::clang
         if (!std_umbrella && !header_unit_includes && !demodule
             && dropped_modules.empty())
         {
-            return ImportOverlay{.text = std::string{src}};
+            return ImportOverlay{.text = std::string{src}, .replaced = {}};
         }
         std::string              out{src};
         std::vector<std::string> replaced_names;

@@ -469,7 +469,6 @@ export namespace cg::cli
         void ptu_emit_impact_zero(
             const PtuSymbolCtx& ctx,
             const PtuEmitState& emit_state,
-            const ImpactInfo&   impact,
             const PtSymbolRefs& srefs,
             const std::string&  source_file)
         {
@@ -772,7 +771,6 @@ export namespace cg::cli
                 ptu_emit_impact_zero(
                     ctx,
                     emit_state,
-                    impact,
                     srefs,
                     source_file);
                 return;

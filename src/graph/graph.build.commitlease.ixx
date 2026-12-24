@@ -12,7 +12,9 @@ export module cg.graph.build.commitlease;
 import std;
 import cg.util;
 import cg.util.cstd;
-import cg.db;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
 import cg.graph.waveflush;
 import cg.graph.symledger;
 import cg.graph.build.model;
@@ -489,7 +491,7 @@ export namespace cg::graph
             for (const TuView& tv : out.tu_views)
             {
                 out.entry_votes.push_back(
-                    EntryVotes{.cmd = tv.cmd, .digest = tv.digest});
+                    EntryVotes{.cmd = tv.cmd, .digest = tv.digest, .votes = {}});
             }
 
             out.rewrite = st.reached;

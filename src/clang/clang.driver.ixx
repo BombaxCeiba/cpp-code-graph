@@ -1,12 +1,3 @@
-module;
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 /**
  * @module cg.clang.driver
  *
@@ -19,19 +10,16 @@ module;
  * 世界观）。
  *
  * @internal
- * 解析顺序：先锚定在已加载引擎库位置的候选（其目录，再按 bin/ 与
- * lib/ 布局取安装前缀），然后显式覆盖——CCG_LLVM_ROOT 环境变量或
- * `ccg index --llvm-root` 选项（CLI 仅在该 flag 实际选定引擎时设置
- * 后者；数据库的 llvm-path 配置始终优先于它）——最后 PATH 搜索。
+ * `ccg index --llvm-root` 显式指定驱动器根时只查该安装。CLI 仅在该
+ * 选项实际选定引擎时设置此覆盖，数据库的 llvm-path 配置优先于它。
+ * 否则先从已加载的引擎库推导安装前缀，再查 CCG_LLVM_ROOT 和 PATH。
  * env/PATH 两级保留为纯引擎布局（旁边没有驱动器的孤零 libclang.dll）
  * 的兜底；覆盖指向无驱动器的前缀时查找失败而非静默下落。结果按已
  * 加载引擎缓存（键为 loaded_clang_library_path()）：一个进程内引擎
  * 会在索引收尾之间于静止期切换（按数据库世界观，如 `ccg msbuild
  * --all`），为前一引擎构建的缓存解析绝不能补充经由新引擎的解析。
- * 全局模块片段说明：windows.h 是允许置于全局模块片段的系统头
- * ——驱动器发现需要 Windows 模块 API（哪个
- * DLL 已加载）与窄宽互转（MultiByteToWideChar 的 CP_ACP 面）；子进程
- * 讯问已收敛到 cg.util.platform 的捕获原语 run_child。
+ * 驱动器、参数和 cwd 在进程层统一用 UTF-8。仅在读取原生窄字符输入
+ * （如 Windows 的 vswhere 路径）时按系统代码页解码。Linux 传原始字节。
  */
 export module cg.clang.driver;
 
@@ -39,6 +27,7 @@ import std;
 import cg.util;
 import cg.util.cstd;
 import cg.clang.capi;
+import cg.clang.loader;
 
 export namespace cg::clang
 {
@@ -98,80 +87,33 @@ export namespace cg::clang
         };
 
         /**
-         * @brief Windows API 边界的窄字符与宽字符互转（刻意 CP_ACP，非
-         * UTF-8）。
-         *
-         * 输入来自 ANSI 代码页的世界（PATH 环境值、旧式进程输出），不是
-         * UTF-8 载荷；UTF-8 边界一律用 cg::util::platform::widen_utf8——两者
-         * 代码页语义不同，合并即错，故并存且不得互相替换。
-         */
-        [[nodiscard]]
-        auto to_wide(std::string_view text) -> std::wstring
-        {
-            if (text.empty())
-            {
-                return {};
-            }
-            const int len = MultiByteToWideChar(
-                CP_ACP,
-                0,
-                text.data(),
-                static_cast<int>(text.size()),
-                nullptr,
-                0);
-            std::wstring wide(static_cast<std::size_t>(len), L'\0');
-            MultiByteToWideChar(
-                CP_ACP,
-                0,
-                text.data(),
-                static_cast<int>(text.size()),
-                wide.data(),
-                len);
-            return wide;
-        }
-
-        /**
-         * @brief 运行 `exe args...`：喂空 stdin 并捕获 stdout 与 stderr。
+         * @brief 以 UTF-8 文本运行 `exe args...`：喂空 stdin 并捕获
+         * stdout 与 stderr。驱动器讯问与 BMI 工具链共用的唯一进程入口。
          *
          * @internal
-         * cg::util::platform::run_child 捕获原语的驱动器配置层：EofPipe 喂空
-         * stdin（写端派生后立即关闭，子进程即时见 EOF）、两路并发排水、
-         * CREATE_NO_WINDOW、到点终止。并发排水与超时的死锁教训（失败的接口
-         * 单元向空 stdout 的 stderr 写数兆诊断，顺序排空会挂死整个索引运行）
-         * 沉淀在原语的行为清单里，此处只保留驱动器特有的差异：
-         * lpCurrentDirectory 逐子进程传递（线程池并发重放多个 producer，
-         * 进程 cwd 是共享状态，绝不能 chdir）；无路径分隔符的可执行名
-         * （cmd.exe、PATH 上的 vswhere.exe）必须交给 CreateProcess 的标准
-         * PATH 搜索（application 点名时不做搜索，裸名会被当作相对当前目录
-         * 而失败）。等待上限默认 600 秒，宽于最慢的合法调用（完整 std.pcm
-         * 构建约 2 秒；模板错误级联加的是秒级不是分钟级）；超时则终止子
-         * 进程，非零退出码经调用方常规失败路径呈现——任何驱动器运行都不得
-         * 永久挂起索引。
+         * 三个文本入参都按 UTF-8 原样交给 run_child：Windows 上平台层
+         * 拓宽为 UTF-16 再走 CreateProcessW，含中文的工作目录和参数才会
+         * 按原字节抵达子进程。任何一处改按系统代码页解码，同一个中文
+         * 路径就会在两处被解释成两个目录。POSIX 上只传原始字节。平台层
+         * 负责参数转义、裸名搜索和并发读取两路输出。线程池可同时重放
+         * 多个编译命令，cwd 只传给对应子进程。等待上限默认 600 秒，超时
+         * 按非零退出码处理，避免阻塞整个索引。
          */
         [[nodiscard]]
         auto run_process(
-            const std::wstring&              exe,
-            const std::vector<std::wstring>& args,
-            const std::wstring&              cwd = {},
-            std::chrono::milliseconds timeout = std::chrono::milliseconds{
+            const std::string&              exe,
+            const std::vector<std::string>& args,
+            const std::string&              cwd = {},
+            std::chrono::milliseconds       timeout = std::chrono::milliseconds{
                 600'000}) -> ProcResult
         {
-            std::wstring cmdline = L"\"" + exe + L"\"";
-            for (const std::wstring& arg : args)
-            {
-                cmdline +=
-                    L" " + cg::util::platform::quote_for_command_line(arg);
-            }
             cg::util::platform::ChildRunSpec spec;
-            spec.cmdline = std::move(cmdline);
-            if (exe.find_first_of(L"/\\") != std::wstring::npos)
-            {
-                spec.application = exe;
-            }
+            spec.argv.reserve(args.size() + 1);
+            spec.argv.push_back(exe);
+            spec.argv.insert(spec.argv.end(), args.begin(), args.end());
             spec.cwd = cwd;
-            spec.stdin_mode = cg::util::platform::ChildStdin::EofPipe;
             spec.kill_after = timeout;
-            const cg::util::platform::ChildRunResult run =
+            cg::util::platform::ChildRunResult run =
                 cg::util::platform::run_child(spec);
             ProcResult result;
             result.started = run.started && run.pipes_ok;
@@ -182,28 +124,23 @@ export namespace cg::clang
         }
 
         /**
-         * @brief 引擎库路径的目录（空时返回 ""）。
+         * @brief 引擎库或驱动器所在的目录（空时返回空路径）。
          *
          * @internal 下方一切引擎派生驱动器候选的锚点——它取代了旧的“链接器
          * 绑定了哪个 libclang”问题：cg.clang.capi 记录加载器打开的路径，
          * 因此引擎的安装也命名了驱动器的安装。
          */
         [[nodiscard]]
-        auto library_dir_of(const std::string& library_path) -> std::string
+        auto tool_directory(const std::string& path) -> std::filesystem::path
         {
-            if (library_path.empty())
-            {
-                return {};
-            }
-            return std::filesystem::path{library_path}
+            return cg::util::platform::fs_path_from_utf8(path)
                 .parent_path()
-                .lexically_normal()
-                .generic_string();
+                .lexically_normal();
         }
 
-        /** @brief dir 下 clang++.exe / clang.exe 中首个存在的候选。 */
+        /** @brief 与引擎发现共用当前平台的驱动器名和优先顺序。 */
         [[nodiscard]]
-        auto driver_under(const std::string& dir) -> std::string
+        auto driver_under(const std::filesystem::path& dir) -> std::string
         {
             namespace fs = std::filesystem;
             if (dir.empty())
@@ -211,12 +148,14 @@ export namespace cg::clang
                 return {};
             }
             std::error_code ec;
-            for (const char* name : {"clang++.exe", "clang.exe"})
+            for (const auto name : engine::discovery_driver_names)
             {
-                const fs::path candidate = fs::path{dir} / name;
+                const fs::path candidate = dir / name;
                 if (fs::is_regular_file(candidate, ec))
                 {
-                    return candidate.lexically_normal().generic_string();
+                    return cg::util::to_forward_slashes(
+                        cg::util::platform::fs_path_to_utf8(
+                            candidate.lexically_normal()));
                 }
             }
             return {};
@@ -231,38 +170,19 @@ export namespace cg::clang
         [[nodiscard]]
         auto driver_on_path_from(const std::string& path_env) -> std::string
         {
-            namespace fs = std::filesystem;
-            if (path_env.empty())
-            {
-                return {};
-            }
-            std::error_code   ec;
-            std::string       entry;
-            std::stringstream env{path_env};
-            while (std::getline(env, entry, ';'))
-            {
-                if (entry.empty())
-                {
-                    continue;
-                }
-                const std::string hit = driver_under(entry);
-                if (!hit.empty())
-                {
-                    return hit;
-                }
-            }
-            return {};
+            return engine::detail::first_on_path(path_env, driver_under);
         }
 
         /**
          * @brief 锚定在 LLVM 引擎库所在目录（解析实际经由的安装）的驱动器
          * 候选。
          *
-         * 依次尝试：目录本身；bin/ 与 lib/ 安装布局下取安装前缀与其 bin/；
-         * 库位于前缀根时取该目录自己的 bin/。无匹配时返回 ""。
+         * 先尝试库所在目录。若该目录在安装布局清单中，再查前缀和前缀下
+         * 的 bin/，否则直接查该目录下的 bin/。无匹配时返回 ""。
          */
         [[nodiscard]]
-        auto driver_near(const std::string& library_dir) -> std::string
+        auto driver_near(const std::filesystem::path& library_dir)
+            -> std::string
         {
             namespace fs = std::filesystem;
             if (library_dir.empty())
@@ -273,16 +193,18 @@ export namespace cg::clang
             {
                 return hit;
             }
-            const fs::path base{library_dir};
-            if (base.filename() == "bin" || base.filename() == "lib")
+            if (std::ranges::contains(
+                    engine::installation_subdirs,
+                    cg::util::platform::fs_path_to_utf8(
+                        library_dir.filename())))
             {
-                const fs::path    prefix = base.parent_path();
-                const std::string hit = driver_under(prefix.generic_string());
+                const fs::path    prefix = library_dir.parent_path();
+                const std::string hit = driver_under(prefix);
                 return !hit.empty()
                            ? hit
-                           : driver_under((prefix / "bin").generic_string());
+                           : driver_under(prefix / engine::driver_subdir);
             }
-            return driver_under((base / "bin").generic_string());
+            return driver_under(library_dir / engine::driver_subdir);
         }
 
         /**
@@ -301,14 +223,14 @@ export namespace cg::clang
                 return {};
             }
             std::error_code ec;
-            const fs::path  base{root};
+            const fs::path  base = cg::util::platform::fs_path_from_utf8(root);
             if (fs::is_regular_file(base, ec))
             {
-                return driver_near(base.parent_path().generic_string());
+                return driver_near(base.parent_path());
             }
-            const std::string hit = driver_under(root);
+            const std::string hit = driver_under(base);
             return !hit.empty() ? hit
-                                : driver_under((base / "bin").generic_string());
+                                : driver_under(base / engine::driver_subdir);
         }
 
         /**
@@ -410,7 +332,7 @@ export namespace cg::clang
             std::string driver;
             if (!engine_library.empty())
             {
-                driver = driver_near(library_dir_of(engine_library));
+                driver = driver_near(tool_directory(engine_library));
             }
             if (driver.empty())
             {
@@ -439,9 +361,8 @@ export namespace cg::clang
             }
             info.driver = driver;
 
-            const std::wstring exe = to_wide(driver);
-            const ProcResult   resource =
-                run_process(exe, {L"-print-resource-dir"});
+            const ProcResult resource =
+                run_process(driver, {"-print-resource-dir"});
             if (resource.started && resource.exit_code == 0)
             {
                 info.resource_dir =
@@ -449,30 +370,30 @@ export namespace cg::clang
             }
 
             const ProcResult cxx_report =
-                run_process(exe, {L"-E", L"-v", L"-x", L"c++", L"-"});
+                run_process(driver, {"-E", "-v", "-x", "c++", "-"});
             if (cxx_report.started && cxx_report.exit_code == 0)
             {
                 info.cxx_include_dirs =
                     include_dirs_from_report(cxx_report.err);
             }
             const ProcResult c_report =
-                run_process(exe, {L"-E", L"-v", L"-x", L"c", L"-"});
+                run_process(driver, {"-E", "-v", "-x", "c", "-"});
             if (c_report.started && c_report.exit_code == 0)
             {
                 info.c_include_dirs = include_dirs_from_report(c_report.err);
             }
             // cl 方言单独讯问：同一二进制、不同 driver 模式，搜索链完全不同。
             const ProcResult cl_cxx_report = run_process(
-                exe,
-                {L"--driver-mode=cl", L"-E", L"-v", L"-x", L"c++", L"-"});
+                driver,
+                {"--driver-mode=cl", "-E", "-v", "-x", "c++", "-"});
             if (cl_cxx_report.started && cl_cxx_report.exit_code == 0)
             {
                 info.cl_cxx_include_dirs =
                     include_dirs_from_report(cl_cxx_report.err);
             }
             const ProcResult cl_c_report = run_process(
-                exe,
-                {L"--driver-mode=cl", L"-E", L"-v", L"-x", L"c", L"-"});
+                driver,
+                {"--driver-mode=cl", "-E", "-v", "-x", "c", "-"});
             if (cl_c_report.started && cl_c_report.exit_code == 0)
             {
                 info.cl_c_include_dirs =
@@ -530,22 +451,12 @@ export namespace cg::clang
             {
                 root = state.root_override;
             }
-            std::string env_root;
-            if (const auto env = cg::util::cstd::get_env("CCG_LLVM_ROOT"))
-            {
-                env_root = *env;
-            }
-            std::string path_env;
-            if (const auto env = cg::util::cstd::get_env("PATH"))
-            {
-                path_env = *env;
-            }
             state.cached = detail::interrogate_driver(
                 detail::chain_driver_from(
                     root,
                     engine_library,
-                    env_root,
-                    path_env));
+                    engine::path_environment("CCG_LLVM_ROOT"),
+                    engine::path_environment("PATH")));
             state.cached_engine = engine_library;
         }
         return *state.cached;
@@ -818,14 +729,14 @@ export namespace cg::clang
         auto query_vs_install_root() -> std::string
         {
             const ProcResult r = run_process(
-                to_wide(vswhere_executable()),
-                {L"-latest",
-                 L"-products",
-                 L"*",
-                 L"-requires",
-                 L"Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                 L"-property",
-                 L"installationPath"},
+                cg::util::platform::native_to_utf8(vswhere_executable()),
+                {"-latest",
+                 "-products",
+                 "*",
+                 "-requires",
+                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                 "-property",
+                 "installationPath"},
                 {},
                 std::chrono::milliseconds{10'000});
             if (!r.started || r.exit_code != 0)
@@ -975,8 +886,8 @@ export namespace cg::clang
                 file << script;
             }
             return run_process(
-                L"cmd.exe",
-                {L"/d", L"/s", L"/c", to_wide(tmp.generic_string())},
+                "cmd.exe",
+                {"/d", "/s", "/c", cg::util::platform::fs_path_to_utf8(tmp)},
                 {},
                 std::chrono::milliseconds{10'000});
         }
@@ -1223,13 +1134,25 @@ export namespace cg::clang
             return {};
         }
         namespace fs = std::filesystem;
-        fs::path        exe{compiler};
+        namespace plat = cg::util::platform;
+        fs::path        exe = plat::fs_path_from_utf8(compiler);
         std::error_code ec;
+#if defined(_WIN32)
+        // Windows 仍按记录的工作目录核对生产者。改查 PATH 可能选中另一套
+        // LLVM，把原本无法确认的版本当成 BMI 生产者版本，改变兼容性判定。
+        constexpr bool search_path = false;
+#else
+        // 编译数据库中的裸名 clang++ 要在记录的工作目录下按 PATH 搜索。
+        const bool search_path = !exe.has_parent_path();
+#endif
         if (exe.is_relative())
         {
-            exe = fs::path{work_dir} / exe;
+            exe = plat::fs_path_from_utf8(work_dir) / exe;
         }
-        const std::string      key = exe.lexically_normal().generic_string();
+        // PATH 里的 clang++ 和当前目录下的 ./clang++ 不一定是同一个文件。
+        const auto path = cg::util::to_forward_slashes(
+            plat::fs_path_to_utf8(exe.lexically_normal()));
+        const std::string      key = search_path ? "PATH:" + path : path;
         static std::mutex      mutex;
         const std::scoped_lock lock{mutex};
         static cg::util::StringMap<std::string> cache;
@@ -1238,10 +1161,12 @@ export namespace cg::clang
             return it->second;
         }
         std::string version;
-        if (fs::is_regular_file(exe, ec))
+        if (search_path || fs::is_regular_file(exe, ec))
         {
-            const detail::ProcResult probe =
-                detail::run_process(detail::to_wide(key), {L"--version"});
+            const detail::ProcResult probe = detail::run_process(
+                search_path ? compiler : plat::fs_path_to_utf8(exe),
+                {"--version"},
+                search_path ? work_dir : std::string{});
             if (probe.started && probe.exit_code == 0)
             {
                 const std::size_t nl = probe.out.find('\n');

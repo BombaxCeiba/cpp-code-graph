@@ -11,7 +11,8 @@ export module cg.analysis.propagate.symbollookup;
 
 import std;
 import cg.util;
-import cg.db;
+import cg.db.schema;
+import cg.db.query.stats;
 import cg.analysis.model;
 
 export namespace cg::analysis
@@ -163,7 +164,7 @@ export namespace cg::analysis
                     if (!cg::db::is_callable(e->kind)
                         || e->parent != meta.parent || e->ns != meta.ns
                         || e->sig_hash != meta.sig_hash
-                        || (e->flags & cg::db::sym_flags::is_const) != 0
+                        || ((e->flags & cg::db::sym_flags::is_const) != 0)
                                != meta.const_method)
                     {
                         continue;

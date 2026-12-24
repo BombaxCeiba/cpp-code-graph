@@ -12,8 +12,10 @@ export module cg.graph.build.files;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.clang;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.stats;
+import cg.clang.bmi.scan;
 
 export namespace cg::graph
 {

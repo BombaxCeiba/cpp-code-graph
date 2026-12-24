@@ -8,10 +8,11 @@ export module cg.cli.render.changes;
 
 import std;
 import cg.util;
-import cg.db;
-import cg.graph;
-import cg.analysis.model;
-import cg.cli.parse;
+import cg.db.schema;
+import cg.db.store;
+import cg.db.query.lookup;
+import cg.graph.traverse.model;
+import cg.cli.parse.model;
 import cg.cli.render.base;
 
 export namespace cg::cli::render

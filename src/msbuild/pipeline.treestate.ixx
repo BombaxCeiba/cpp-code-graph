@@ -1,19 +1,8 @@
-module;
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 /**
  * @module cg.msbuild.pipeline.treestate
  *
  * @brief
- * 目录树状态域（_WIN32）：沙箱差异与树快照、文件状态探针、自造产物分类（生成器声明输出、midl
+ * 目录树状态域：沙箱差异与树快照、文件状态探针、自造产物分类（生成器声明输出、midl
  * 产物、新文件归类）。
  */
 export module cg.msbuild.pipeline.treestate;
@@ -29,7 +18,6 @@ import cg.msbuild.pipeline.hostfind;
 export namespace cg::msbuild
 {
     namespace json = cg::util::json;
-#if defined(_WIN32)
 
     /** @brief 沙箱泄漏扫描的结果（分类后的新增文件）。 */
     struct SandboxDiff
@@ -530,5 +518,4 @@ export namespace cg::msbuild
         return out;
     }
 
-#endif // defined(_WIN32)
 } // namespace cg::msbuild

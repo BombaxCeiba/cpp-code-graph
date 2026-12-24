@@ -13,22 +13,8 @@ module;
  *        MsbuildEval 会话驱动（Begin 请求组装、NextEvent 事件流消费、
  *        看门狗限时与失败语义）。
  *
- * 求值面钉 51 线（VS 自带 Microsoft.Build.dll 是 net472 程序集，只有
- * CLR4 家族装得下）：会话经 cshost::try_open_msbuild_eval 建立（失败时
- * 带回错误码，供重试与诊断），不走 Select-String
- * 面的四候选降级链；51 线不可用（垫片缺席 / CLR 起不来）时 evaluate 以
- * 指引性诊断失败（装载失败形态），调用方按失败保旧处理。
- *
- * 事件流协议（垫片侧 MsbuildEval 类）：每工程先 progress（求值结论行）
- * 后 project（工程终态载荷：top_props/cl_item_definition/tus/import_closure），
- * 末事件 summary 是协议完成标志。本模块只把求值元数据过桥拿到结构化
- * 形态；argv 组装是组装器（cg.msbuild.compose）的职责，不在此层。
- *
- * 看门狗（进程内同步调用无法硬杀）：每次通道调用在工作线程执行、会话
- * 线程限时等待（CCG_EVAL_TIMEOUT_MS 可配，默认 300 秒——金标 4.5 秒 /
- * 59 工程锚的 66 倍余量）；超时放弃等待并 abandon 会话（此后不拆除——
- * 垫片孤儿线程仍在使用对象，拆除等于对托管对象的 use-after-free，
- * 对象与孤儿线程一起活到进程退出）。
+ * 请求和结果类型由 cg.msbuild.eval.model 提供。仅 cg.msbuild.eval.host
+ * 依赖 Windows 的求值通道，目录推导、请求构造和快照读写可独立使用。
  *
  * 刷新快照（内容哈希快照门）：本模块还持有求值产物的身份记录——成功求值
  * 采集的尾部把输入集（sln + 成员 vcxproj + import 闭包 + INCLUDE 哈希 +
@@ -52,93 +38,12 @@ export module cg.msbuild.eval;
 import std;
 import cg.util;
 import cg.util.cstd;
+export import cg.msbuild.eval.model;
+import cg.msbuild.eval.host;
 import cg.msbuild.pipeline; // find_msbuild / enumerate_sln_projects / SlnProject
 
 export namespace cg::msbuild::eval
 {
-
-    /** @brief Begin 请求里的成员工程（ccg 侧 sln 解析的强类型产物）。 */
-    struct EvalProjectIn
-    {
-        std::string name;    ///< sln 条目名
-        std::string vcxproj; ///< 绝对 .vcxproj（正斜杠）
-        std::string guid;    ///< "{...}"（sln 原样，含花括号）
-        std::string cfg;     ///< 成员 ActiveCfg 的配置段（"Debug"）
-        std::string plat;    ///< 成员 ActiveCfg 的平台段（"x64"）
-        bool build = true;   ///< Build.0 参与位（披露字段；组装侧过滤依据）
-    };
-
-    /**
-     * @brief 一次求值会话的完整请求（Begin 载荷的强类型面 + ObjCreate
-     *        构造参数）。
-     */
-    struct EvalRequest
-    {
-        std::string solution;     ///< sln 绝对路径
-        std::string config;       ///< 解决方案配置（"Debug"）
-        std::string platform;     ///< 解决方案平台（"x64"）
-        std::string vs_root;      ///< VS 安装根（VsInstallRoot 注入值）
-        std::string vc_targets;   ///< VCTargetsPath（尾反斜杠）
-        std::string vs_version;   ///< VisualStudioVersion（"18.0"）
-        std::string assembly_dir; ///< MSBuild.exe 同目录（ObjCreate 构造参数）
-        std::vector<EvalProjectIn> projects; ///< 成员清单（ActiveCfg 非空者）
-    };
-
-    /** @brief 单 TU 的枚举产物（37 字段完整面留在工程级 raw_json）。 */
-    struct EvalTu
-    {
-        std::string file;                ///< EvaluatedInclude 原样
-        std::string abs;                 ///< 绝对化（工程目录合成）
-        std::string excluded_from_build; ///< 非空且非 "false" 时的原样值
-    };
-
-    /**
-     * @brief 单工程求值产物（project 事件的结构化面 + 原始 JSON 全文）。
-     */
-    struct EvalProjectOut
-    {
-        std::string name;
-        std::string guid;
-        std::string vcxproj;
-        std::string active_cfg;
-        std::string active_platform;
-        bool        build_in_solution = true;
-        bool        degraded_missing_imports = false;
-        std::string error; ///< 空 = 成功；非空 = 工程级失败（不中断会话）
-        // —— 断言与披露用的关键字段提炼（完整 37 字段面在 raw_json）——
-        std::string platform_toolset; ///< top_props 的 PlatformToolset
-        std::string
-            language_standard; ///< cl_item_definition 的 LanguageStandard
-        std::string
-            defines; ///< cl_item_definition 的 PreprocessorDefinitions 原样
-        std::size_t         tu_count = 0;
-        std::vector<EvalTu> tus;
-        /** @brief 已解析 import 闭包的绝对路径（降级腿未解析的条目是
-         *         "?"——快照构建侧跳过该占位）。 */
-        std::vector<std::string> import_closure;
-        std::string raw_json; ///< project 事件 JSON 全文（组装器与取证面）
-    };
-
-    /**
-     * @brief 一轮求值会话的终态。
-     *
-     * completed 为真（拉到 summary）时 ok/failed_projects 是 summary 计数，
-     * projects 含每个成员的结构化产物（失败工程带 error 字段，不中断）。
-     * completed 为假 = 通道级失败（通道失败形态：线不可用 / 通道错误码 / 看门狗
-     * 超时 / 坏事件行），error 携带诊断文本，timed_out 单独标记看门狗
-     * 放弃等待（会话已 abandon，不再拆除）。
-     */
-    struct EvalOutcome
-    {
-        bool                        completed = false;
-        bool                        timed_out = false;
-        std::size_t                 ok_projects = 0;
-        std::size_t                 failed_projects = 0;
-        std::vector<EvalProjectOut> projects;
-        std::string                 error;
-        std::size_t tu_field_checks = 0; ///< summary 自检：回放校验次数
-        std::size_t mismatches = 0;      ///< summary 自检：失配次数（须为 0）
-    };
 
     // -----------------------------------------------------------------------
     // 发现链推导（纯文本与目录探测，零注册表路线）。
@@ -323,19 +228,8 @@ namespace cg::msbuild::eval
     {
 
         namespace fs = std::filesystem;
-        namespace plat = cg::util::platform;
-
-        /** utf-8 路径文本到 fs::path（Windows 下窄串按代码页误读非 ASCII
-         *  路径——夹具语料含 ü 名目录，必须经宽形态中转）。 */
-        [[nodiscard]]
-        auto fs_path_from_utf8(std::string_view utf8) -> fs::path
-        {
-#if defined(_WIN32)
-            return fs::path{plat::widen_utf8(utf8)};
-#else
-            return fs::path{utf8};
-#endif
-        }
+        using cg::util::platform::fs_path_from_utf8;
+        using cg::util::platform::fs_path_to_utf8;
 
         /** 目录名形态的守卫 props 探测锚（与 vc_targets_dir_of 共用）。 */
         [[nodiscard]]
@@ -352,83 +246,6 @@ namespace cg::msbuild::eval
             return fs::is_regular_file(p, ec);
         }
 
-        /** 讯问子进程（vswhere 回退专用；run_capture 同形态：安静、
-         *  捕获 stdout、无 stdin、继承环境）。 */
-        struct RunResult
-        {
-            bool        started = false;
-            int         exit_code = -1;
-            std::string out;
-        };
-
-        auto run_capture(const std::wstring& exe, const std::wstring& args)
-            -> RunResult
-        {
-            plat::ChildRunSpec spec;
-            spec.cmdline =
-                std::format(L"{} {}", plat::quote_for_command_line(exe), args);
-            spec.stdin_mode = plat::ChildStdin::NullHandle;
-            spec.create_no_window = true;
-            const plat::ChildRunResult run = plat::run_child(spec);
-            RunResult                  result;
-            result.started = run.started && run.pipes_ok;
-            result.exit_code = run.exit_code;
-            result.out = std::move(run.out);
-            return result;
-        }
-
-        /** 首条非空 stdout 行。 */
-        [[nodiscard]]
-        auto first_output_line(const std::string& output) -> std::string
-        {
-            std::istringstream lines{output};
-            std::string        line;
-            while (std::getline(lines, line))
-            {
-                cg::util::strip_cr(line);
-                if (!line.empty())
-                {
-                    return line;
-                }
-            }
-            return {};
-        }
-
-        /** vswhere 可执行名（规范 Installer 位置优先，缺席退回裸名交
-         *  PATH 搜索；环境读取经 cstd 封装——MSVC 侧走安全变体）。 */
-        [[nodiscard]]
-        auto resolve_vswhere() -> std::wstring
-        {
-            if (const std::optional<std::string> x86 =
-                    cg::util::cstd::get_env("ProgramFiles(x86)");
-                x86.has_value() && !x86->empty())
-            {
-                const fs::path  candidate = fs_path_from_utf8(*x86)
-                                            / L"Microsoft Visual Studio"
-                                            / L"Installer" / L"vswhere.exe";
-                std::error_code ec;
-                if (fs::is_regular_file(candidate, ec))
-                {
-                    return candidate.wstring();
-                }
-            }
-            return L"vswhere.exe";
-        }
-
-        /** vswhere 回退讯问（-property installationPath 的首行）。 */
-        [[nodiscard]]
-        auto vswhere_installation_path() -> std::string
-        {
-            const RunResult r = run_capture(
-                resolve_vswhere(),
-                L"-latest -products * -property installationPath");
-            if (!r.started || r.exit_code != 0)
-            {
-                return {};
-            }
-            return first_output_line(r.out);
-        }
-
         /** active_cfg（"Debug|x64"）拆两段；无 '|' 时整体作配置、平台空。 */
         [[nodiscard]]
         auto split_cfg(const std::string& active_cfg)
@@ -440,213 +257,6 @@ namespace cg::msbuild::eval
                 return {active_cfg, {}};
             }
             return {active_cfg.substr(0, bar), active_cfg.substr(bar + 1)};
-        }
-
-        /** Begin 请求 JSON（json 门面构造；载荷键序对齐垫片侧解析）。 */
-        [[nodiscard]]
-        auto build_begin_payload(const EvalRequest& req) -> std::string
-        {
-            namespace json = cg::util::json;
-            json::Array projects;
-            for (const EvalProjectIn& p : req.projects)
-            {
-                json::Object entry;
-                entry.set("name", p.name);
-                entry.set("vcxproj", p.vcxproj);
-                entry.set("guid", p.guid);
-                entry.set("cfg", p.cfg);
-                entry.set("plat", p.plat);
-                entry.set("build", p.build);
-                projects.add(std::move(entry));
-            }
-            json::Object root;
-            root.set("schema", 1);
-            root.set("solution", req.solution);
-            root.set("config", req.config);
-            root.set("platform", req.platform);
-            root.set("vs_root", req.vs_root);
-            root.set("vc_targets", req.vc_targets);
-            root.set("vs_version", req.vs_version);
-            root.set("projects", std::move(projects));
-            return json::stringify(std::move(root));
-        }
-
-        /** 看门狗预算：CCG_EVAL_TIMEOUT_MS（毫秒，正值生效）；默认
-         *  300 秒。 */
-        [[nodiscard]]
-        auto timeout_budget() -> std::chrono::milliseconds
-        {
-            using std::chrono::milliseconds;
-            if (const std::optional<std::string> raw =
-                    cg::util::cstd::get_env("CCG_EVAL_TIMEOUT_MS");
-                raw.has_value() && !raw->empty())
-            {
-                try
-                {
-                    const long long v = std::stoll(*raw);
-                    if (v > 0)
-                    {
-                        return milliseconds{v};
-                    }
-                }
-                catch (const std::exception&)
-                {
-                    // 非数值覆盖：按默认预算（不因配置笔误放大等待）。
-                }
-            }
-            return milliseconds{300'000};
-        }
-
-        /**
-         * 值语义的通道调用载荷（孤儿线程自持：超时放弃等待后线程仍在
-         * 跑，全部引用必须自持有——span/string_view 禁止跨线程存续）。
-         */
-        struct CallPack
-        {
-            cg::util::cshost::CsRef session; // 拷贝 = AddRef（线程安全）
-            std::string             method;
-            std::vector<std::pair<std::string, std::string>> args;
-        };
-
-        /**
-         * 工作线程执行通道调用、会话线程限时等待。正常返回调用结果；
-         * 超时返回 std::nullopt（工作线程 detach 成孤儿——其通道调用
-         * 继续跑至完成或进程退出，垫片对象经 abandon 短路保留）。
-         */
-        auto watched_call(
-            CallPack                              pack,
-            std::chrono::steady_clock::time_point deadline)
-            -> std::optional<cg::util::cshost::ObjOutcome>
-        {
-            std::promise<cg::util::cshost::ObjOutcome> promise;
-            std::future<cg::util::cshost::ObjOutcome>  future =
-                promise.get_future();
-            std::thread worker(
-                [pack = std::move(pack), promise = std::move(promise)]() mutable
-                {
-                    std::vector<cg::util::cshost::ObjArg> argv;
-                    argv.reserve(pack.args.size());
-                    for (const auto& [name, value] : pack.args)
-                    {
-                        argv.push_back({name, value});
-                    }
-                    promise.set_value(pack.session.call(pack.method, argv));
-                });
-            if (future.wait_until(deadline) == std::future_status::ready)
-            {
-                worker.join();
-                return future.get();
-            }
-            worker.detach(); // 孤儿线程：设计记档成本（无正确性影响）
-            return std::nullopt;
-        }
-
-        /** project 事件 JSON → 结构化产物（解析失败按坏行处理）。 */
-        [[nodiscard]]
-        auto parse_project_event(
-            const std::string&               payload,
-            const cg::util::json::ValueView& root) -> EvalProjectOut
-        {
-            namespace json = cg::util::json;
-            EvalProjectOut p;
-            p.raw_json = payload;
-            const auto str = [&root](std::string_view key) -> std::string
-            {
-                const auto v = root.get(key);
-                if (!v || !v->is_string())
-                {
-                    return {};
-                }
-                return std::string{*v->as_string()};
-            };
-            p.name = str("name");
-            p.guid = str("guid");
-            p.vcxproj = str("vcxproj");
-            p.active_cfg = str("active_cfg");
-            p.active_platform = str("active_platform");
-            if (const auto b = root.get("build_in_solution"); b && b->is_bool())
-            {
-                p.build_in_solution = *b->as_bool();
-            }
-            if (const auto d = root.get("degraded_missing_imports");
-                d && d->is_bool())
-            {
-                p.degraded_missing_imports = *d->as_bool();
-            }
-            p.error = str("error");
-            if (const auto tp = root.get("top_props"); tp && tp->is_object())
-            {
-                if (const auto v = tp->get("PlatformToolset");
-                    v && v->is_string())
-                {
-                    p.platform_toolset = std::string{*v->as_string()};
-                }
-            }
-            if (const auto def = root.get("cl_item_definition");
-                def && def->is_object())
-            {
-                if (const auto v = def->get("LanguageStandard");
-                    v && v->is_string())
-                {
-                    p.language_standard = std::string{*v->as_string()};
-                }
-                if (const auto v = def->get("PreprocessorDefinitions");
-                    v && v->is_string())
-                {
-                    p.defines = std::string{*v->as_string()};
-                }
-            }
-            if (const auto tus = root.get("tus"); tus && tus->is_array())
-            {
-                const std::size_t n = tus->size();
-                p.tus.reserve(n);
-                for (std::size_t i = 0; i < n; ++i)
-                {
-                    const auto it = tus->at(i);
-                    if (!it || !it->is_object())
-                    {
-                        continue;
-                    }
-                    EvalTu tu;
-                    if (const auto v = it->get("file"); v && v->is_string())
-                    {
-                        tu.file = std::string{*v->as_string()};
-                    }
-                    if (const auto v = it->get("abs"); v && v->is_string())
-                    {
-                        tu.abs = std::string{*v->as_string()};
-                    }
-                    if (const auto v = it->get("excluded_from_build");
-                        v && v->is_string())
-                    {
-                        tu.excluded_from_build = std::string{*v->as_string()};
-                    }
-                    p.tus.push_back(std::move(tu));
-                }
-            }
-            if (const auto c = root.get("tu_count"); c && c->is_number())
-            {
-                if (const auto v = c->as_int())
-                {
-                    p.tu_count = static_cast<std::size_t>(*v);
-                }
-            }
-            if (const auto closure = root.get("import_closure");
-                closure && closure->is_array())
-            {
-                const std::size_t n = closure->size();
-                p.import_closure.reserve(n);
-                for (std::size_t i = 0; i < n; ++i)
-                {
-                    const auto it = closure->at(i);
-                    if (!it || !it->is_string())
-                    {
-                        continue;
-                    }
-                    p.import_closure.push_back(std::string{*it->as_string()});
-                }
-            }
-            return p;
         }
 
     } // namespace
@@ -662,17 +272,20 @@ namespace cg::msbuild::eval
         fs::path cur = fs_path_from_utf8(msbuild_exe).parent_path();
         for (int depth = 0; depth < 5 && cur.has_parent_path(); ++depth)
         {
-            if (cg::util::ascii_iequals(cur.filename().string(), "MSBuild"))
+            if (cg::util::ascii_iequals(
+                    fs_path_to_utf8(cur.filename()),
+                    "MSBuild"))
             {
                 const fs::path candidate = cur.parent_path();
                 if (dir_exists(candidate / "MSBuild" / "Microsoft" / "VC"))
                 {
-                    return candidate.generic_string();
+                    return cg::util::to_forward_slashes(
+                        fs_path_to_utf8(candidate));
                 }
             }
             cur = cur.parent_path();
         }
-        return vswhere_installation_path();
+        return host::vswhere_installation_path();
     }
 
     auto vc_targets_dir_of(const std::string& vs_root) -> std::string
@@ -692,7 +305,7 @@ namespace cg::msbuild::eval
         for (const fs::directory_entry& entry :
              fs::directory_iterator(vc_root, ec))
         {
-            std::string name = entry.path().filename().string();
+            std::string name = fs_path_to_utf8(entry.path().filename());
             if (name.size() >= 2 && (name[0] == 'v' || name[0] == 'V')
                 && dir_exists(entry.path()))
             {
@@ -712,7 +325,7 @@ namespace cg::msbuild::eval
             {
                 // 尾反斜杠是 VCTargetsPath 的求值硬约束（金标探针实证）；
                 // 返回原生形态（Windows 属性值惯例）。
-                return dir.string() + "\\";
+                return fs_path_to_utf8(dir) + "\\";
             }
         }
         return {};
@@ -731,7 +344,7 @@ namespace cg::msbuild::eval
         {
             return {};
         }
-        const std::string segment = parent.filename().string();
+        const std::string segment = fs_path_to_utf8(parent.filename());
         if (segment.empty()
             || !std::ranges::all_of(
                 segment,
@@ -757,8 +370,8 @@ namespace cg::msbuild::eval
         req.solution = sln;
         req.config = config;
         req.platform = platform;
-        req.assembly_dir =
-            fs_path_from_utf8(msbuild_exe).parent_path().generic_string();
+        req.assembly_dir = cg::util::to_forward_slashes(
+            fs_path_to_utf8(fs_path_from_utf8(msbuild_exe).parent_path()));
         req.vs_root = vs_root_of(msbuild_exe);
         if (req.vs_root.empty())
         {
@@ -796,172 +409,7 @@ namespace cg::msbuild::eval
 
     auto evaluate(const EvalRequest& request) -> EvalOutcome
     {
-        namespace cshost = cg::util::cshost;
-        EvalOutcome out;
-#if !defined(_WIN32)
-        out.error = "evaluation channel requires the 51-line CLR host "
-                    "(Windows only)";
-        return out;
-#else
-        std::expected<cshost::CsRef, std::int32_t> opened =
-            cshost::try_open_msbuild_eval(
-                plat::widen_utf8(request.assembly_dir));
-        if (!opened)
-        {
-            // 开门失败带着真实错误码回来。失败后重试一次：首次装载
-            // CLR 与引擎装配的暂时性失败会自愈；仍失败则错误码进诊断。
-            opened = cshost::try_open_msbuild_eval(
-                plat::widen_utf8(request.assembly_dir));
-        }
-        if (!opened)
-        {
-            out.error = std::format(
-                "MsbuildEval session open failed, rc={} detail={}",
-                opened.error(),
-                std::string_view{
-                    cshost::face_detail(cshost::Face::Evaluation)});
-            return out;
-        }
-        cshost::CsRef session = std::move(*opened);
-
-        const auto deadline =
-            std::chrono::steady_clock::now() + timeout_budget();
-
-        const std::string begin_json = build_begin_payload(request);
-        CallPack          begin_pack;
-        begin_pack.session = session;
-        begin_pack.method = "Begin";
-        begin_pack.args.emplace_back("request", begin_json);
-        std::optional<cshost::ObjOutcome> begin =
-            watched_call(std::move(begin_pack), deadline);
-        if (!begin.has_value())
-        {
-            session.abandon();
-            out.timed_out = true;
-            out.error = "eval session timed out in Begin "
-                        "(watchdog abandoned; CCG_EVAL_TIMEOUT_MS)";
-            return out;
-        }
-        if (!begin->ok())
-        {
-            out.error = std::format(
-                "Begin failed rc={} payload={}",
-                begin->rc,
-                begin->payload);
-            return out;
-        }
-
-        for (;;)
-        {
-            if (std::chrono::steady_clock::now() >= deadline)
-            {
-                session.abandon();
-                out.timed_out = true;
-                out.error = "eval session timed out (watchdog abandoned; "
-                            "CCG_EVAL_TIMEOUT_MS)";
-                return out;
-            }
-            CallPack pack;
-            pack.session = session;
-            pack.method = "NextEvent";
-            std::optional<cshost::ObjOutcome> event =
-                watched_call(std::move(pack), deadline);
-            if (!event.has_value())
-            {
-                session.abandon();
-                out.timed_out = true;
-                out.error = "eval session timed out in NextEvent "
-                            "(watchdog abandoned; CCG_EVAL_TIMEOUT_MS)";
-                return out;
-            }
-            if (!event->ok())
-            {
-                out.error = std::format(
-                    "NextEvent failed rc={} payload={}",
-                    event->rc,
-                    event->payload);
-                return out;
-            }
-            std::optional<cg::util::json::Document> doc;
-            try
-            {
-                doc.emplace(cg::util::json::Document::parse(event->payload));
-            }
-            catch (const std::exception& ex)
-            {
-                out.error = std::format(
-                    "bad event line ({}): {}",
-                    ex.what(),
-                    event->payload.substr(
-                        0,
-                        std::min<std::size_t>(event->payload.size(), 400)));
-                return out;
-            }
-            const cg::util::json::ValueView root = doc->root();
-            const auto                      type = root.get("type");
-            if (!type || !type->is_string())
-            {
-                out.error =
-                    "event line missing type field: "
-                    + event->payload.substr(
-                        0,
-                        std::min<std::size_t>(event->payload.size(), 400));
-                return out;
-            }
-            const std::string_view kind = *type->as_string();
-            if (kind == "progress")
-            {
-                continue; // 进度事件：结论已被随后的 project 事件承载
-            }
-            if (kind == "project")
-            {
-                out.projects.push_back(
-                    parse_project_event(event->payload, root));
-                continue;
-            }
-            if (kind == "summary")
-            {
-                out.completed = true;
-                if (const auto v = root.get("ok"); v && v->is_number())
-                {
-                    if (const auto n = v->as_int())
-                    {
-                        out.ok_projects = static_cast<std::size_t>(*n);
-                    }
-                }
-                if (const auto v = root.get("failed"); v && v->is_number())
-                {
-                    if (const auto n = v->as_int())
-                    {
-                        out.failed_projects = static_cast<std::size_t>(*n);
-                    }
-                }
-                if (const auto sc = root.get("self_check");
-                    sc && sc->is_object())
-                {
-                    if (const auto v = sc->get("tu_field_checks");
-                        v && v->is_number())
-                    {
-                        if (const auto n = v->as_int())
-                        {
-                            out.tu_field_checks = static_cast<std::size_t>(*n);
-                        }
-                    }
-                    if (const auto v = sc->get("mismatches");
-                        v && v->is_number())
-                    {
-                        if (const auto n = v->as_int())
-                        {
-                            out.mismatches = static_cast<std::size_t>(*n);
-                        }
-                    }
-                }
-                return out;
-            }
-            out.error = std::format("unknown event type '{}'", kind);
-            return out;
-        }
-#endif
+        return host::evaluate(request);
     }
 
     // -----------------------------------------------------------------------
