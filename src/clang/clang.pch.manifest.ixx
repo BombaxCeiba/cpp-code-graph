@@ -256,12 +256,10 @@ export namespace cg::clang
                 const auto option = sw::match(a);
                 if (option.kind == sw::Kind::Dump || option.output())
                 {
-                    // Windows 上 /Fo、/Fd、/Fp 沿用原始采集的必填值语义。
-                    // 其他输出开关遇到相邻选项时不吞值。
+                    // 产物与清单开关的值可缺：下一个 token 是开关或源文件
+                    // 时不吞，与装载层、采集金丝雀同一条规则。
                     if (a == option.name
-                        && (option.output()
-                                ? sw::required_value_follows(p.argv, i)
-                                : sw::cl_value_follows(p.argv, i)))
+                        && sw::value_follows(p.argv, i, sw::ValueRule::Output))
                     {
                         ++i;
                     }
@@ -307,9 +305,7 @@ export namespace cg::clang
                     mod.kind == cg::clang::detail::MsvcModuleSwitchKind::valued)
                 {
                     if (!mod.joined
-                        && cg::clang::detail::cl_header_value_follows(
-                            p.argv,
-                            i))
+                        && sw::value_follows(p.argv, i, sw::ValueRule::Output))
                     {
                         ++i; // 紧随其后的输出文件/路径值
                     }

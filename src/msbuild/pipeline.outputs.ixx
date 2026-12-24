@@ -147,7 +147,10 @@ export namespace cg::msbuild
                     out.push_back(a.substr(prefix.size()));
                 }
                 else if (
-                    cg::util::msvcswitch::output_value_follows(argv, i)
+                    cg::util::msvcswitch::value_follows(
+                        argv,
+                        i,
+                        cg::util::msvcswitch::ValueRule::Output)
                     && !argv[i + 1].empty())
                 {
                     out.push_back(argv[++i]);

@@ -1,12 +1,14 @@
 /**
  * @module cg.util.msvcswitch
  *
- * @brief MSVC 模块开关规范拼写及 cl 参数中的路径判定。
+ * @brief MSVC 模块开关规范拼写、cl 参数中的路径判定与分写开关的值判定。
  *
  * @internal
- * 消费方三处，全部经本清单取名单、绝不自带副本：cg.msbuild.translate
- * 的分值开关投影（cdb 忠实成对保留）、cg.clang.bmi 的剥离层与归类判定
- * （喂 clang 家工具前成对剥除）、cg.clang.pch 的影子重放剥离分支。
+ * 消费方全部经本清单取名单、绝不自带副本：cg.msbuild.translate 的分值
+ * 开关投影（cdb 忠实成对保留）、cg.clang.bmi 的剥离层与归类判定（喂
+ * clang 家工具前成对剥除）、cg.clang.pch 的影子重放剥离分支。分写开关
+ * 后面是不是值（value_follows）全仓只在本模块判，消费方不再各自按平台
+ * 或按"旧行为"分支。
  * 拼写按 MSBuild 规范记录（无 '/' 前缀、无值段）；各消费方按自己的方言
  * 惯例做前缀与大小写适配。暂基准 = 剥离层的历史六项全集；若后续上游
  * 审计产出机读清单，以对表校正为准。clang 家工具对 /ifcOutput 族无
@@ -17,6 +19,7 @@ export module cg.util.msvcswitch;
 
 import std;
 import cg.util.platform.environment;
+import cg.util.sourcefile;
 
 export namespace cg::util::msvcswitch
 {
@@ -202,30 +205,65 @@ export namespace cg::util::msvcswitch
         }
     }
 
-    /// 手写编译数据库可能漏值，重放时不能误吞下一开关。
+    /**
+     * @brief 分写的 cl 参数如何解释下一个记号。
+     * Windows 采集保留必填参数的原始配对。重放编译数据库时还要考虑
+     * 手写命令漏值的情况，不能吞掉下一开关。两者都允许 /FI 指向 .cpp。
+     * /Fo、/Fd、/Fp 等产物与预编译头选项用同一规则：不能把源文件
+     * 当作值，否则采集会少记一个输入，重放也会误删它。
+     */
+    enum class ValueRule
+    {
+        Replay,
+        Required,
+        Output
+    };
+
+    /// @brief 分写开关 argv[i] 后面是不是它的值；规则见 ValueRule。
+    [[nodiscard]]
+    inline auto value_follows(
+        std::span<const std::string> argv,
+        std::size_t                  i,
+        ValueRule                    rule) -> bool
+    {
+        if (i >= argv.size() || i + 1 == argv.size())
+        {
+            return false;
+        }
+        if (platform::is_windows && rule == ValueRule::Required)
+        {
+            return true;
+        }
+        const auto& next = argv[i + 1];
+        return !is_option(next)
+               && (rule != ValueRule::Output || !is_tu_input_file(next));
+    }
+
     [[nodiscard]]
     inline auto cl_value_follows(
         std::span<const std::string> argv,
         std::size_t                  i) -> bool
     {
-        return i + 1 < argv.size() && !is_option(argv[i + 1]);
+        return value_follows(argv, i, ValueRule::Replay);
     }
 
-    /// Windows 采集的是实际 cl 调用。必填值按原命令成对保留，即便
-    /// 值以 '-' 或 '/' 起头，也不能将它重解释为独立选项。
+    /// 必填值的分写判定（Windows 采集按原命令成对保留）。
     [[nodiscard]]
     inline auto required_value_follows(
         std::span<const std::string> argv,
         std::size_t                  i) -> bool
     {
-        if constexpr (platform::is_windows)
-        {
-            return i + 1 < argv.size();
-        }
-        else
-        {
-            return cl_value_follows(argv, i);
-        }
+        return value_follows(argv, i, ValueRule::Required);
+    }
+
+    /// 可缺值的分写判定：/Fo /Fd /Fp /Yc /Yu 等产物与头名。clang 侧的
+    /// 模块开关剥离经 cg.clang.detail 的同名转发使用它。
+    [[nodiscard]]
+    inline auto cl_header_value_follows(
+        std::span<const std::string> argv,
+        std::size_t                  i) -> bool
+    {
+        return value_follows(argv, i, ValueRule::Output);
     }
 
 } // namespace cg::util::msvcswitch

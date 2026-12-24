@@ -665,9 +665,11 @@ export namespace cg::msbuild
             }
             if (option.output() || option.pch_header())
             {
-                // 分写值守卫：裸 `/Yu` 绝不能把下一条源文件当值吞掉
+                // 分写值守卫：裸 `/Yu`、`/Fo` 绝不能把下一条源文件当值吞掉
                 // （AdditionalOptions=/Yu 曾使 cdb 少一条 TU 且 rc=0 无告警）。
-                if (separate && sw::cl_header_value_follows(argv, i))
+                // 产物与头名同用 Output 规则（cg.util.msvcswitch）。
+                if (separate
+                    && sw::value_follows(argv, i, sw::ValueRule::Output))
                 {
                     ++i;
                 }
@@ -850,7 +852,8 @@ export namespace cg::msbuild
             if (option.pch())
             {
                 const bool have =
-                    !separate || sw::cl_header_value_follows(out.argv, i);
+                    !separate
+                    || sw::value_follows(out.argv, i, sw::ValueRule::Output);
                 const auto value = separate && have
                                        ? out.argv[++i]
                                        : a.substr(option.name.size());

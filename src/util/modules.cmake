@@ -1,6 +1,7 @@
 # 工具层（cg.util）的模块单元
 ccg_add_dir_modules(${_ccg_target} "${CMAKE_CURRENT_LIST_DIR}"
     util.ixx
+    util.sourcefile.ixx
     util.json.ixx
     util.platform.ixx
     util.platform.process.ixx

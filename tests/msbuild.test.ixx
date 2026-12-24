@@ -2056,6 +2056,55 @@ still nothing
                 && !cg::util::msvcswitch::cl_value_follows(required, 0),
             "only Windows capture preserves switch-shaped required values");
 
+        // 产物和头名不能吞掉源文件。/FI 的值本身则可以是 .cpp。
+        {
+            namespace sw = cg::util::msvcswitch;
+            const std::vector<std::string> output{
+                "cl.exe",
+                "/Fo",
+                "/c",
+                "/Fd",
+                "main.cpp",
+                "/Fp",
+                "build\\app.pch",
+                "/Yu",
+                "pch.h",
+                "/Yc"};
+            cg::test::check(
+                r,
+                !sw::value_follows(output, 1, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 3, sw::ValueRule::Output)
+                    && sw::value_follows(output, 5, sw::ValueRule::Output)
+                    && sw::value_follows(output, 7, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 9, sw::ValueRule::Output)
+                    && !sw::value_follows(output, 10, sw::ValueRule::Output),
+                "output and header switches take neither switches, source "
+                "files nor missing successors as values");
+            const std::vector<std::string> forced{"/FI", "generated.cpp"};
+            cg::test::check(
+                r,
+                sw::required_value_follows(forced, 0)
+                    && sw::cl_value_follows(forced, 0),
+                "a forced include may itself have a source extension");
+            if constexpr (!cg::util::platform::is_windows)
+            {
+                const std::vector<std::string> posix{
+                    "cl.exe",
+                    "/Fo",
+                    "/tmp/obj/",
+                    "/Fd",
+                    "/tmp/x.pdb",
+                    "/Fp"};
+                cg::test::check(
+                    r,
+                    sw::value_follows(posix, 1, sw::ValueRule::Output)
+                        && sw::value_follows(posix, 3, sw::ValueRule::Output)
+                        && !sw::value_follows(posix, 5, sw::ValueRule::Output),
+                    "POSIX absolute output paths are values, a trailing bare "
+                    "/Fp is not");
+            }
+        }
+
         if constexpr (!cg::util::platform::is_windows)
         {
             mb::ClInvocation posix;

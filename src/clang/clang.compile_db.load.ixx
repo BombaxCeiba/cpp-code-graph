@@ -670,7 +670,8 @@ export namespace cg::clang
             if (option.output())
             {
                 // 产物由影子构建重定向，只记录 /Fp 用于关联 PCH。
-                if (!separate || sw::output_value_follows(tokens, j))
+                if (!separate
+                    || sw::value_follows(tokens, j, sw::ValueRule::Output))
                 {
                     const auto value =
                         separate ? tokens[++j] : t.substr(option.name.size());
@@ -719,7 +720,8 @@ export namespace cg::clang
             if (option.pch_header())
             {
                 cc.pch_header = t.substr(option.name.size());
-                if (separate && sw::cl_header_value_follows(tokens, j))
+                if (separate
+                    && sw::value_follows(tokens, j, sw::ValueRule::Output))
                 {
                     cc.pch_header = tokens[++j];
                 }
