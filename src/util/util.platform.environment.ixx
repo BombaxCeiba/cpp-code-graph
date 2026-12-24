@@ -33,6 +33,23 @@ export namespace cg::util::platform
 #endif
     inline constexpr std::string_view executable_suffix =
         is_windows ? ".exe" : "";
+    inline constexpr char path_list_separator = is_windows ? ';' : ':';
+
+    /// 逐项访问包括首尾空段的路径列表。调用方决定空段是否代表当前目录，
+    /// 返回 true 时停止，避免在找到首个匹配项后继续探测文件系统。
+    template <typename Visitor>
+    inline void for_each_path_entry(std::string_view paths, Visitor&& visit)
+    {
+        for (;;)
+        {
+            const auto end = paths.find(path_list_separator);
+            if (visit(paths.substr(0, end)) || end == std::string_view::npos)
+            {
+                return;
+            }
+            paths.remove_prefix(end + 1);
+        }
+    }
 
     /// 为不带扩展名的工具名补齐平台后缀，保留末尾的 NUL。
     template<std::size_t N>
@@ -205,6 +222,21 @@ export namespace cg::util::platform
 #else
         return std::string{value.begin(), value.end()};
 #endif
+    }
+
+    /// Windows 窄 argv、CRT 环境变量和旧配置使用系统代码页。
+    /// POSIX 直接传递字节。已是 UTF-8 的编译数据库和 JSON 不经过此转换。
+    [[nodiscard]]
+    inline auto native_to_utf8(std::string_view value) -> std::string
+    {
+        if constexpr (is_windows)
+        {
+            return narrow_utf8(widen_native(value));
+        }
+        else
+        {
+            return std::string{value};
+        }
     }
 
     /// UTF-8 路径不能交给 Windows 的窄字符路径构造函数按本地代码页解释。

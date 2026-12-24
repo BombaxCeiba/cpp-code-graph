@@ -365,6 +365,16 @@ export namespace cg::cli
                 joined);
         }
 
+        /// llvm_path 沿用已有的系统代码页存储。只在读取配置时解码，
+        /// 不对装载器返回的 UTF-8 路径或编译数据库做二次转换。
+        [[nodiscard]]
+        inline auto configured_llvm_path(cg::db::GraphStore& store)
+            -> std::optional<std::string>
+        {
+            return store.meta("llvm_path")
+                .transform(cg::util::platform::native_to_utf8);
+        }
+
         /**
          * @brief 按文档化优先级（库 llvm_path > --llvm-root > $CCG_LLVM_ROOT >
          *        PATH 发现）解析并加载解析引擎。
@@ -390,10 +400,10 @@ export namespace cg::cli
             {
                 if (!inv.llvm_root.empty())
                 {
-                    const std::string flag_norm = cg::util::norm_path(
-                        fs::path{inv.llvm_root}
-                            .lexically_normal()
-                            .generic_string());
+                    const std::string flag_norm =
+                        cg::clang::engine::detail::normalized(
+                            cg::util::platform::fs_path_from_utf8(
+                                inv.llvm_root));
                     if (flag_norm != db_engine)
                     {
                         std::println(
@@ -463,7 +473,7 @@ export namespace cg::cli
             try
             {
                 cg::db::GraphStore store{inv.db_path};
-                return store.meta("llvm_path").value_or(std::string{});
+                return configured_llvm_path(store).value_or(std::string{});
             }
             catch (const std::exception&)
             {
@@ -576,7 +586,7 @@ export namespace cg::cli
             EnginePrepared      engine) -> std::pair<EnginePrepared, bool>
         {
             const std::string db_engine =
-                store.meta("llvm_path").value_or(std::string{});
+                configured_llvm_path(store).value_or(std::string{});
             if (db_engine != engine.db_engine)
             {
                 engine = prepare_index_engine(inv, db_engine);
