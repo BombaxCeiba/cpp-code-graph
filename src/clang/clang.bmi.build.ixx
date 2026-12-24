@@ -401,6 +401,18 @@ export namespace cg::clang
             return std::string{};
         }
 
+        // 临时路径在文件系统接口保持原生类型，只有传给驱动器时转成 UTF-8。
+        inline void append_pcm_output(
+            std::vector<std::string>&    argv,
+            const std::filesystem::path& path,
+            bool                         dialect_cl)
+        {
+            const auto utf8 = cg::util::to_forward_slashes(
+                cg::util::platform::fs_path_to_utf8(path));
+            argv.emplace_back(dialect_cl ? "-clang:-o" : "-o");
+            argv.push_back(dialect_cl ? "-clang:" + utf8 : utf8);
+        }
+
         /**
          * @brief 本地编译产出 std pcm：产出先落唯一 tmp，exit 0 且
          *        size>0 才原子替换正式名。
@@ -424,20 +436,10 @@ export namespace cg::clang
             namespace fs = std::filesystem;
             const fs::path pcm_tmp_path =
                 cg::util::platform::unique_temp_path(fs::path{pcm});
-            const std::string pcm_tmp = pcm_tmp_path.generic_string();
-            if (ctx.dialect_cl)
-            {
-                argv.emplace_back("-clang:-o");
-                argv.push_back(std::format("-clang:{}", pcm_tmp));
-            }
-            else
-            {
-                argv.emplace_back("-o");
-                argv.push_back(pcm_tmp);
-            }
+            append_pcm_output(argv, pcm_tmp_path, ctx.dialect_cl);
             const ProcResult   r = run_tool(ctx.driver, argv);
             const std::int64_t produced =
-                r.started && r.exit_code == 0 ? artifact_size(pcm_tmp) : 0;
+                r.started && r.exit_code == 0 ? artifact_size(pcm_tmp_path) : 0;
             if (produced > 0
                 && cg::util::platform::atomic_replace(
                     pcm_tmp_path,
@@ -682,20 +684,11 @@ export namespace cg::clang
                 // 唯一 tmp → 校验 size>0 → 原子替换；失败保留旧 pcm。
                 const fs::path pcm_tmp_path =
                     cg::util::platform::unique_temp_path(fs::path{prep.pcm});
-                const std::string pcm_tmp = pcm_tmp_path.generic_string();
-                if (dialect_cl)
-                {
-                    argv.emplace_back("-clang:-o");
-                    argv.push_back(std::format("-clang:{}", pcm_tmp));
-                }
-                else
-                {
-                    argv.emplace_back("-o");
-                    argv.push_back(pcm_tmp);
-                }
+                append_pcm_output(argv, pcm_tmp_path, dialect_cl);
                 const ProcResult   r = run_tool(driver, argv);
-                const std::int64_t produced =
-                    r.started && r.exit_code == 0 ? artifact_size(pcm_tmp) : 0;
+                const std::int64_t produced = r.started && r.exit_code == 0
+                                                  ? artifact_size(pcm_tmp_path)
+                                                  : 0;
                 if (produced > 0
                     && cg::util::platform::atomic_replace(
                         pcm_tmp_path,

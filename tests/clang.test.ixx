@@ -2903,6 +2903,28 @@ namespace
 #endif
     }
 
+    // 子进程只能通过传入的相对文件名读到这个目录里的标记。
+    // 参数或工作目录只要有一个按错误的代码页解码，读取都会失败。
+    void driver_run_tool_utf8(R& r)
+    {
+        namespace fs = std::filesystem;
+        namespace plat = cg::util::platform;
+        const cg::test::ScratchDir dir{
+            fs::temp_directory_path()
+            / plat::fs_path_from_utf8(
+                "ccg-工作目录-" + std::to_string(plat::make_nonce()))};
+        const std::string arg = "中文 参数.cpp";
+        dir.put(dir.base / plat::fs_path_from_utf8(arg), "probe");
+        const auto result = cc::detail::run_tool(
+            plat::fs_path_to_utf8(plat::executable_path()),
+            {"--check-relative-file", arg},
+            plat::fs_path_to_utf8(dir.base));
+        cg::test::check(
+            r,
+            result.started && result.exit_code == 0,
+            "run_tool preserves UTF-8 arguments and working directory");
+    }
+
     void driver_discovery(R& r)
     {
         // 运行期发现契约：能找到驱动（在被加载的
@@ -4514,7 +4536,10 @@ namespace
             "{{\"directory\":{0},\"file\":{4},\"arguments\":[\"clang-cl\","
             "\"--driver-mode=cl\",\"/I\",{0},\"/FI\",{5},\"/Fp\",{6},\"/Yu\",{4}]}},"
             "{{\"directory\":{0},\"file\":{3},\"arguments\":[\"clang++\","
-            "\"-I\",\".\",\"-c\",{3}]}}]",
+            "\"-I\",\".\",\"-c\",{3}]}},"
+            // 裸 /Fo、/Fp 后面紧跟源文件：不是值，源文件原样保留。
+            "{{\"directory\":{0},\"file\":{4},\"arguments\":[\"clang-cl\","
+            "\"--driver-mode=cl\",\"/Fo\",\"/c\",\"/Fp\",{4}]}}]",
             q(proj.root),
             q(proj.root + "/pch.cxx"),
             q(proj.root + "/pch.pch"),
@@ -4526,8 +4551,8 @@ namespace
         const std::string db_path = cg::util::norm_path(
             (proj.base / "compile_commands.json").generic_string());
         const auto db = cc::load(db_path, {});
-        cg::test::check(r, db.size() == 4, "PCH fixture loads four entries");
-        if (db.size() == 4)
+        cg::test::check(r, db.size() == 5, "PCH fixture loads five entries");
+        if (db.size() == 5)
         {
             cg::test::check(
                 r,
@@ -4574,6 +4599,16 @@ namespace
                     && db[3].argv[0] == "-I"
                     && db[3].argv[1].starts_with(proj.root),
                 "non-PCH entry keeps the legacy normalized argv");
+            const bool bare_output_kept =
+                db[4].file == proj.root + "/bare.cpp" && db[4].pch_path.empty()
+                && db[4].pch_output.empty()
+                && std::ranges::find(db[4].argv, "/Fo") == db[4].argv.end()
+                && std::ranges::find(db[4].argv, "/Fp") == db[4].argv.end();
+            cg::test::check(
+                r,
+                bare_output_kept,
+                "bare /Fo does not take /c and bare /Fp does not take the "
+                "entry input as value");
         }
     }
 
@@ -7547,6 +7582,9 @@ namespace
     const cg::test::Registrar reg_drain{
         "clang.driver_concurrent_drain",
         &driver_concurrent_drain};
+    const cg::test::Registrar reg_run_tool_utf8{
+        "clang.driver_run_tool_utf8",
+        &driver_run_tool_utf8};
     const cg::test::Registrar reg_baseline{
         "clang.parse_and_walk",
         &parse_and_walk_baseline};
@@ -9108,4 +9146,20 @@ namespace
 
 } // namespace
 
-extern "C++" int main() { return cg::test::run_all(); }
+extern "C++" int main(int argc, char* const* argv)
+{
+    if (argc > 1 && std::string_view{argv[1]} == "--check-relative-file")
+    {
+        namespace plat = cg::util::platform;
+        const auto args = plat::process_args_wide();
+        if (args.size() != 3)
+        {
+            return 1;
+        }
+        std::ifstream input{
+            plat::fs_path_from_utf8(plat::narrow_utf8(args[2]))};
+        std::string marker;
+        return (input >> marker) && marker == "probe" ? 0 : 1;
+    }
+    return cg::test::run_all();
+}

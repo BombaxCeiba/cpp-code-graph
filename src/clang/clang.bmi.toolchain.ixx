@@ -160,8 +160,15 @@ export namespace cg::clang
         }
 
         /**
-         * @brief 以窄字符串参数运行工具（驱动器分区的进程运行器是宽字符串
-         * 引擎，此处每个探针都经它）。
+         * @brief 以 UTF-8 文本运行工具（BMI 工具链的每个探针都经它）。
+         *
+         * @internal 程序名、参数和工作目录三处是同一种编码：驱动器路径、
+         * include 根和编译数据库里的 directory 都是仓内的 UTF-8 拼写，原样
+         * 转交驱动器分区的 run_process。Windows 上任何一处改按系统
+         * 代码页解码，含中文的工作目录就会进错目录。
+         *
+         * cwd 由 CreateProcess 的 lpCurrentDirectory 逐子进程传递。调用方
+         * 绝不能以 chdir 模拟（线程池共享进程 cwd）。
          */
         [[nodiscard]]
         auto run_tool(
@@ -169,18 +176,7 @@ export namespace cg::clang
             const std::vector<std::string>& args,
             const std::string&              cwd = std::string{}) -> ProcResult
         {
-            std::vector<std::wstring> wide;
-            wide.reserve(args.size());
-            for (const std::string& a : args)
-            {
-                wide.push_back(to_wide(a));
-            }
-            // cwd 由 CreateProcess 的 lpCurrentDirectory 逐子进程传递；调用方
-            // 绝不能以 chdir 模拟（线程池共享进程 cwd）。
-            return run_process(
-                cg::util::platform::widen_utf8(exe),
-                wide,
-                cwd.empty() ? std::wstring{} : to_wide(cwd));
+            return run_process(exe, args, cwd);
         }
 
         /**
@@ -222,30 +218,8 @@ export namespace cg::clang
         [[nodiscard]]
         auto gxx_on_path_from(const std::string& path_env) -> std::string
         {
-            namespace fs = std::filesystem;
-            if (path_env.empty())
-            {
-                return {};
-            }
-            std::error_code   ec;
-            std::string       entry;
-            std::stringstream env{path_env};
             constexpr auto tool = cg::util::platform::executable_name("g++");
-            const auto* name = tool.data();
-            while (std::getline(env, entry, engine::path_list_separator))
-            {
-                if (entry.empty())
-                {
-                    continue;
-                }
-                const fs::path candidate =
-                    cg::util::platform::fs_path_from_utf8(entry) / name;
-                if (fs::is_regular_file(candidate, ec))
-                {
-                    return engine::detail::normalized(candidate);
-                }
-            }
-            return {};
+            return engine::detail::tool_on_path(path_env, tool.data());
         }
 
         /**

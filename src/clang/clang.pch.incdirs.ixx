@@ -120,31 +120,20 @@ export namespace cg::clang
             {
                 return out;
             }
-#ifdef _WIN32
-            constexpr char separator = ';';
-#else
-            constexpr char separator = ':';
-#endif
-            std::string_view text{*raw};
-            while (!text.empty())
-            {
-                const std::size_t      pos = text.find(separator);
-                const std::string_view item =
-                    pos == std::string_view::npos ? text : text.substr(0, pos);
-                if (!item.empty())
+            cg::util::platform::for_each_path_entry(
+                *raw,
+                [&](std::string_view item)
                 {
-                    std::string norm = cg::util::norm_path(item);
-                    if (!norm.empty())
+                    if (!item.empty())
                     {
-                        cg::util::push_unique(out, std::move(norm));
+                        std::string norm = cg::util::norm_path(item);
+                        if (!norm.empty())
+                        {
+                            cg::util::push_unique(out, std::move(norm));
+                        }
                     }
-                }
-                if (pos == std::string_view::npos)
-                {
-                    break;
-                }
-                text.remove_prefix(pos + 1);
-            }
+                    return false;
+                });
             return out;
         }
 

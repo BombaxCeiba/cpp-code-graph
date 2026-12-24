@@ -229,20 +229,12 @@ export namespace cg::clang::dylib
 export namespace cg::clang::engine
 {
 
-    /** @brief 按平台参数化的引擎文件名与 PATH 约定。 */
+    /** @brief 按平台选择引擎文件名。 */
     inline constexpr std::string_view library_file_name =
 #if defined(_WIN32)
         "libclang.dll"
 #else
         "libclang.so"
-#endif
-        ;
-
-    inline constexpr char path_list_separator =
-#if defined(_WIN32)
-        ';'
-#else
-        ':'
 #endif
         ;
 
@@ -296,6 +288,42 @@ export namespace cg::clang::engine
         {
             return cg::util::norm_path(
                 cg::util::platform::fs_path_to_utf8(p.lexically_normal()));
+        }
+
+        // 工具链发现忽略 PATH 的空段，不隐式搜索当前工作目录。
+        template <typename Probe>
+        [[nodiscard]]
+        auto first_on_path(std::string_view paths, Probe&& probe) -> std::string
+        {
+            std::string hit;
+            cg::util::platform::for_each_path_entry(
+                paths,
+                [&](std::string_view entry)
+                {
+                    if (!entry.empty())
+                    {
+                        hit =
+                            probe(cg::util::platform::fs_path_from_utf8(entry));
+                    }
+                    return !hit.empty();
+                });
+            return hit;
+        }
+
+        [[nodiscard]]
+        auto tool_on_path(std::string_view paths, std::string_view name)
+            -> std::string
+        {
+            return first_on_path(
+                paths,
+                [&](const std::filesystem::path& dir)
+                {
+                    std::error_code ec;
+                    const auto      candidate = dir / name;
+                    return std::filesystem::is_regular_file(candidate, ec)
+                               ? normalized(candidate)
+                               : std::string{};
+                });
         }
 
         /**
@@ -377,51 +405,46 @@ export namespace cg::clang::engine
             return hit;
         }
 
-        std::string       entry;
-        std::stringstream paths{path_env};
-        while (std::getline(paths, entry, path_list_separator))
-        {
-            if (entry.empty())
+        const auto resolved = detail::first_on_path(
+            path_env,
+            [&](fs::path dir) -> std::string
             {
-                continue;
-            }
-            fs::path dir = cg::util::platform::fs_path_from_utf8(entry);
-            {
-                const fs::path folded = dir.lexically_normal();
-                if (!folded.empty())
-                {
-                    dir = folded;
-                }
+                dir = dir.lexically_normal();
                 while (!dir.empty() && dir != dir.root_path()
                        && dir.filename().empty())
                 {
                     dir = dir.parent_path();
                 }
-            }
-            if (dir.empty())
-            {
-                continue;
-            }
-            for (const std::string_view name : discovery_driver_names)
-            {
-                const fs::path driver = dir / name;
-                if (!fs::is_regular_file(driver, ec))
+                if (dir.empty())
                 {
-                    continue;
+                    return {};
                 }
-                const auto hit = detail::library_near(dir, dir.parent_path());
-                if (!hit.empty())
+                for (const std::string_view name : discovery_driver_names)
                 {
-                    return hit;
+                    const fs::path driver = dir / name;
+                    if (!fs::is_regular_file(driver, ec))
+                    {
+                        continue;
+                    }
+                    const auto hit =
+                        detail::library_near(dir, dir.parent_path());
+                    if (!hit.empty())
+                    {
+                        return hit;
+                    }
+                    throw std::runtime_error(
+                        std::format(
+                            "the clang driver '{}' found on PATH provides no {} "
+                            "beside it or under its installation prefix. {}",
+                            cg::util::platform::fs_path_to_utf8(driver),
+                            library_file_name,
+                            resolution_hint()));
                 }
-                throw std::runtime_error(
-                    std::format(
-                        "the clang driver '{}' found on PATH provides no {} "
-                        "beside it or under its installation prefix. {}",
-                        cg::util::platform::fs_path_to_utf8(driver),
-                        library_file_name,
-                        resolution_hint()));
-            }
+                return {};
+            });
+        if (!resolved.empty())
+        {
+            return resolved;
         }
         std::string message =
             "no usable LLVM engine found (nothing configured and no clang++/"
@@ -436,8 +459,7 @@ export namespace cg::clang::engine
     {
         if (const auto value = cg::util::cstd::get_env(name))
         {
-            return cg::util::platform::narrow_utf8(
-                cg::util::platform::widen_native(*value));
+            return cg::util::platform::native_to_utf8(*value);
         }
         return {};
     }

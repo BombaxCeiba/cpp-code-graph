@@ -18,8 +18,8 @@
  * 加载引擎缓存（键为 loaded_clang_library_path()）：一个进程内引擎
  * 会在索引收尾之间于静止期切换（按数据库世界观，如 `ccg msbuild
  * --all`），为前一引擎构建的缓存解析绝不能补充经由新引擎的解析。
- * Windows 上的 PATH 和旧工具输出先按 CP_ACP 解码，再向 run_child 传
- * UTF-8 参数。Linux 逐项传原始字节，不经过 shell 或 Windows 命令行转义。
+ * 驱动器、参数和 cwd 在进程层统一用 UTF-8。仅在读取原生窄字符输入
+ * （如 Windows 的 vswhere 路径）时按系统代码页解码。Linux 传原始字节。
  */
 export module cg.clang.driver;
 
@@ -86,38 +86,32 @@ export namespace cg::clang
             std::string err;
         };
 
-        /// 驱动与 BMI 的 PATH、旧式工具输出在 Windows 上使用系统代码页。
-        [[nodiscard]]
-        auto to_wide(std::string_view text) -> std::wstring
-        {
-            return cg::util::platform::widen_native(text);
-        }
-
         /**
-         * @brief 运行 `exe args...`：喂空 stdin 并捕获 stdout 与 stderr。
+         * @brief 以 UTF-8 文本运行 `exe args...`：喂空 stdin 并捕获
+         * stdout 与 stderr。驱动器讯问与 BMI 工具链共用的唯一进程入口。
          *
          * @internal
-         * 将驱动与 BMI 使用的宽字符串转成 run_child 的 UTF-8 参数，POSIX
-         * 上只还原原始字节。平台层负责参数转义、裸名搜索和并发读取两路
-         * 输出。线程池可同时重放多个编译命令，cwd 只传给对应子进程。
-         * 等待上限默认 600 秒，超时按非零退出码处理，避免阻塞整个索引。
+         * 三个文本入参都按 UTF-8 原样交给 run_child：Windows 上平台层
+         * 拓宽为 UTF-16 再走 CreateProcessW，含中文的工作目录和参数才会
+         * 按原字节抵达子进程。任何一处改按系统代码页解码，同一个中文
+         * 路径就会在两处被解释成两个目录。POSIX 上只传原始字节。平台层
+         * 负责参数转义、裸名搜索和并发读取两路输出。线程池可同时重放
+         * 多个编译命令，cwd 只传给对应子进程。等待上限默认 600 秒，超时
+         * 按非零退出码处理，避免阻塞整个索引。
          */
         [[nodiscard]]
         auto run_process(
-            const std::wstring&              exe,
-            const std::vector<std::wstring>& args,
-            const std::wstring&              cwd = {},
-            std::chrono::milliseconds timeout = std::chrono::milliseconds{
+            const std::string&              exe,
+            const std::vector<std::string>& args,
+            const std::string&              cwd = {},
+            std::chrono::milliseconds       timeout = std::chrono::milliseconds{
                 600'000}) -> ProcResult
         {
             cg::util::platform::ChildRunSpec spec;
             spec.argv.reserve(args.size() + 1);
-            spec.argv.push_back(cg::util::platform::narrow_utf8(exe));
-            for (const auto& arg : args)
-            {
-                spec.argv.push_back(cg::util::platform::narrow_utf8(arg));
-            }
-            spec.cwd = cg::util::platform::narrow_utf8(cwd);
+            spec.argv.push_back(exe);
+            spec.argv.insert(spec.argv.end(), args.begin(), args.end());
+            spec.cwd = cwd;
             spec.kill_after = timeout;
             cg::util::platform::ChildRunResult run =
                 cg::util::platform::run_child(spec);
@@ -176,26 +170,7 @@ export namespace cg::clang
         [[nodiscard]]
         auto driver_on_path_from(const std::string& path_env) -> std::string
         {
-            if (path_env.empty())
-            {
-                return {};
-            }
-            std::string       entry;
-            std::stringstream env{path_env};
-            while (std::getline(env, entry, engine::path_list_separator))
-            {
-                if (entry.empty())
-                {
-                    continue;
-                }
-                const std::string hit =
-                    driver_under(cg::util::platform::fs_path_from_utf8(entry));
-                if (!hit.empty())
-                {
-                    return hit;
-                }
-            }
-            return {};
+            return engine::detail::first_on_path(path_env, driver_under);
         }
 
         /**
@@ -386,9 +361,8 @@ export namespace cg::clang
             }
             info.driver = driver;
 
-            const std::wstring exe = cg::util::platform::widen_utf8(driver);
-            const ProcResult   resource =
-                run_process(exe, {L"-print-resource-dir"});
+            const ProcResult resource =
+                run_process(driver, {"-print-resource-dir"});
             if (resource.started && resource.exit_code == 0)
             {
                 info.resource_dir =
@@ -396,30 +370,30 @@ export namespace cg::clang
             }
 
             const ProcResult cxx_report =
-                run_process(exe, {L"-E", L"-v", L"-x", L"c++", L"-"});
+                run_process(driver, {"-E", "-v", "-x", "c++", "-"});
             if (cxx_report.started && cxx_report.exit_code == 0)
             {
                 info.cxx_include_dirs =
                     include_dirs_from_report(cxx_report.err);
             }
             const ProcResult c_report =
-                run_process(exe, {L"-E", L"-v", L"-x", L"c", L"-"});
+                run_process(driver, {"-E", "-v", "-x", "c", "-"});
             if (c_report.started && c_report.exit_code == 0)
             {
                 info.c_include_dirs = include_dirs_from_report(c_report.err);
             }
             // cl 方言单独讯问：同一二进制、不同 driver 模式，搜索链完全不同。
             const ProcResult cl_cxx_report = run_process(
-                exe,
-                {L"--driver-mode=cl", L"-E", L"-v", L"-x", L"c++", L"-"});
+                driver,
+                {"--driver-mode=cl", "-E", "-v", "-x", "c++", "-"});
             if (cl_cxx_report.started && cl_cxx_report.exit_code == 0)
             {
                 info.cl_cxx_include_dirs =
                     include_dirs_from_report(cl_cxx_report.err);
             }
             const ProcResult cl_c_report = run_process(
-                exe,
-                {L"--driver-mode=cl", L"-E", L"-v", L"-x", L"c", L"-"});
+                driver,
+                {"--driver-mode=cl", "-E", "-v", "-x", "c", "-"});
             if (cl_c_report.started && cl_c_report.exit_code == 0)
             {
                 info.cl_c_include_dirs =
@@ -755,14 +729,14 @@ export namespace cg::clang
         auto query_vs_install_root() -> std::string
         {
             const ProcResult r = run_process(
-                to_wide(vswhere_executable()),
-                {L"-latest",
-                 L"-products",
-                 L"*",
-                 L"-requires",
-                 L"Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                 L"-property",
-                 L"installationPath"},
+                cg::util::platform::native_to_utf8(vswhere_executable()),
+                {"-latest",
+                 "-products",
+                 "*",
+                 "-requires",
+                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                 "-property",
+                 "installationPath"},
                 {},
                 std::chrono::milliseconds{10'000});
             if (!r.started || r.exit_code != 0)
@@ -912,8 +886,8 @@ export namespace cg::clang
                 file << script;
             }
             return run_process(
-                L"cmd.exe",
-                {L"/d", L"/s", L"/c", to_wide(tmp.generic_string())},
+                "cmd.exe",
+                {"/d", "/s", "/c", cg::util::platform::fs_path_to_utf8(tmp)},
                 {},
                 std::chrono::milliseconds{10'000});
         }
@@ -1190,10 +1164,9 @@ export namespace cg::clang
         if (search_path || fs::is_regular_file(exe, ec))
         {
             const detail::ProcResult probe = detail::run_process(
-                plat::widen_utf8(
-                    search_path ? compiler : plat::fs_path_to_utf8(exe)),
-                {L"--version"},
-                search_path ? plat::widen_utf8(work_dir) : std::wstring{});
+                search_path ? compiler : plat::fs_path_to_utf8(exe),
+                {"--version"},
+                search_path ? work_dir : std::string{});
             if (probe.started && probe.exit_code == 0)
             {
                 const std::size_t nl = probe.out.find('\n');

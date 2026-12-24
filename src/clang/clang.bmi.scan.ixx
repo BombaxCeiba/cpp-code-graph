@@ -401,22 +401,21 @@ export namespace cg::clang
                 entry.set("file", files[i]);
                 db.add(std::move(entry));
             }
-            const std::string db_path = (fs::temp_directory_path()
-                                         / std::format(
-                                             "ccg-scan-{}.json",
-                                             std::chrono::steady_clock::now()
-                                                 .time_since_epoch()
-                                                 .count()))
-                                            .generic_string();
+            const fs::path db_path = fs::temp_directory_path()
+                                     / std::format(
+                                         "ccg-scan-{}.json",
+                                         cg::util::platform::make_nonce());
             {
-                std::ofstream of{fs::path{db_path}, std::ios::binary};
+                std::ofstream of{db_path, std::ios::binary};
                 of << json::stringify(std::move(db));
             }
             const detail::ProcResult r = detail::run_tool(
                 scan_deps,
-                {"-compilation-database=" + db_path, "-format=p1689"});
+                {"-compilation-database="
+                     + cg::util::platform::fs_path_to_utf8(db_path),
+                 "-format=p1689"});
             std::error_code ec;
-            fs::remove(fs::path{db_path}, ec);
+            fs::remove(db_path, ec);
             P1689Scan out;
             out.err = r.started
                           ? detail::first_line_of(r.err.empty() ? r.out : r.err)
